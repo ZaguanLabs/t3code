@@ -786,6 +786,7 @@ async function startOnlineDatabaseBackup(
   } catch {
     return undefined;
   }
+  if (pending.dbPath.endsWith(".hpqldb")) return undefined;
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
 
@@ -926,6 +927,7 @@ async function checkpointUpToSnapshot(
 async function openDatabaseSnapshot(
   dbPath: string,
 ): Promise<{ readonly close: () => void } | undefined> {
+  if (dbPath.endsWith(".hpqldb")) return undefined;
   const { DatabaseSync } = await import("node:sqlite");
   // Another process opening or closing the database holds its locks briefly; wait as servers do.
   const snapshot = new DatabaseSync(dbPath, { readOnly: true, timeout: 5_000 });
@@ -1032,6 +1034,7 @@ async function restoreTarget(path: string): Promise<string> {
 // the lock with no gap, it waits on its busy timeout and continues on the restored file.
 // "busy": another process keeps the database open. undefined: SQLite cannot lock it at all.
 async function lockDatabase(dbPath: string): Promise<(() => void) | "busy" | undefined> {
+  if (dbPath.endsWith(".hpqldb")) return undefined;
   if (!(await pathExists(dbPath))) return undefined;
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
@@ -1074,6 +1077,7 @@ const stagedRestorePath = async (pending: PendingServiceUpdate) =>
 // Fold the backup's WAL into the staged copy, so the restored database is one file. A process
 // that still has the old files open can delete `<db>-wal` by path when it closes.
 async function applyStagedWal(staged: string): Promise<void> {
+  if (staged.endsWith(".hpqldb") || staged.includes(".hpqldb.restore-")) return;
   const NodeSqlite = await import("node:sqlite");
   const db = new NodeSqlite.DatabaseSync(staged);
   try {
@@ -1746,10 +1750,12 @@ export class Launcher {
   }
 
   async #serviceStartDiskSpaceBlocker(): Promise<string | undefined> {
+    const defaultDbName =
+      this.#environment.T3CODE_STORAGE_BACKEND === "hpql" ? "statev2.hpqldb" : "statev2.sqlite";
     const databasePath =
       this.#state.update?.status === "pending"
         ? this.#state.update.dbPath
-        : NodePath.join(this.#baseDir, "userdata", "statev2.sqlite");
+        : NodePath.join(this.#baseDir, "userdata", defaultDbName);
     const resolvedDatabasePath = await restoreTarget(databasePath).catch(() => databasePath);
     const readFreeBytes = this.#readStartFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
     const freeBytes = async (directory: string): Promise<number> => {

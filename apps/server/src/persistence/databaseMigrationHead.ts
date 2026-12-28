@@ -1,14 +1,43 @@
 // oxlint-disable effecttsgo/node-builtin-import -- read synchronously by the preflight subprocess and at startup.
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import type { HpqlEmbeddedModule } from "@t3tools/shared/nodeHpqlClient";
 import * as Migrator from "effect/sql/Migrator";
 
 import { BUILD_MIGRATION_HEAD } from "./Migrations.ts";
 
+const isHpqlDatabasePath = (databasePath: string): boolean => databasePath.endsWith(".hpqldb");
+
+const loadHpqlSync = (): HpqlEmbeddedModule | undefined => {
+  try {
+    const require = NodeModule.createRequire(import.meta.url);
+    const configured = process.env.HPQL_EMBEDDED_MODULE ?? "@hpql/embedded";
+    // index.mjs is an ESM wrapper around index.cjs in local checkouts.
+    const cjsPath = configured.endsWith(".mjs") ? `${configured.slice(0, -4)}.cjs` : configured;
+    return require(cjsPath) as HpqlEmbeddedModule;
+  } catch {
+    return undefined;
+  }
+};
+
 // Creating a new database can discard committed pages in a previous database's WAL.
 export function missingDatabaseError(databasePath: string) {
+  if (isHpqlDatabasePath(databasePath)) {
+    try {
+      if (NodeFS.lstatSync(databasePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        return new Migrator.MigrationError({
+          kind: "Failed",
+          message: `The database link at ${databasePath} points to a missing file. Restore the matching database or repair the link before restarting.`,
+        });
+      }
+    } catch {
+      // Ignore lstat failures when probing for a dangling symlink.
+    }
+    return undefined;
+  }
   try {
     // SQLite keeps the WAL beside the link target, which realpath can no longer resolve.
     if (NodeFS.lstatSync(databasePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
@@ -33,6 +62,44 @@ export function missingDatabaseError(databasePath: string) {
 export function recordedMigrations(
   databasePath: string,
 ): ReadonlyArray<{ readonly id: number; readonly name: string }> | Migrator.MigrationError | null {
+  if (isHpqlDatabasePath(databasePath)) {
+    if (!NodeFS.existsSync(databasePath)) {
+      const error = missingDatabaseError(databasePath);
+      if (error) return error;
+      const dir = NodePath.dirname(databasePath);
+      const v2Sqlite = NodePath.join(dir, "statev2.sqlite");
+      if (NodeFS.existsSync(v2Sqlite)) return recordedMigrations(v2Sqlite);
+      return recordedMigrations(NodePath.join(dir, "state.sqlite"));
+    }
+    const hpql = loadHpqlSync();
+    if (hpql === undefined) return null;
+    let db: ReturnType<HpqlEmbeddedModule["Database"]["open"]> | undefined;
+    try {
+      db = hpql.Database.open(databasePath, {
+        readOnly: true,
+        encryption: { mode: "none" },
+        strictIndexes: false,
+      });
+      if (!db.querySql) return null;
+      const hasTable = db.querySql<{ readonly name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'",
+      );
+      if (hasTable.length === 0) return [];
+      return db
+        .querySql<{ readonly migration_id: number | bigint; readonly name: string }>(
+          "SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id",
+        )
+        .map((row) => ({ id: Number(row.migration_id), name: String(row.name) }));
+    } catch {
+      return null;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Read-only handle close is best effort.
+      }
+    }
+  }
   let db: NodeSqlite.DatabaseSync;
   try {
     db = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
@@ -78,6 +145,13 @@ export function databaseMigrationHead(databasePath: string): number | undefined 
 
 /** Bytes in pages SQLite uses, without the freelist. Undefined when the database cannot be read. */
 export function databaseLiveBytes(databasePath: string): number | undefined {
+  if (isHpqlDatabasePath(databasePath)) {
+    try {
+      return NodeFS.statSync(databasePath).size;
+    } catch {
+      return undefined;
+    }
+  }
   try {
     const db = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
     try {

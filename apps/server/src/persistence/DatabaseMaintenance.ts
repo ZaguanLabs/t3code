@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -341,6 +342,20 @@ const make = Effect.gen(function* () {
   const inspect = Effect.fn("DatabaseMaintenance.inspect")(
     function* (databasePath: string) {
       const { resolved, file } = yield* locate(databasePath);
+      if (databasePath.endsWith(".hpqldb")) {
+        const legacy = legacyPath(databasePath);
+        const legacyDatabaseBytes = (yield* fs.exists(legacy))
+          ? Number((yield* fs.stat(legacy)).size)
+          : null;
+        return {
+          databaseBytes: Number(file.size),
+          reclaimableBytes: 0,
+          autoVacuum: 2,
+          file,
+          legacyDatabaseBytes,
+          legacyOnlyRecords: null,
+        };
+      }
       const storage = yield* readStorage.pipe(
         Effect.provide(NodeSqliteClient.layer({ filename: resolved, readonly: true })),
       );
@@ -374,6 +389,51 @@ const make = Effect.gen(function* () {
       const { resolved, file } = yield* locate(databasePath);
       if (!sameDatabase(target.file, file)) {
         return yield* new DatabaseRepairChangedError({ path: databasePath });
+      }
+      if (databasePath.endsWith(".hpqldb")) {
+        const onExit = "requestedAt" in target;
+        if (onExit) {
+          const age = (yield* Clock.currentTimeMillis) - target.requestedAt;
+          if (age < 0 || age > Duration.toMillis(Duration.minutes(5))) {
+            return yield* new DatabaseRepairExpiredError({ path: databasePath });
+          }
+        }
+        const hpqlResult = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
+          const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+          yield* checkMigrations();
+          yield* onStep("prune-events");
+          const summary = yield* maintenance.pruneEventStore(Effect.void, { offline: true });
+          yield* onStep("vacuum");
+          if (hpqlDb !== undefined) {
+            yield* Effect.tryPromise({
+              try: () => hpqlDb.compactAsync(),
+              catch: (cause) => new DatabaseCompactError({ path: databasePath, cause }),
+            });
+            yield* onStep("checkpoint");
+            yield* Effect.tryPromise({
+              try: () => hpqlDb.checkpointAsync(),
+              catch: (cause) => new DatabaseCompactError({ path: databasePath, cause }),
+            });
+          }
+          return summary;
+        }).pipe(
+          Effect.provide(
+            ProjectionMaintenance.layer.pipe(
+              Layer.provideMerge(NodeHpqlClient.layer({ filename: resolved, dialect: "sqlite" })),
+            ),
+          ),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        );
+        const afterBytes = Number((yield* fs.stat(databasePath)).size);
+        return {
+          beforeBytes: Number(file.size),
+          afterBytes,
+          deletedEventCount: hpqlResult.deletedEventCount,
+          deletedReceiptCount: hpqlResult.deletedReceiptCount,
+        };
       }
       yield* checkBeforeMaintenance(resolved);
       // Never create an empty database if the inspected file disappears before open.

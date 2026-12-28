@@ -45,7 +45,7 @@ export interface SqliteClientConfig {
 }
 
 // SqlClient masks transaction acquisition, so readOnly carries the caller's interruption policy.
-const ReadOnly = Context.Reference<typeof Effect.interruptible | undefined>(
+export const ReadOnly = Context.Reference<typeof Effect.interruptible | undefined>(
   "@t3tools/shared/nodeSqliteClient/ReadOnly",
   { defaultValue: () => undefined },
 );
@@ -412,9 +412,16 @@ const deferredBegins = new WeakMap<
     onFailure: (error: SqlError.SqlError) => void,
   ) => Effect.Effect<void, SqlError.SqlError>
 >();
-const AtomicWrite = Context.Reference<boolean>("@t3tools/shared/nodeSqliteClient/AtomicWrite", {
-  defaultValue: () => false,
-});
+export const AtomicWrite = Context.Reference<boolean>(
+  "@t3tools/shared/nodeSqliteClient/AtomicWrite",
+  {
+    defaultValue: () => false,
+  },
+);
+
+export const registerAtomicBatchClient = (client: Client.SqlClient): void => {
+  workerClients.add(client);
+};
 
 /** Hold one writer reservation across a failed batch and any ordered retries. */
 export const withAtomicBatches = Effect.fn("SqliteClient.withAtomicBatches")(function* <A, E, R>(

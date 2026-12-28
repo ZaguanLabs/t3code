@@ -14,10 +14,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
@@ -68,6 +70,10 @@ export const ServerRestart = Context.Reference<Effect.Effect<void> | null>(
 
 const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
+class HpqlCompactError extends Schema.TaggedError<HpqlCompactError>()("HpqlCompactError", {
+  cause: Schema.Defect(),
+}) {}
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
@@ -117,7 +123,16 @@ const make = Effect.gen(function* () {
           return layout;
         }),
   );
+  const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
   const readPages = Effect.gen(function* () {
+    if (hpqlDb !== undefined) {
+      const stat = yield* fs.stat(config.dbPath).pipe(Effect.orElseSucceed(() => undefined));
+      return {
+        databaseBytes: stat === undefined ? 0 : Number(stat.size),
+        reclaimableBytes: 0,
+        incrementalVacuum: true,
+      };
+    }
     const { pageSize, incrementalVacuum } = yield* readLayout;
     const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
     const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
@@ -156,6 +171,19 @@ const make = Effect.gen(function* () {
 
   // Succeeds with whether the pass stopped at the page limit.
   const reclaimPass = Effect.suspend(() => {
+    if (hpqlDb !== undefined) {
+      return Effect.tryPromise({
+        try: () => hpqlDb.compactMinorAsync(),
+        catch: (cause) => new HpqlCompactError({ cause }),
+      }).pipe(
+        Effect.as(false),
+        Effect.catch((cause) =>
+          Effect.logWarning("HPQL space compaction failed", { cause }).pipe(Effect.as(false)),
+        ),
+        Effect.withTracerEnabled(false),
+        Effect.withSpan("DatabaseStorage.reclaim"),
+      );
+    }
     let reclaimed = 0;
     let heldMs = 0;
     let batchSize = RECLAIM_MIN_BATCH_SIZE;

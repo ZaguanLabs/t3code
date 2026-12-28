@@ -36,6 +36,11 @@ export type RuntimeMode = typeof RuntimeMode.Type;
 export const StartupPresentation = Schema.Literals(["browser", "headless"]);
 export type StartupPresentation = typeof StartupPresentation.Type;
 
+export type StorageBackend = "sqlite" | "hpql";
+
+export const resolveStorageBackend = (): StorageBackend =>
+  process.env.T3CODE_STORAGE_BACKEND === "hpql" ? "hpql" : "sqlite";
+
 export interface ServerDerivedPaths {
   readonly stateDir: string;
   readonly dbPath: string;
@@ -62,6 +67,7 @@ export interface ServerDerivedPaths {
 
 export interface DeriveServerPathsOptions {
   readonly baseDirIsExplicit?: boolean;
+  readonly storageBackend?: StorageBackend | undefined;
 }
 
 export class ServerConfig extends Context.Service<
@@ -160,7 +166,8 @@ export const deriveServerPaths = Effect.fn(function* (
     baseDir,
     devUrl !== undefined && !options.baseDirIsExplicit ? "dev" : "userdata",
   );
-  const dbPath = join(stateDir, "statev2.sqlite");
+  const storageBackend = options.storageBackend ?? resolveStorageBackend();
+  const dbPath = join(stateDir, storageBackend === "hpql" ? "statev2.hpqldb" : "statev2.sqlite");
   const attachmentsDir = join(stateDir, "attachments");
   const logsDir = join(stateDir, "logs");
   const providerLogsDir = join(logsDir, "provider");

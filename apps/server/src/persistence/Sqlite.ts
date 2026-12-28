@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import * as CliError from "effect/cli/CliError";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import {
@@ -20,6 +21,7 @@ import {
 } from "./Migrations.ts";
 import { missingDatabaseError } from "./databaseMigrationHead.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
+import { migrateSqliteToHpql } from "./migrateSqliteToHpql.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
@@ -47,6 +49,7 @@ export class ServerOwnsDatabaseError extends Schema.TaggedError<ServerOwnsDataba
 const DAMAGED_SQLITE_CODES = new Set([11, 26]);
 
 const isDamagedDatabase = (error: SqlError.SqlError): boolean => {
+  if (NodeHpqlClient.isHpqlCorruptError(error)) return true;
   const seen = new Set<unknown>();
   let cause: unknown = error.cause;
   while (Predicate.isObject(cause) && !seen.has(cause)) {
@@ -103,9 +106,22 @@ const makeLayerSetup = <E, R>(
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
       const cli = options?.cli === true;
       const startedAtMs = openStartedAtMs ?? (yield* Clock.currentTimeMillis);
       openStartedAtMs = undefined;
+      if (hpqlDb !== undefined) {
+        if (!hpqlDb.isReadOnly) {
+          hpqlDb.setDurability("normal");
+        }
+        const { latest } = yield* checkMigrations();
+        if (latest < BUILD_MIGRATION_HEAD) {
+          yield* migrate;
+        }
+        lastSetup.durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAtMs);
+        lastSetup.migrated = latest < BUILD_MIGRATION_HEAD;
+        return;
+      }
       // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
       yield* sql`PRAGMA busy_timeout = 5000;`;
       const { latest } = yield* checkMigrations();
@@ -213,7 +229,31 @@ const makeLayerFromPath = <E, R>(
 
 export const layerFromPath = makeLayerFromPath(() => layerSetup);
 
-export const layerMemory = NodeSqliteClient.layerMemory(layerSetup);
+export const layerHpqlFromPath = (dbPath: string) =>
+  Layer.provideMerge(
+    layerSetup,
+    NodeHpqlClient.layer({
+      filename: dbPath,
+      dialect: "sqlite",
+      spanAttributes: {
+        "db.name": dbPath.split(/[\\/]/).at(-1) ?? "statev2.hpqldb",
+        "service.name": "t3code-server",
+      },
+    }),
+  );
+
+export const layerHpqlMemory = Layer.provideMerge(
+  layerSetup,
+  NodeHpqlClient.layer({ filename: ":memory:", dialect: "sqlite" }),
+);
+
+const sqliteLayerMemory = NodeSqliteClient.layerMemory(layerSetup);
+
+export const layerMemory = Layer.unwrap(
+  Effect.sync(() =>
+    ServerConfig.resolveStorageBackend() === "hpql" ? layerHpqlMemory : sqliteLayerMemory,
+  ),
+);
 
 const makeLayerConfig = <E, R>(
   fromPath: (dbPath: string) => Layer.Layer<SqlClient.SqlClient, E, R>,
@@ -221,6 +261,37 @@ const makeLayerConfig = <E, R>(
   Layer.unwrap(
     Effect.gen(function* () {
       const { dbPath } = yield* ServerConfig.ServerConfig;
+      if (dbPath.endsWith(".hpqldb")) {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        if (!(yield* fs.exists(dbPath))) {
+          const dir = path.dirname(dbPath);
+          const v2Sqlite = path.join(dir, "statev2.sqlite");
+          const v1Sqlite = path.join(dir, "state.sqlite");
+          const sourceSqlite = (yield* fs.exists(v2Sqlite))
+            ? v2Sqlite
+            : (yield* fs.exists(v1Sqlite))
+              ? v1Sqlite
+              : undefined;
+          if (sourceSqlite !== undefined) {
+            const migrated = yield* migrateSqliteToHpql(sourceSqlite, dbPath);
+            if (migrated.migrated) {
+              yield* Effect.logInfo("Migrated SQLite database to HPQL.", {
+                sourcePath: sourceSqlite,
+                destinationPath: dbPath,
+                tableCount: migrated.tableCount,
+                totalRows: migrated.totalRows,
+                sqliteBytes: migrated.sqliteBytes,
+                hpqlBytes: migrated.hpqlBytes,
+                durationMs: migrated.durationMs,
+              });
+            }
+          }
+        }
+        return fromPath(dbPath).pipe(
+          Layer.provide(Layer.succeed(SqliteClientLayer, NodeHpqlClient.layer)),
+        );
+      }
       yield* initializeV2Database(dbPath);
       return fromPath(dbPath);
     }),
