@@ -1021,6 +1021,12 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!**/node_modules/@cursor/sdk-*/**/*",
   "!apps/desktop/prod-resources/cursor-sdk",
   "!apps/desktop/prod-resources/cursor-sdk/**/*",
+  "!apps/desktop/prod-resources/hpql-embedded",
+  "!apps/desktop/prod-resources/hpql-embedded/**/*",
+  "!.pnpm-store",
+  "!.pnpm-store/**/*",
+  "!patches",
+  "!patches/**/*",
   // The installed Claude CLI is supplied explicitly; exclude optional bundled executables, retaining SDK JavaScript.
   "!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**/*",
   "!**/*.map",
@@ -4591,6 +4597,9 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
+  // pnpm writes a local store inside stageAppDir when /tmp is on a different mount from $HOME.
+  yield* fs.remove(path.join(stageAppDir, ".pnpm-store"), { recursive: true, force: true });
+  yield* fs.remove(path.join(stageAppDir, "patches"), { recursive: true, force: true });
   yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
   if (options.platform !== "win") {
