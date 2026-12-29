@@ -245,6 +245,7 @@ export interface HpqlTransaction {
 export interface HpqlBulkLoader {
   push(table: string, values: ReadonlyArray<HpqlValue>): this;
   extend(table: string, rows: ReadonlyArray<ReadonlyArray<HpqlValue>>): this;
+  extendAsync?(table: string, rows: ReadonlyArray<ReadonlyArray<HpqlValue>>): Promise<void>;
   readonly bufferedRows: number;
   readonly bufferedBytes: number;
   flushChunk(): number;
@@ -265,6 +266,12 @@ export interface HpqlFtsSearchOptions {
   readonly minShouldMatch?: number | undefined;
   readonly maxPostingsPerTerm?: number | null | undefined;
   readonly earlyStop?: boolean | undefined;
+}
+
+export interface HpqlImportSqliteNativeOptions {
+  readonly flushBytes?: number | undefined;
+  readonly batchRows?: number | undefined;
+  readonly compact?: boolean | undefined;
 }
 
 export interface HpqlImportSqliteStats {
@@ -364,6 +371,14 @@ export interface HpqlDatabase {
   compactMinorAsync(): Promise<boolean>;
   refreshSnapshot(): boolean;
   refreshSnapshotAsync(): Promise<boolean>;
+  importSqliteNative?(
+    sqlitePath: string,
+    options?: HpqlImportSqliteNativeOptions,
+  ): HpqlImportSqliteStats;
+  importSqliteNativeAsync?(
+    sqlitePath: string,
+    options?: HpqlImportSqliteNativeOptions,
+  ): Promise<HpqlImportSqliteStats>;
 }
 
 export interface HpqlEmbeddedModule {

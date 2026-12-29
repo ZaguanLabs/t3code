@@ -38,6 +38,18 @@ if (hasHpqlModule) {
             ${JSON.stringify({ id: "thread-1", title: "HPQL Migration Test", notes: "x".repeat(4096) })}
           )
         `;
+        // Insert and delete a leading row to create a rowid gap (msg-1 gets rowid = 2) and
+        // confirm native import preserves exact rowids for FTS5 joins.
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_messages (
+            message_id, thread_id, role, streaming, created_at, updated_at, payload_json
+          ) VALUES (
+            'msg-deleted', 'thread-1', 'assistant', 0,
+            '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z',
+            ${JSON.stringify({ id: "msg-deleted", text: "removed before migration" })}
+          )
+        `;
+        yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'msg-deleted'`;
         yield* sql`
           INSERT INTO orchestration_v2_projection_messages (
             message_id, thread_id, role, streaming, created_at, updated_at, payload_json

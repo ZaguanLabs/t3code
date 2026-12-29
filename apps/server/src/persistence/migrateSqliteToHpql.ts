@@ -65,8 +65,8 @@ interface SqliteSchemaRow {
 
 type HpqlColumnKind = "i64" | "f64" | "bytes" | "str";
 
-const DEFAULT_BULK_CHUNK_BYTES = 64 * 1024 * 1024;
-const BULK_EXTEND_BATCH_ROWS = 4000;
+const DEFAULT_BULK_CHUNK_BYTES = 128 * 1024 * 1024;
+const BULK_EXTEND_BATCH_ROWS = 16_384;
 const KIND_I64 = 0;
 const KIND_F64 = 1;
 const KIND_BYTES = 2;
@@ -269,6 +269,7 @@ const bulkLoadMessageSearchIndexes = async (
   virtualTableNames: ReadonlySet<string>,
   physicalTableNames: ReadonlySet<string>,
   chunkBytes: number,
+  preserveOriginalRowid: boolean,
 ): Promise<void> => {
   const hasMain = virtualTableNames.has("orchestration_v2_message_search");
   const hasCjk = virtualTableNames.has("orchestration_v2_message_cjk_search");
@@ -287,8 +288,12 @@ const bulkLoadMessageSearchIndexes = async (
   const hasSearchText = msgColNames.has("search_text");
   const hasCjkCol = hasCjk && msgColNames.has("cjk_bigrams");
 
+  const rowidExpr = preserveOriginalRowid
+    ? "rowid AS hpql_rowid"
+    : "ROW_NUMBER() OVER (ORDER BY rowid ASC) AS hpql_rowid";
+
   const cteCols = [
-    "ROW_NUMBER() OVER (ORDER BY rowid ASC) AS hpql_rowid",
+    rowidExpr,
     "thread_id",
     "role",
     "streaming",
@@ -297,7 +302,7 @@ const bulkLoadMessageSearchIndexes = async (
     ...(hasCjkCol ? ["cjk_bigrams"] : []),
   ].join(", ");
 
-  // HPQL BulkLoader assigns dense 1..N rowids in ORDER BY rowid ASC order, matching ROW_NUMBER().
+  // Native import preserves exact SQLite cell_rowid; JS BulkLoader assigns dense 1..N rowids.
   const stmt = sqlite.prepare(`
     WITH numbered AS (
       SELECT ${cteCols}
@@ -310,12 +315,33 @@ const bulkLoadMessageSearchIndexes = async (
     FROM numbered
     WHERE ${indexedMessageConditionSql("numbered")}
       ${hasMain && !hasCjkCol ? "AND json_extract(numbered.payload_json, '$.text') IS NOT NULL" : ""}
+    ORDER BY hpql_rowid ASC
   `);
   stmt.setReturnArrays(true);
 
   const mainBatch: Array<Array<HpqlValue>> = [];
   const cjkBatch: Array<Array<HpqlValue>> = [];
   let batchBytes = 0;
+
+  const flushBatches = async () => {
+    if (mainBatch.length > 0) {
+      if (loader.extendAsync !== undefined) {
+        await loader.extendAsync("orchestration_v2_message_search", mainBatch);
+      } else {
+        loader.extend("orchestration_v2_message_search", mainBatch);
+      }
+      mainBatch.length = 0;
+    }
+    if (cjkBatch.length > 0) {
+      if (loader.extendAsync !== undefined) {
+        await loader.extendAsync("orchestration_v2_message_cjk_search", cjkBatch);
+      } else {
+        loader.extend("orchestration_v2_message_cjk_search", cjkBatch);
+      }
+      cjkBatch.length = 0;
+    }
+    batchBytes = 0;
+  };
 
   for (const rawRow of stmt.iterate()) {
     const arr = rawRow as unknown as ReadonlyArray<unknown>;
@@ -337,26 +363,13 @@ const bulkLoadMessageSearchIndexes = async (
       cjkBatch.length >= BULK_EXTEND_BATCH_ROWS ||
       batchBytes >= chunkBytes
     ) {
-      if (mainBatch.length > 0) {
-        loader.extend("orchestration_v2_message_search", mainBatch);
-        mainBatch.length = 0;
-      }
-      if (cjkBatch.length > 0) {
-        loader.extend("orchestration_v2_message_cjk_search", cjkBatch);
-        cjkBatch.length = 0;
-      }
-      batchBytes = 0;
+      await flushBatches();
       if (loader.bufferedBytes >= chunkBytes) {
         await loader.flushChunkAsync();
       }
     }
   }
-  if (mainBatch.length > 0) {
-    loader.extend("orchestration_v2_message_search", mainBatch);
-  }
-  if (cjkBatch.length > 0) {
-    loader.extend("orchestration_v2_message_cjk_search", cjkBatch);
-  }
+  await flushBatches();
 };
 
 const sqliteTotalFileBytes = Effect.fn("sqliteTotalFileBytes")(function* (sqlitePath: string) {
@@ -493,9 +506,61 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
           const executeHpqlSql = hpql.executeSql.bind(hpql);
           const queryHpqlSql = hpql.querySql.bind(hpql);
           const queryHpqlSqlAsync = hpql.querySqlAsync.bind(hpql);
+          const physicalTableNames = new Set(physicalTables.map((t) => t.name));
 
-          // Create all tables, indexes, virtual tables, and triggers before BulkLoader so
-          // indexes populate in one pass without post-load table scans; BulkLoader bypasses triggers.
+          if (hpql.importSqliteNativeAsync !== undefined) {
+            const nativeStats = await hpql.importSqliteNativeAsync(sourcePath, {
+              flushBytes: chunkBytes,
+              batchRows: BULK_EXTEND_BATCH_ROWS,
+              compact: false,
+            });
+
+            const ftsLoader = hpql.bulkLoader();
+            await bulkLoadMessageSearchIndexes(
+              sqlite,
+              ftsLoader,
+              virtualTableNames,
+              physicalTableNames,
+              chunkBytes,
+              true,
+            );
+            await ftsLoader.finishAsync();
+
+            if (options.compact !== false && hpql.segmentCount() > 1) {
+              await hpql.compactAsync();
+            }
+            await hpql.checkpointAsync();
+
+            let actualPhysicalRows = 0;
+            for (const table of physicalTables) {
+              const rows = await queryHpqlSqlAsync<{ readonly cnt: number | bigint }>(
+                `SELECT COUNT(*) AS cnt FROM ${quoteSqliteIdent(table.name)}`,
+              );
+              actualPhysicalRows += Number(rows[0]?.cnt ?? 0);
+            }
+            const allVirtualTablesContentless = virtualTableRows.every((v) =>
+              /\bcontent\s*=\s*(?:''|"")/i.test(v.sql ?? ""),
+            );
+            if (allVirtualTablesContentless && actualPhysicalRows !== nativeStats.rows) {
+              throw new Error(
+                `Row count mismatch after native SQLite migration: imported ${nativeStats.rows}, verified ${actualPhysicalRows}`,
+              );
+            }
+
+            hpql.close();
+            hpql = undefined;
+
+            return {
+              tableCount: physicalTables.length,
+              indexCount: nativeStats.indexes,
+              triggerCount: nativeStats.triggers,
+              totalRows: actualPhysicalRows,
+              skippedExpressionIndexes: [] as ReadonlyArray<string>,
+            };
+          }
+
+          // Fallback for older @hpql/embedded builds without importSqliteNativeAsync:
+          // create all DDL before BulkLoader so indexes populate in one pass.
           const ddlTx = hpql.beginTransaction();
           const execDdl = ddlTx.executeSql?.bind(ddlTx) ?? executeHpqlSql;
           for (const table of physicalTables) {
@@ -523,7 +588,6 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
           const plans = physicalTables.map((table) =>
             buildTableCopyPlan(sqlite, queryHpqlSql, table),
           );
-          const physicalTableNames = new Set(physicalTables.map((t) => t.name));
 
           const loader = hpql.bulkLoader();
           const expectedCounts = new Map<string, number>();
@@ -557,7 +621,11 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
                       : 8;
               }
               if (batch.length >= BULK_EXTEND_BATCH_ROWS || batchApproxBytes >= chunkBytes) {
-                loader.extend(plan.name, batch);
+                if (loader.extendAsync !== undefined) {
+                  await loader.extendAsync(plan.name, batch);
+                } else {
+                  loader.extend(plan.name, batch);
+                }
                 batch.length = 0;
                 batchApproxBytes = 0;
                 if (loader.bufferedBytes >= chunkBytes) {
@@ -566,7 +634,11 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
               }
             }
             if (batch.length > 0) {
-              loader.extend(plan.name, batch);
+              if (loader.extendAsync !== undefined) {
+                await loader.extendAsync(plan.name, batch);
+              } else {
+                loader.extend(plan.name, batch);
+              }
               batch.length = 0;
             }
             if (loader.bufferedBytes >= chunkBytes) {
@@ -582,6 +654,7 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
             virtualTableNames,
             physicalTableNames,
             chunkBytes,
+            false,
           );
 
           await loader.finishAsync();
