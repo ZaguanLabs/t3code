@@ -9,7 +9,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "./Migrations.ts";
 import { migrateSqliteToHpql } from "./migrateSqliteToHpql.ts";
-import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
 
 const hasHpqlModule = await NodeHpqlClient.loadHpqlEmbeddedModule()
   .then(() => true)
@@ -79,6 +78,15 @@ if (hasHpqlModule) {
         `;
         assert.isAbove(Number(migrations[0]?.cnt ?? 0), 180);
 
+        // FTS5 is populated directly during BulkLoader migration — searchable immediately!
+        const initialHits = yield* sql<{ readonly message_id: string }>`
+          SELECT m.message_id
+          FROM orchestration_v2_message_search AS s
+          INNER JOIN orchestration_v2_projection_messages AS m ON m.rowid = s.rowid
+          WHERE orchestration_v2_message_search MATCH ${'"LZ4 compression"'}
+        `;
+        assert.deepEqual(initialHits, [{ message_id: "msg-1" }]);
+
         // Simulate a database migrated from an earlier schema (e.g. 185 -> 190) and verify
         // DEFAULT CURRENT_TIMESTAMP on effect_sql_migrations + pending migrations succeed.
         yield* sql`DROP TABLE IF EXISTS launch_notices`;
@@ -99,15 +107,23 @@ if (hasHpqlModule) {
           assert.isNotEmpty(row.created_at);
         }
 
-        // Verify FTS5 rebuild populates contentless FTS5 indexes cleanly.
-        yield* rebuildMessageSearch(sql);
-        const searchHits = yield* sql<{ readonly message_id: string }>`
+        // Verify triggers installed before BulkLoader fire properly on new inserts after migration.
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_messages (
+            message_id, thread_id, role, streaming, created_at, updated_at, payload_json
+          ) VALUES (
+            'msg-2', 'thread-1', 'assistant', 0,
+            '2026-12-29T00:00:02.000Z', '2026-12-29T00:00:02.000Z',
+            ${JSON.stringify({ id: "msg-2", text: "Post-migration trigger indexing works!" })}
+          )
+        `;
+        const triggerHits = yield* sql<{ readonly message_id: string }>`
           SELECT m.message_id
           FROM orchestration_v2_message_search AS s
           INNER JOIN orchestration_v2_projection_messages AS m ON m.rowid = s.rowid
-          WHERE orchestration_v2_message_search MATCH ${'"LZ4 compression"'}
+          WHERE orchestration_v2_message_search MATCH ${'"trigger indexing"'}
         `;
-        assert.deepEqual(searchHits, [{ message_id: "msg-1" }]);
+        assert.deepEqual(triggerHits, [{ message_id: "msg-2" }]);
       }).pipe(Effect.provide(NodeHpqlClient.layer({ filename: hpqlPath, dialect: "sqlite" })));
 
       // Second call is an idempotent no-op when destination already exists.

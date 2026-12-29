@@ -8,6 +8,11 @@ import * as Schema from "effect/Schema";
 import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import type { HpqlValue } from "@t3tools/shared/nodeHpqlClient";
 
+import {
+  foldedMessageSearchTextSql,
+  indexedMessageConditionSql,
+} from "../orchestration-v2/messageSearchIndex.ts";
+
 export class SqliteToHpqlMigrationError extends Schema.TaggedError<SqliteToHpqlMigrationError>()(
   "SqliteToHpqlMigrationError",
   {
@@ -60,7 +65,26 @@ interface SqliteSchemaRow {
 
 type HpqlColumnKind = "i64" | "f64" | "bytes" | "str";
 
-const DEFAULT_BULK_CHUNK_BYTES = 1_200_000;
+const DEFAULT_BULK_CHUNK_BYTES = 64 * 1024 * 1024;
+const BULK_EXTEND_BATCH_ROWS = 4000;
+const KIND_I64 = 0;
+const KIND_F64 = 1;
+const KIND_BYTES = 2;
+const KIND_STR = 3;
+type HpqlColumnKindCode = 0 | 1 | 2 | 3;
+
+const kindToCode = (kind: HpqlColumnKind): HpqlColumnKindCode => {
+  switch (kind) {
+    case "i64":
+      return KIND_I64;
+    case "f64":
+      return KIND_F64;
+    case "bytes":
+      return KIND_BYTES;
+    case "str":
+      return KIND_STR;
+  }
+};
 
 const isProcessAlive = (pid: number): boolean => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -100,59 +124,71 @@ export const mapSqliteTypeToHpql = (rawType: string): HpqlColumnKind => {
   return "str";
 };
 
-const coerceValueForHpql = (value: unknown, kind: HpqlColumnKind, nullable: boolean): HpqlValue => {
-  if (value === null || value === undefined) {
-    if (nullable) return null;
-    switch (kind) {
-      case "i64":
-        return 0;
-      case "f64":
-        return 0.0;
-      case "bytes":
-        return new Uint8Array(0);
-      case "str":
-        return "";
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+const coerceRowForHpql = (
+  raw: ReadonlyArray<unknown>,
+  kinds: ReadonlyArray<HpqlColumnKindCode>,
+  nullables: ReadonlyArray<boolean>,
+): Array<HpqlValue> => {
+  const len = kinds.length;
+  const out = new Array<HpqlValue>(len);
+  for (let i = 0; i < len; i += 1) {
+    const value = raw[i];
+    const kind = kinds[i]!;
+    if (value === null || value === undefined) {
+      if (nullables[i]) {
+        out[i] = null;
+      } else if (kind === KIND_STR) {
+        out[i] = "";
+      } else if (kind === KIND_I64) {
+        out[i] = 0;
+      } else if (kind === KIND_F64) {
+        out[i] = 0.0;
+      } else {
+        out[i] = new Uint8Array(0);
+      }
+      continue;
+    }
+    if (kind === KIND_STR) {
+      out[i] =
+        typeof value === "string"
+          ? value
+          : value instanceof Uint8Array
+            ? textDecoder.decode(value)
+            : String(value);
+    } else if (kind === KIND_I64) {
+      if (typeof value === "number") {
+        out[i] = Math.trunc(value);
+      } else if (typeof value === "bigint") {
+        out[i] = value;
+      } else if (typeof value === "boolean") {
+        out[i] = value ? 1 : 0;
+      } else {
+        const parsed = Number.parseInt(String(value), 10);
+        out[i] = Number.isNaN(parsed) ? 0 : parsed;
+      }
+    } else if (kind === KIND_F64) {
+      if (typeof value === "number") {
+        out[i] = value;
+      } else if (typeof value === "bigint") {
+        out[i] = Number(value);
+      } else {
+        const parsed = Number.parseFloat(String(value));
+        out[i] = Number.isNaN(parsed) ? 0.0 : parsed;
+      }
+    } else if (value instanceof Uint8Array) {
+      out[i] = value;
+    } else if (ArrayBuffer.isView(value)) {
+      out[i] = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    } else if (value instanceof ArrayBuffer) {
+      out[i] = new Uint8Array(value);
+    } else {
+      out[i] = textEncoder.encode(String(value));
     }
   }
-  switch (kind) {
-    case "i64": {
-      if (typeof value === "bigint") return value;
-      if (typeof value === "number") return Math.trunc(value);
-      if (typeof value === "boolean") return value ? 1 : 0;
-      if (typeof value === "string") {
-        const parsed = Number.parseInt(value, 10);
-        return Number.isNaN(parsed) ? 0 : parsed;
-      }
-      return 0;
-    }
-    case "f64": {
-      if (typeof value === "number") return value;
-      if (typeof value === "bigint") return Number(value);
-      if (typeof value === "string") {
-        const parsed = Number.parseFloat(value);
-        return Number.isNaN(parsed) ? 0.0 : parsed;
-      }
-      return 0.0;
-    }
-    case "bytes": {
-      if (value instanceof Uint8Array) return value;
-      if (ArrayBuffer.isView(value)) {
-        return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      }
-      if (value instanceof ArrayBuffer) return new Uint8Array(value);
-      return new TextEncoder().encode(String(value));
-    }
-    case "str": {
-      if (typeof value === "string") return value;
-      if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") {
-        return String(value);
-      }
-      if (value instanceof Uint8Array) {
-        return new TextDecoder().decode(value);
-      }
-      return String(value);
-    }
-  }
+  return out;
 };
 
 const isFtsShadowTable = (tableName: string, virtualTables: ReadonlySet<string>): boolean => {
@@ -175,10 +211,12 @@ interface TableCopyPlan {
   readonly isWithoutRowid: boolean;
   readonly columns: ReadonlyArray<{
     readonly name: string;
-    readonly kind: HpqlColumnKind;
+    readonly kind: HpqlColumnKindCode;
     readonly nullable: boolean;
     readonly syntheticRowid: boolean;
   }>;
+  readonly kinds: ReadonlyArray<HpqlColumnKindCode>;
+  readonly nullables: ReadonlyArray<boolean>;
 }
 
 const buildTableCopyPlan = (
@@ -203,14 +241,14 @@ const buildTableCopyPlan = (
     if (hasSyntheticRowid && index === 0) {
       return {
         name: "rowid",
-        kind: "i64" as const,
+        kind: KIND_I64 as HpqlColumnKindCode,
         nullable: false,
         syntheticRowid: true,
       };
     }
     return {
       name: col.name,
-      kind: mapSqliteTypeToHpql(String(col.type ?? "")),
+      kind: kindToCode(mapSqliteTypeToHpql(String(col.type ?? ""))),
       nullable: Number(col.pk) === 0 && Number(col.notnull) === 0,
       syntheticRowid: false,
     };
@@ -220,7 +258,105 @@ const buildTableCopyPlan = (
     name: table.name,
     isWithoutRowid: /\bWITHOUT\s+ROWID\b/i.test(table.sql ?? ""),
     columns,
+    kinds: columns.map((c) => c.kind),
+    nullables: columns.map((c) => c.nullable),
   };
+};
+
+const bulkLoadMessageSearchIndexes = async (
+  sqlite: NodeSqlite.DatabaseSync,
+  loader: NodeHpqlClient.HpqlBulkLoader,
+  virtualTableNames: ReadonlySet<string>,
+  physicalTableNames: ReadonlySet<string>,
+  chunkBytes: number,
+): Promise<void> => {
+  const hasMain = virtualTableNames.has("orchestration_v2_message_search");
+  const hasCjk = virtualTableNames.has("orchestration_v2_message_cjk_search");
+  if (
+    (!hasMain && !hasCjk) ||
+    !physicalTableNames.has("orchestration_v2_projection_messages") ||
+    !physicalTableNames.has("orchestration_v2_projection_threads")
+  ) {
+    return;
+  }
+
+  const msgCols = sqlite
+    .prepare(`PRAGMA table_info("orchestration_v2_projection_messages")`)
+    .all() as unknown as ReadonlyArray<SqliteTableInfoRow>;
+  const msgColNames = new Set(msgCols.map((c) => c.name));
+  const hasSearchText = msgColNames.has("search_text");
+  const hasCjkCol = hasCjk && msgColNames.has("cjk_bigrams");
+
+  const cteCols = [
+    "ROW_NUMBER() OVER (ORDER BY rowid ASC) AS hpql_rowid",
+    "thread_id",
+    "role",
+    "streaming",
+    "payload_json",
+    ...(hasSearchText ? ["search_text"] : []),
+    ...(hasCjkCol ? ["cjk_bigrams"] : []),
+  ].join(", ");
+
+  // HPQL BulkLoader assigns dense 1..N rowids in ORDER BY rowid ASC order, matching ROW_NUMBER().
+  const stmt = sqlite.prepare(`
+    WITH numbered AS (
+      SELECT ${cteCols}
+      FROM orchestration_v2_projection_messages
+    )
+    SELECT
+      hpql_rowid,
+      ${hasMain ? foldedMessageSearchTextSql("numbered", hasSearchText) : "NULL"} AS fts_text,
+      ${hasCjkCol ? "cjk_bigrams" : "NULL"} AS cjk_text
+    FROM numbered
+    WHERE ${indexedMessageConditionSql("numbered")}
+      ${hasMain && !hasCjkCol ? "AND json_extract(numbered.payload_json, '$.text') IS NOT NULL" : ""}
+  `);
+  stmt.setReturnArrays(true);
+
+  const mainBatch: Array<Array<HpqlValue>> = [];
+  const cjkBatch: Array<Array<HpqlValue>> = [];
+  let batchBytes = 0;
+
+  for (const rawRow of stmt.iterate()) {
+    const arr = rawRow as unknown as ReadonlyArray<unknown>;
+    const rowid = typeof arr[0] === "bigint" ? arr[0] : Math.trunc(Number(arr[0]));
+    const mainText = arr[1];
+    const cjkText = arr[2];
+    if (hasMain && mainText !== null && mainText !== undefined) {
+      const str = String(mainText);
+      mainBatch.push([rowid, str]);
+      batchBytes += str.length + 16;
+    }
+    if (hasCjkCol && cjkText !== null && cjkText !== undefined) {
+      const str = String(cjkText);
+      cjkBatch.push([rowid, str]);
+      batchBytes += str.length + 16;
+    }
+    if (
+      mainBatch.length >= BULK_EXTEND_BATCH_ROWS ||
+      cjkBatch.length >= BULK_EXTEND_BATCH_ROWS ||
+      batchBytes >= chunkBytes
+    ) {
+      if (mainBatch.length > 0) {
+        loader.extend("orchestration_v2_message_search", mainBatch);
+        mainBatch.length = 0;
+      }
+      if (cjkBatch.length > 0) {
+        loader.extend("orchestration_v2_message_cjk_search", cjkBatch);
+        cjkBatch.length = 0;
+      }
+      batchBytes = 0;
+      if (loader.bufferedBytes >= chunkBytes) {
+        await loader.flushChunkAsync();
+      }
+    }
+  }
+  if (mainBatch.length > 0) {
+    loader.extend("orchestration_v2_message_search", mainBatch);
+  }
+  if (cjkBatch.length > 0) {
+    loader.extend("orchestration_v2_message_cjk_search", cjkBatch);
+  }
 };
 
 const sqliteTotalFileBytes = Effect.fn("sqliteTotalFileBytes")(function* (sqlitePath: string) {
@@ -336,11 +472,13 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
             (r) => r.type === "trigger" && !isFtsShadowTable(r.tbl_name, virtualTableNames),
           );
 
+          // Staging file is only atomically linked after finishAsync + checkpointAsync, so
+          // disabling per-DDL fsyncs here preserves crash safety while cutting import latency.
           hpql = hpqlModule.Database.open(stagedPath, {
             encryption: options.encryption ?? { mode: "none" },
             cacheBytes: 0,
             searchCacheBytes: 0,
-            durability: "normal",
+            durability: "none",
             strictIndexes: false,
           });
           if (
@@ -356,15 +494,36 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
           const queryHpqlSql = hpql.querySql.bind(hpql);
           const queryHpqlSqlAsync = hpql.querySqlAsync.bind(hpql);
 
+          // Create all tables, indexes, virtual tables, and triggers before BulkLoader so
+          // indexes populate in one pass without post-load table scans; BulkLoader bypasses triggers.
+          const ddlTx = hpql.beginTransaction();
+          const execDdl = ddlTx.executeSql?.bind(ddlTx) ?? executeHpqlSql;
           for (const table of physicalTables) {
             if (table.sql !== null) {
-              executeHpqlSql(table.sql);
+              execDdl(table.sql);
             }
           }
+          for (const index of indexRows) {
+            if (index.sql !== null) {
+              execDdl(index.sql);
+            }
+          }
+          for (const vtab of virtualTableRows) {
+            if (vtab.sql !== null) {
+              execDdl(vtab.sql);
+            }
+          }
+          for (const trigger of triggerRows) {
+            if (trigger.sql !== null) {
+              execDdl(trigger.sql);
+            }
+          }
+          ddlTx.commit();
 
           const plans = physicalTables.map((table) =>
             buildTableCopyPlan(sqlite, queryHpqlSql, table),
           );
+          const physicalTableNames = new Set(physicalTables.map((t) => t.name));
 
           const loader = hpql.bulkLoader();
           const expectedCounts = new Map<string, number>();
@@ -385,12 +544,11 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
 
             for (const rawRow of stmt.iterate()) {
               const arr = rawRow as unknown as ReadonlyArray<unknown>;
-              const converted = plan.columns.map((col, idx) =>
-                coerceValueForHpql(arr[idx], col.kind, col.nullable),
-              );
+              const converted = coerceRowForHpql(arr, plan.kinds, plan.nullables);
               batch.push(converted);
               tableRows += 1;
-              for (const val of converted) {
+              for (let i = 0; i < converted.length; i += 1) {
+                const val = converted[i];
                 batchApproxBytes +=
                   typeof val === "string"
                     ? val.length
@@ -398,7 +556,7 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
                       ? val.byteLength
                       : 8;
               }
-              if (batch.length >= 2000 || batchApproxBytes >= chunkBytes) {
+              if (batch.length >= BULK_EXTEND_BATCH_ROWS || batchApproxBytes >= chunkBytes) {
                 loader.extend(plan.name, batch);
                 batch.length = 0;
                 batchApproxBytes = 0;
@@ -418,23 +576,15 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
             totalRows += tableRows;
           }
 
-          await loader.finishAsync();
+          await bulkLoadMessageSearchIndexes(
+            sqlite,
+            loader,
+            virtualTableNames,
+            physicalTableNames,
+            chunkBytes,
+          );
 
-          for (const index of indexRows) {
-            if (index.sql !== null) {
-              executeHpqlSql(index.sql);
-            }
-          }
-          for (const vtab of virtualTableRows) {
-            if (vtab.sql !== null) {
-              executeHpqlSql(vtab.sql);
-            }
-          }
-          for (const trigger of triggerRows) {
-            if (trigger.sql !== null) {
-              executeHpqlSql(trigger.sql);
-            }
-          }
+          await loader.finishAsync();
 
           await hpql.checkpointAsync();
           if (options.compact !== false && hpql.segmentCount() > 1) {

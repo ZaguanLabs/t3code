@@ -13,15 +13,17 @@ import type * as SqlClient from "effect/sql/SqlClient";
 const BOOTSTRAP_PREFIX_WHITESPACE =
   "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
 
-export const nonPlaceholderMessageCondition = (sql: SqlClient.SqlClient, row = "messages") =>
-  sql.literal(`
+const nonPlaceholderMessageConditionSql = (row = "messages") => `
   CASE
     WHEN NOT json_valid(${row}.payload_json) THEN NULL
     WHEN substr(json_extract(${row}.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE
       THEN ltrim(substr(json_extract(${row}.payload_json, '$.text'), 12), '${BOOTSTRAP_PREFIX_WHITESPACE}')
     ELSE json_extract(${row}.payload_json, '$.text')
   END COLLATE BINARY <> '${ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.replaceAll("'", "''")}'
-`);
+`;
+
+export const nonPlaceholderMessageCondition = (sql: SqlClient.SqlClient, row = "messages") =>
+  sql.literal(nonPlaceholderMessageConditionSql(row));
 
 const excludedThreadSql = (alias: string) => `
   ${alias}.deleted_at IS NOT NULL
@@ -55,14 +57,7 @@ export const searchableThreadCondition = (sql: SqlClient.SqlClient, alias = "thr
   )
 )`);
 
-/**
- * Exclude attachment placeholders, generated notices, and non-searchable threads
- * (subagents, remote delegates, side chats, workflow steps, departed moves, archived, deleted).
- * Migration triggers, backfill, rebuild and scans share this predicate; `row` may be `new`.
- */
-export const indexedMessageCondition = (sql: SqlClient.SqlClient, row = "messages") =>
-  sql`
-  ${sql.literal(`
+export const indexedMessageConditionSql = (row = "messages") => `
   ${row}.streaming = 0
   AND json_valid(${row}.payload_json)
   AND (
@@ -77,9 +72,16 @@ export const indexedMessageCondition = (sql: SqlClient.SqlClient, row = "message
     WHERE excluded_threads.thread_id = ${row}.thread_id
       AND (${excludedThreadSql("excluded_threads")})
   )
-`)}
-  AND ${nonPlaceholderMessageCondition(sql, row)}
+  AND ${nonPlaceholderMessageConditionSql(row)}
 `;
+
+/**
+ * Exclude attachment placeholders, generated notices, and non-searchable threads
+ * (subagents, remote delegates, side chats, workflow steps, departed moves, archived, deleted).
+ * Migration triggers, backfill, rebuild and scans share this predicate; `row` may be `new`.
+ */
+export const indexedMessageCondition = (sql: SqlClient.SqlClient, row = "messages") =>
+  sql.literal(indexedMessageConditionSql(row));
 
 // Curly apostrophes straight, as search folds a query, since iOS keyboards
 // type "’" and others type "'".
@@ -87,6 +89,11 @@ const foldApostrophes = (text: string) => `replace(replace(${text}, '’', '''')
 
 const readableText = (row: string) =>
   `COALESCE(${row}.search_text, json_extract(${row}.payload_json, '$.text'))`;
+
+export const foldedMessageSearchTextSql = (row: string, hasSearchText: boolean) =>
+  foldApostrophes(
+    hasSearchText ? readableText(row) : `json_extract(${row}.payload_json, '$.text')`,
+  );
 
 // A file mention stores `__init__.py` as `[\_\_init\_\_.py](...)`; the index
 // holds the label as it reads, so search can find the name as typed. As CommonMark allows, a label
