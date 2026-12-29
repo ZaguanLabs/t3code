@@ -23,7 +23,7 @@ export default Effect.gen(function* () {
              json_extract(payload_json, '$.text') AS text, search_text
       FROM orchestration_v2_projection_messages
       WHERE message_id > ''
-        ${afterRowid === undefined ? sql`` : sql`AND rowid > ${afterRowid}`}
+        ${afterRowid === undefined ? sql`` : sql`AND rowid > CAST(${afterRowid} AS INTEGER)`}
         AND streaming = 0
         AND payload_json LIKE '%](%'
         AND json_valid(payload_json)

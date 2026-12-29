@@ -19,7 +19,7 @@ export default Effect.gen(function* () {
       SELECT CAST(rowid AS TEXT) AS cursor, json_extract(payload_json, '$.text') AS text, search_text
       FROM orchestration_v2_projection_messages
       WHERE streaming = 0
-        ${afterRowid === undefined ? sql`` : sql`AND rowid > ${afterRowid}`}
+        ${afterRowid === undefined ? sql`` : sql`AND rowid > CAST(${afterRowid} AS INTEGER)`}
         AND (search_text IS NOT NULL OR payload_json LIKE '%\\\\%' OR payload_json LIKE '%&#9%')
         AND json_valid(payload_json)
         AND json_type(payload_json, '$.text') = 'text'
@@ -32,7 +32,7 @@ export default Effect.gen(function* () {
       yield* sql`
         UPDATE orchestration_v2_projection_messages
         SET search_text = ${searchText}, cjk_bigrams = ${cjkSearchPairs(searchText ?? row.text)}
-        WHERE rowid = ${row.cursor}
+        WHERE rowid = CAST(${row.cursor} AS INTEGER)
       `;
     }
     if (rows.length < pageSize) break;

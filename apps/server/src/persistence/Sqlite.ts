@@ -22,6 +22,7 @@ import {
 import { missingDatabaseError } from "./databaseMigrationHead.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import { migrateSqliteToHpql } from "./migrateSqliteToHpql.ts";
+import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
@@ -264,6 +265,7 @@ const makeLayerConfig = <E, R>(
       if (dbPath.endsWith(".hpqldb")) {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        let migratedFromSqlite = false;
         if (!(yield* fs.exists(dbPath))) {
           const dir = path.dirname(dbPath);
           const v2Sqlite = path.join(dir, "statev2.sqlite");
@@ -276,10 +278,13 @@ const makeLayerConfig = <E, R>(
           if (sourceSqlite !== undefined) {
             const migrated = yield* migrateSqliteToHpql(sourceSqlite, dbPath);
             if (migrated.migrated) {
+              migratedFromSqlite = true;
               yield* Effect.logInfo("Migrated SQLite database to HPQL.", {
                 sourcePath: sourceSqlite,
                 destinationPath: dbPath,
                 tableCount: migrated.tableCount,
+                indexCount: migrated.indexCount,
+                triggerCount: migrated.triggerCount,
                 totalRows: migrated.totalRows,
                 sqliteBytes: migrated.sqliteBytes,
                 hpqlBytes: migrated.hpqlBytes,
@@ -288,8 +293,20 @@ const makeLayerConfig = <E, R>(
             }
           }
         }
-        return fromPath(dbPath).pipe(
+        const hpqlLayer = fromPath(dbPath).pipe(
           Layer.provide(Layer.succeed(SqliteClientLayer, NodeHpqlClient.layer)),
+        );
+        if (!migratedFromSqlite) {
+          return hpqlLayer;
+        }
+        return Layer.provideMerge(
+          Layer.effectDiscard(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* rebuildMessageSearch(sql);
+            }),
+          ),
+          hpqlLayer,
         );
       }
       yield* initializeV2Database(dbPath);

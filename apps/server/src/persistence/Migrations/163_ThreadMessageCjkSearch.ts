@@ -54,7 +54,7 @@ export default Effect.gen(function* () {
              COALESCE(search_text, json_extract(payload_json, '$.text')) AS text
       FROM orchestration_v2_projection_messages
       WHERE message_id > ''
-        ${afterRowid === undefined ? sql`` : sql`AND rowid > ${afterRowid}`}
+        ${afterRowid === undefined ? sql`` : sql`AND rowid > CAST(${afterRowid} AS INTEGER)`}
         AND streaming = 0
         AND length(CAST(COALESCE(search_text, payload_json) AS BLOB))
           > length(COALESCE(search_text, payload_json))

@@ -9,6 +9,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "./Migrations.ts";
 import { migrateSqliteToHpql } from "./migrateSqliteToHpql.ts";
+import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
 
 const hasHpqlModule = await NodeHpqlClient.loadHpqlEmbeddedModule()
   .then(() => true)
@@ -52,29 +53,62 @@ if (hasHpqlModule) {
       const migrated = yield* migrateSqliteToHpql(sqlitePath, hpqlPath);
       assert.isTrue(migrated.migrated);
       assert.isAbove(migrated.tableCount, 30);
+      assert.isAbove(migrated.indexCount, 150);
+      assert.isAbove(migrated.triggerCount, 20);
+      assert.deepEqual(migrated.skippedExpressionIndexes, []);
       assert.isAbove(migrated.totalRows, 190);
       assert.isTrue(yield* fs.exists(hpqlPath));
       // Source SQLite file remains untouched as backup.
       assert.isTrue(yield* fs.exists(sqlitePath));
 
-      // Verify migrated rows directly in HPQL.
+      // Verify migrated rows, defaults, pending migrations, and FTS5 rebuild directly in HPQL.
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const threads = yield* sql<{ readonly thread_id: string; readonly title: string }>`
-          GET orchestration_v2_projection_threads WHERE thread_id = ${"thread-1"} SELECT thread_id, title
+          SELECT thread_id, title FROM orchestration_v2_projection_threads WHERE thread_id = ${"thread-1"}
         `;
         assert.deepEqual(threads, [{ thread_id: "thread-1", title: "HPQL Migration Test" }]);
 
         const msgs = yield* sql<{ readonly message_id: string; readonly role: string }>`
-          GET orchestration_v2_projection_messages WHERE message_id = ${"msg-1"} SELECT message_id, role
+          SELECT message_id, role FROM orchestration_v2_projection_messages WHERE message_id = ${"msg-1"}
         `;
         assert.deepEqual(msgs, [{ message_id: "msg-1", role: "assistant" }]);
 
         const migrations = yield* sql<{ readonly cnt: number }>`
-          GET effect_sql_migrations SCAN SELECT COUNT(*) AS cnt
+          SELECT COUNT(*) AS cnt FROM effect_sql_migrations
         `;
         assert.isAbove(Number(migrations[0]?.cnt ?? 0), 180);
-      }).pipe(Effect.provide(NodeHpqlClient.layer({ filename: hpqlPath, readonly: true })));
+
+        // Simulate a database migrated from an earlier schema (e.g. 185 -> 190) and verify
+        // DEFAULT CURRENT_TIMESTAMP on effect_sql_migrations + pending migrations succeed.
+        yield* sql`DROP TABLE IF EXISTS launch_notices`;
+        yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_messages_resuming_idx`;
+        yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_subagents_running_native_idx`;
+        yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id > 185`;
+        yield* runMigrations();
+
+        const upgradedMigrations = yield* sql<{
+          readonly migration_id: number;
+          readonly created_at: string;
+        }>`
+          SELECT migration_id, created_at FROM effect_sql_migrations WHERE migration_id >= 186 ORDER BY migration_id
+        `;
+        assert.isAbove(upgradedMigrations.length, 0);
+        for (const row of upgradedMigrations) {
+          assert.isString(row.created_at);
+          assert.isNotEmpty(row.created_at);
+        }
+
+        // Verify FTS5 rebuild populates contentless FTS5 indexes cleanly.
+        yield* rebuildMessageSearch(sql);
+        const searchHits = yield* sql<{ readonly message_id: string }>`
+          SELECT m.message_id
+          FROM orchestration_v2_message_search AS s
+          INNER JOIN orchestration_v2_projection_messages AS m ON m.rowid = s.rowid
+          WHERE orchestration_v2_message_search MATCH ${'"LZ4 compression"'}
+        `;
+        assert.deepEqual(searchHits, [{ message_id: "msg-1" }]);
+      }).pipe(Effect.provide(NodeHpqlClient.layer({ filename: hpqlPath, dialect: "sqlite" })));
 
       // Second call is an idempotent no-op when destination already exists.
       const second = yield* migrateSqliteToHpql(sqlitePath, hpqlPath);

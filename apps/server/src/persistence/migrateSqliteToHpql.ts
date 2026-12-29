@@ -26,6 +26,8 @@ const isSqliteToHpqlMigrationError = Schema.is(SqliteToHpqlMigrationError);
 export interface SqliteToHpqlMigrationResult {
   readonly migrated: boolean;
   readonly tableCount: number;
+  readonly indexCount: number;
+  readonly triggerCount: number;
   readonly totalRows: number;
   readonly sqliteBytes: number;
   readonly hpqlBytes: number;
@@ -54,20 +56,6 @@ interface SqliteSchemaRow {
   readonly name: string;
   readonly tbl_name: string;
   readonly sql: string | null;
-}
-
-interface SqliteIndexListRow {
-  readonly seq: number;
-  readonly name: string;
-  readonly unique: number;
-  readonly origin: string;
-  readonly partial: number;
-}
-
-interface SqliteIndexInfoRow {
-  readonly seqno: number;
-  readonly cid: number;
-  readonly name: string | null;
 }
 
 type HpqlColumnKind = "i64" | "f64" | "bytes" | "str";
@@ -102,7 +90,6 @@ const removeAbandonedImports = Effect.fn("removeAbandonedHpqlImports")(function*
   }
 });
 
-const quoteHpqlIdent = (name: string): string => `\`${name.replaceAll("`", "")}\``;
 const quoteSqliteIdent = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
 export const mapSqliteTypeToHpql = (rawType: string): HpqlColumnKind => {
@@ -171,7 +158,6 @@ const coerceValueForHpql = (value: unknown, kind: HpqlColumnKind, nullable: bool
 const isFtsShadowTable = (tableName: string, virtualTables: ReadonlySet<string>): boolean => {
   for (const vtab of virtualTables) {
     if (
-      tableName === vtab ||
       tableName === `${vtab}_data` ||
       tableName === `${vtab}_idx` ||
       tableName === `${vtab}_docsize` ||
@@ -184,89 +170,57 @@ const isFtsShadowTable = (tableName: string, virtualTables: ReadonlySet<string>)
   return false;
 };
 
-interface TableMigrationPlan {
+interface TableCopyPlan {
   readonly name: string;
-  readonly ddl: string;
+  readonly isWithoutRowid: boolean;
   readonly columns: ReadonlyArray<{
     readonly name: string;
     readonly kind: HpqlColumnKind;
     readonly nullable: boolean;
     readonly syntheticRowid: boolean;
   }>;
-  readonly skippedExpressionIndexes: ReadonlyArray<string>;
 }
 
-const buildTablePlan = (
+const buildTableCopyPlan = (
   sqlite: NodeSqlite.DatabaseSync,
+  queryHpqlSql: <T = NodeHpqlClient.HpqlRow>(sql: string) => Array<T>,
   table: SqliteSchemaRow,
-): TableMigrationPlan => {
-  const cols = sqlite
+): TableCopyPlan => {
+  const srcCols = sqlite
     .prepare(`PRAGMA table_info(${quoteSqliteIdent(table.name)})`)
     .all() as unknown as ReadonlyArray<SqliteTableInfoRow>;
+  const dstCols = queryHpqlSql<SqliteTableInfoRow>(
+    `PRAGMA table_info(${quoteSqliteIdent(table.name)})`,
+  );
 
-  const pkCols = cols.filter((c) => c.pk > 0).toSorted((a, b) => a.pk - b.pk);
-  const needsSyntheticRowid = pkCols.length === 0;
-  const hasAutoincrement = pkCols.length === 1 && /\bAUTOINCREMENT\b/i.test(table.sql ?? "");
+  const srcColNames = new Set(srcCols.map((c) => c.name));
+  const hasSyntheticRowid =
+    dstCols.length === srcCols.length + 1 &&
+    dstCols[0]?.name === "rowid" &&
+    !srcColNames.has("rowid");
 
-  const planColumns: Array<{
-    readonly name: string;
-    readonly kind: HpqlColumnKind;
-    readonly nullable: boolean;
-    readonly syntheticRowid: boolean;
-  }> = [];
-
-  const ddlParts: Array<string> = [];
-
-  if (needsSyntheticRowid) {
-    planColumns.push({ name: "_rowid", kind: "i64", nullable: false, syntheticRowid: true });
-    ddlParts.push("`_rowid` i64 PRIMARY KEY");
-  }
-
-  for (const col of cols) {
-    const kind = mapSqliteTypeToHpql(col.type);
-    const isPk = col.pk > 0;
-    const nullable = !isPk && col.notnull === 0;
-    planColumns.push({ name: col.name, kind, nullable, syntheticRowid: false });
-
-    const typeSpec = `${kind}${nullable ? "?" : ""}`;
-    if (isPk && pkCols.length === 1) {
-      ddlParts.push(
-        `${quoteHpqlIdent(col.name)} ${typeSpec} PRIMARY KEY${hasAutoincrement && kind === "i64" ? " AUTO_INCREMENT" : ""}`,
-      );
-    } else {
-      ddlParts.push(`${quoteHpqlIdent(col.name)} ${typeSpec}`);
+  const columns = dstCols.map((col, index) => {
+    if (hasSyntheticRowid && index === 0) {
+      return {
+        name: "rowid",
+        kind: "i64" as const,
+        nullable: false,
+        syntheticRowid: true,
+      };
     }
-  }
+    return {
+      name: col.name,
+      kind: mapSqliteTypeToHpql(String(col.type ?? "")),
+      nullable: Number(col.pk) === 0 && Number(col.notnull) === 0,
+      syntheticRowid: false,
+    };
+  });
 
-  if (pkCols.length > 1) {
-    ddlParts.push(`PRIMARY KEY (${pkCols.map((c) => quoteHpqlIdent(c.name)).join(", ")})`);
-  }
-
-  const skippedExpressionIndexes: Array<string> = [];
-  const indexes = sqlite
-    .prepare(`PRAGMA index_list(${quoteSqliteIdent(table.name)})`)
-    .all() as unknown as ReadonlyArray<SqliteIndexListRow>;
-
-  for (const idx of indexes) {
-    if (idx.origin === "pk") continue;
-    if (idx.partial !== 0) {
-      skippedExpressionIndexes.push(idx.name);
-      continue;
-    }
-    const idxCols = sqlite
-      .prepare(`PRAGMA index_info(${quoteSqliteIdent(idx.name)})`)
-      .all() as unknown as ReadonlyArray<SqliteIndexInfoRow>;
-    if (idxCols.length === 0 || idxCols.some((c) => c.cid < 0 || c.name === null)) {
-      skippedExpressionIndexes.push(idx.name);
-      continue;
-    }
-    const prefix = idx.unique !== 0 ? "UNIQUE INDEX" : "INDEX";
-    const colList = idxCols.map((c) => quoteHpqlIdent(c.name!)).join(", ");
-    ddlParts.push(`${prefix} ${quoteHpqlIdent(idx.name)} (${colList})`);
-  }
-
-  const ddl = `TABLE ${quoteHpqlIdent(table.name)} {\n  ${ddlParts.join(",\n  ")}\n};`;
-  return { name: table.name, ddl, columns: planColumns, skippedExpressionIndexes };
+  return {
+    name: table.name,
+    isWithoutRowid: /\bWITHOUT\s+ROWID\b/i.test(table.sql ?? ""),
+    columns,
+  };
 };
 
 const sqliteTotalFileBytes = Effect.fn("sqliteTotalFileBytes")(function* (sqlitePath: string) {
@@ -284,10 +238,8 @@ const sqliteTotalFileBytes = Effect.fn("sqliteTotalFileBytes")(function* (sqlite
 });
 
 /**
- * Crash-safely migrates an existing SQLite database into a single-file HPQL database
- * using read-only SQLite reads and HPQL's streaming BulkLoader. The source SQLite file
- * is never modified, and the destination file is atomically linked only after row-count
- * verification, checkpointing, and compaction succeed.
+ * Crash-safely migrates a SQLite database into a single-file HPQL database without modifying the
+ * source file; the destination is atomically linked only after row counts and compaction succeed.
  */
 export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
   sourcePath: string,
@@ -314,6 +266,8 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
     return {
       migrated: false,
       tableCount: 0,
+      indexCount: 0,
+      triggerCount: 0,
       totalRows: 0,
       sqliteBytes: yield* sqliteTotalFileBytes(sourcePath),
       hpqlBytes: hpqlStat === undefined ? 0 : Number(hpqlStat.size),
@@ -326,6 +280,8 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
     return {
       migrated: false,
       tableCount: 0,
+      indexCount: 0,
+      triggerCount: 0,
       totalRows: 0,
       sqliteBytes: 0,
       hpqlBytes: 0,
@@ -355,19 +311,30 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
         try {
           const schemaRows = sqlite
             .prepare(
-              "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+              "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
             )
             .all() as unknown as ReadonlyArray<SqliteSchemaRow>;
 
-          const virtualTables = new Set(
-            schemaRows
-              .filter((r) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(r.sql ?? ""))
-              .map((r) => r.name),
+          const virtualTableRows = schemaRows.filter(
+            (r) => r.type === "table" && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(r.sql ?? ""),
           );
+          const virtualTableNames = new Set(virtualTableRows.map((r) => r.name));
 
-          const physicalTables = schemaRows.filter((r) => !isFtsShadowTable(r.name, virtualTables));
-          const plans = physicalTables.map((table) => buildTablePlan(sqlite, table));
-          const skippedExpressionIndexes = plans.flatMap((p) => p.skippedExpressionIndexes);
+          const physicalTables = schemaRows.filter(
+            (r) =>
+              r.type === "table" &&
+              !virtualTableNames.has(r.name) &&
+              !isFtsShadowTable(r.name, virtualTableNames),
+          );
+          const indexRows = schemaRows.filter(
+            (r) =>
+              r.type === "index" &&
+              !virtualTableNames.has(r.tbl_name) &&
+              !isFtsShadowTable(r.tbl_name, virtualTableNames),
+          );
+          const triggerRows = schemaRows.filter(
+            (r) => r.type === "trigger" && !isFtsShadowTable(r.tbl_name, virtualTableNames),
+          );
 
           hpql = hpqlModule.Database.open(stagedPath, {
             encryption: options.encryption ?? { mode: "none" },
@@ -376,10 +343,28 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
             durability: "normal",
             strictIndexes: false,
           });
-
-          for (const plan of plans) {
-            hpql.execute(plan.ddl);
+          if (
+            hpql.executeSql === undefined ||
+            hpql.querySql === undefined ||
+            hpql.querySqlAsync === undefined
+          ) {
+            throw new Error(
+              "@hpql/embedded with SQLite SQL compatibility (executeSql/querySql) is required for migration.",
+            );
           }
+          const executeHpqlSql = hpql.executeSql.bind(hpql);
+          const queryHpqlSql = hpql.querySql.bind(hpql);
+          const queryHpqlSqlAsync = hpql.querySqlAsync.bind(hpql);
+
+          for (const table of physicalTables) {
+            if (table.sql !== null) {
+              executeHpqlSql(table.sql);
+            }
+          }
+
+          const plans = physicalTables.map((table) =>
+            buildTableCopyPlan(sqlite, queryHpqlSql, table),
+          );
 
           const loader = hpql.bulkLoader();
           const expectedCounts = new Map<string, number>();
@@ -387,10 +372,11 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
 
           for (const plan of plans) {
             const selectExprs = plan.columns.map((col) =>
-              col.syntheticRowid ? "rowid AS _rowid" : quoteSqliteIdent(col.name),
+              col.syntheticRowid ? "rowid" : quoteSqliteIdent(col.name),
             );
+            const orderClause = plan.isWithoutRowid ? "" : " ORDER BY rowid ASC";
             const stmt = sqlite.prepare(
-              `SELECT ${selectExprs.join(", ")} FROM ${quoteSqliteIdent(plan.name)}`,
+              `SELECT ${selectExprs.join(", ")} FROM ${quoteSqliteIdent(plan.name)}${orderClause}`,
             );
             stmt.setReturnArrays(true);
             let tableRows = 0;
@@ -433,14 +419,31 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
           }
 
           await loader.finishAsync();
+
+          for (const index of indexRows) {
+            if (index.sql !== null) {
+              executeHpqlSql(index.sql);
+            }
+          }
+          for (const vtab of virtualTableRows) {
+            if (vtab.sql !== null) {
+              executeHpqlSql(vtab.sql);
+            }
+          }
+          for (const trigger of triggerRows) {
+            if (trigger.sql !== null) {
+              executeHpqlSql(trigger.sql);
+            }
+          }
+
           await hpql.checkpointAsync();
           if (options.compact !== false && hpql.segmentCount() > 1) {
             await hpql.compactAsync();
           }
 
           for (const [tableName, expected] of expectedCounts) {
-            const rows = await hpql.queryAsync(
-              `GET ${quoteHpqlIdent(tableName)} SCAN SELECT COUNT(*) AS cnt;`,
+            const rows = await queryHpqlSqlAsync<{ readonly cnt: number | bigint }>(
+              `SELECT COUNT(*) AS cnt FROM ${quoteSqliteIdent(tableName)}`,
             );
             const actual = Number(rows[0]?.cnt ?? -1);
             if (actual !== expected) {
@@ -455,8 +458,10 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
 
           return {
             tableCount: plans.length,
+            indexCount: indexRows.length,
+            triggerCount: triggerRows.length,
             totalRows,
-            skippedExpressionIndexes,
+            skippedExpressionIndexes: [] as ReadonlyArray<string>,
           };
         } finally {
           try {
@@ -485,6 +490,8 @@ export const migrateSqliteToHpql = Effect.fn("migrateSqliteToHpql")(function* (
     return {
       migrated: true,
       tableCount: stats.tableCount,
+      indexCount: stats.indexCount,
+      triggerCount: stats.triggerCount,
       totalRows: stats.totalRows,
       sqliteBytes,
       hpqlBytes: Number(hpqlStat.size),
