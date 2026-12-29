@@ -49,6 +49,13 @@ if (!TELEMETRY_CHANNELS.includes(telemetryChannel)) {
     `T3CODE_TELEMETRY_CHANNEL must be one of ${TELEMETRY_CHANNELS.join(", ")}, got "${telemetryChannel}".`,
   );
 }
+const STORAGE_BACKENDS = ["sqlite", "hpql"];
+const defaultStorageBackend = process.env.T3CODE_DEFAULT_STORAGE_BACKEND?.trim() || "sqlite";
+if (!STORAGE_BACKENDS.includes(defaultStorageBackend)) {
+  throw new Error(
+    `T3CODE_DEFAULT_STORAGE_BACKEND must be one of ${STORAGE_BACKENDS.join(", ")}, got "${defaultStorageBackend}".`,
+  );
+}
 
 // tsdown SEA needs one chunk (sourcemaps count) and Node >=25.7, so package separately.
 // "bundle" emits the embedded CLI. "1" builds dist-exe/t3 from the bootstrap.
@@ -210,6 +217,7 @@ export default mergeConfig(
         },
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),
+        __T3CODE_DEFAULT_STORAGE_BACKEND__: JSON.stringify(defaultStorageBackend),
         __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.T3CODE_RELAY_URL?.trim() ?? ""),
         __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
           repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",

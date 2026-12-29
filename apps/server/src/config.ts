@@ -38,8 +38,17 @@ export type StartupPresentation = typeof StartupPresentation.Type;
 
 export type StorageBackend = "sqlite" | "hpql";
 
-export const resolveStorageBackend = (): StorageBackend =>
-  process.env.T3CODE_STORAGE_BACKEND === "hpql" ? "hpql" : "sqlite";
+declare const __T3CODE_DEFAULT_STORAGE_BACKEND__: StorageBackend | undefined;
+const defaultStorageBackend: StorageBackend =
+  typeof __T3CODE_DEFAULT_STORAGE_BACKEND__ === "undefined"
+    ? "sqlite"
+    : __T3CODE_DEFAULT_STORAGE_BACKEND__;
+
+export const resolveStorageBackend = (): StorageBackend => {
+  const configured = process.env.T3CODE_STORAGE_BACKEND;
+  if (configured === "hpql" || configured === "sqlite") return configured;
+  return defaultStorageBackend;
+};
 
 export interface ServerDerivedPaths {
   readonly stateDir: string;

@@ -1664,6 +1664,60 @@ const stageClerkPasskeyNativeBinaries = Effect.fn("stageClerkPasskeyNativeBinari
   }
 });
 
+const resolveHpqlNativeBinaryName = (
+  platform: typeof BuildPlatform.Type,
+  arch: typeof BuildArch.Type,
+): string | undefined => {
+  if (platform === "linux" && arch === "x64") return "hpql-embedded.linux-x64-gnu.node";
+  if (platform === "linux" && arch === "arm64") return "hpql-embedded.linux-arm64-gnu.node";
+  if (platform === "mac" && arch === "arm64") return "hpql-embedded.darwin-arm64.node";
+  if (platform === "mac" && arch === "x64") return "hpql-embedded.darwin-x64.node";
+  if (platform === "win" && arch === "x64") return "hpql-embedded.win32-x64-msvc.node";
+  if (platform === "win" && arch === "arm64") return "hpql-embedded.win32-arm64-msvc.node";
+  return undefined;
+};
+
+const stageHpqlEmbeddedPackage = Effect.fn("stageHpqlEmbeddedPackage")(function* (
+  stageProdResourcesDir: string,
+  platform: typeof BuildPlatform.Type,
+  arch: typeof BuildArch.Type,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const configuredDir = yield* Config.String("HPQL_EMBEDDED_DIR").pipe(Config.option);
+  const configuredModule = yield* Config.String("HPQL_EMBEDDED_MODULE").pipe(Config.option);
+  const sourceDir = Option.match(configuredDir, {
+    onSome: (dir) => dir.trim() || undefined,
+    onNone: () =>
+      Option.match(configuredModule, {
+        onSome: (mod) => (mod.trim() ? path.dirname(mod.trim()) : undefined),
+        onNone: () => undefined,
+      }),
+  });
+  if (sourceDir === undefined) return false;
+  const binaryFileName = resolveHpqlNativeBinaryName(platform, arch);
+  if (binaryFileName === undefined) return false;
+  const targetDir = path.join(stageProdResourcesDir, "hpql-embedded");
+  yield* fs.makeDirectory(targetDir, { recursive: true });
+  for (const fileName of [
+    "package.json",
+    "index.cjs",
+    "index.mjs",
+    "native-loader.cjs",
+    "import-sqlite.cjs",
+    binaryFileName,
+  ]) {
+    const sourcePath = path.join(sourceDir, fileName);
+    if (yield* fs.exists(sourcePath)) {
+      yield* fs.copyFile(sourcePath, path.join(targetDir, fileName));
+    }
+  }
+  yield* Effect.log(
+    `[desktop-artifact] Staged @hpql/embedded (${binaryFileName}) from ${sourceDir}`,
+  );
+  return true;
+});
+
 // ONNX ships every native binding in one package. Smart unpack would put foreign ELF files
 // next to the Linux app, and signing would pick up other architectures on macOS and Windows.
 export const pruneOnnxBindings = Effect.fn("pruneOnnxBindings")(function* (
@@ -3031,6 +3085,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   wslRuntimeBundled = false,
   arch?: typeof BuildArch.Type,
   officeUnpack: readonly string[] = [],
+  hpqlEmbeddedBundled = false,
 ) {
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
@@ -3070,6 +3125,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
+      ...(hpqlEmbeddedBundled
+        ? [{ from: "apps/desktop/prod-resources/hpql-embedded", to: "node_modules/@hpql/embedded" }]
+        : []),
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
@@ -4403,6 +4461,11 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   // electron-builder is filtering out stageResourcesDir directory in the AppImage for production
   const stageProdResourcesDir = path.join(stageAppDir, "apps/desktop/prod-resources");
   yield* fs.copy(stageResourcesDir, stageProdResourcesDir);
+  const hpqlEmbeddedBundled = yield* stageHpqlEmbeddedPackage(
+    stageProdResourcesDir,
+    options.platform,
+    options.arch,
+  );
 
   const configuredMacPasskeySigning =
     options.platform === "mac" && options.signed
@@ -4492,6 +4555,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
       options.arch,
       options.platform === "mac" ? yield* macOfficeUnpackPatterns(repoRoot, stageAppDir) : [],
+      hpqlEmbeddedBundled,
     ),
     dependencies: stageDependencies,
     devDependencies: {
