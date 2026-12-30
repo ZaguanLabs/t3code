@@ -2857,3 +2857,21 @@ it.effect(
       ),
     ),
 );
+
+it.effect("treats useHpqlStorage as a one-way switch once enabled", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    assert.isFalse((yield* service.getSettings).useHpqlStorage);
+
+    const enabled = yield* service.updateSettings({ useHpqlStorage: true });
+    assert.isTrue(enabled.useHpqlStorage);
+
+    // Idempotent true patch still succeeds (e.g. All-environments Labs toggle).
+    const stillEnabled = yield* service.updateSettings({ useHpqlStorage: true });
+    assert.isTrue(stillEnabled.useHpqlStorage);
+
+    const revert = yield* service.updateSettings({ useHpqlStorage: false }).pipe(Effect.flip);
+    assert.equal(revert._tag, "ServerSettingsError");
+    assert.isTrue((yield* service.getSettings).useHpqlStorage);
+  }).pipe(Effect.provide(ServerSettingsModule.layerTest())),
+);

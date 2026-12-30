@@ -742,4 +742,31 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       });
     }),
   );
+
+  it.effect("selects HPQL dbPath when settings.json enables useHpqlStorage", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hpql-setting-" });
+      const stateDir = NodePath.join(baseDir, "userdata");
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      vi.stubEnv("T3CODE_STORAGE_BACKEND", "");
+      try {
+        const before = yield* deriveServerPaths(baseDir, undefined);
+        expect(NodePath.basename(before.dbPath)).toBe("statev2.sqlite");
+
+        yield* fs.writeFileString(
+          NodePath.join(stateDir, "settings.json"),
+          JSON.stringify({ useHpqlStorage: true }),
+        );
+        const after = yield* deriveServerPaths(baseDir, undefined);
+        expect(NodePath.basename(after.dbPath)).toBe("statev2.hpqldb");
+
+        vi.stubEnv("T3CODE_STORAGE_BACKEND", "sqlite");
+        const overridden = yield* deriveServerPaths(baseDir, undefined);
+        expect(NodePath.basename(overridden.dbPath)).toBe("statev2.sqlite");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }),
+  );
 });

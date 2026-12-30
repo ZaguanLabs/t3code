@@ -1,10 +1,18 @@
 import {
   backgroundCompactionDescription,
+  hpqlStorageActiveNote,
+  hpqlStorageConfirmAction,
+  hpqlStorageConfirmMessage,
+  hpqlStorageConfirmTitle,
+  hpqlStorageDescription,
+  hpqlStoragePendingRestartNote,
   managedCapabilityDenial,
+  resolveScopedHpqlStorageState,
 } from "@t3tools/client-runtime/contract-labels";
 import { useAuth } from "@clerk/react";
 import { TriangleAlertIcon, XIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
+import { useState } from "react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
@@ -16,6 +24,15 @@ import {
 import { isMacPlatform } from "~/lib/utils";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { ScopedSwitch } from "./ScopedSwitch";
@@ -42,6 +59,7 @@ export function LabsSettingsPanel() {
         <BackgroundCompactionRow />
         {isElectron && !isMacPlatform(navigator.platform) ? <KeepRunningInTrayRow /> : null}
         <DeleteOldToolCallsRow />
+        <HpqlStorageRow />
       </SettingsSection>
       <SettingsSection {...subsection("really-early")}>
         <FoldBackgroundUpdatesRow />
@@ -343,6 +361,82 @@ function DeleteOldToolCallsRow() {
           onCheckedChange={(checked) => updateSettings({ deleteOldToolCalls: Boolean(checked) })}
           aria-label={gt`Delete old tool calls`}
         />
+      }
+    />
+  );
+}
+
+function HpqlStorageRow() {
+  const searchableSetting = useSearchableSetting();
+  const { scope, connectedEnvironments } = useSettingsScope();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  const m = useMessages();
+  const [confirming, setConfirming] = useState(false);
+
+  if (scope.kind === "project" || scope.kind === "checkout") return null;
+
+  const hpqlState = resolveScopedHpqlStorageState(
+    connectedEnvironments.map((environment) =>
+      environment.serverConfig === null
+        ? null
+        : {
+            capabilities: environment.serverConfig.environment.capabilities,
+            settings: environment.serverConfig.settings,
+          },
+    ),
+  );
+  if (!hpqlState.supported) return null;
+
+  const status = hpqlState.allActive
+    ? m(hpqlStorageActiveNote)
+    : hpqlState.anyPendingRestart
+      ? m(hpqlStoragePendingRestartNote)
+      : undefined;
+
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("hpql-storage")}
+      settingKeys={["useHpqlStorage"]}
+      mixed={hpqlState.someEnabled && !hpqlState.allEnabled}
+      description={m(hpqlStorageDescription)}
+      status={status}
+      control={
+        <>
+          <Switch
+            mixed={hpqlState.someEnabled && !hpqlState.allEnabled}
+            checked={hpqlState.allEnabled}
+            disabled={hpqlState.allEnabled}
+            onCheckedChange={(checked) => {
+              if (!checked || hpqlState.allEnabled) return;
+              setConfirming(true);
+            }}
+            aria-label={gt`HPQL database`}
+          />
+          <AlertDialog open={confirming} onOpenChange={setConfirming}>
+            <AlertDialogPopup>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{m(hpqlStorageConfirmTitle)}</AlertDialogTitle>
+                <AlertDialogDescription>{m(hpqlStorageConfirmMessage)}</AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogClose render={<Button variant="outline" />}>
+                  <T>Cancel</T>
+                </AlertDialogClose>
+                <Button
+                  variant="destructive"
+                  onClick={() => {
+                    setConfirming(false);
+                    updateSettings({ useHpqlStorage: true });
+                  }}
+                >
+                  {m(hpqlStorageConfirmAction)}
+                </Button>
+              </AlertDialogFooter>
+            </AlertDialogPopup>
+          </AlertDialog>
+        </>
       }
     />
   );

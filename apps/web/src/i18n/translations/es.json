@@ -13286,5 +13286,13 @@
   "b6a3887f9f88accc": ["Mixto · conectado en ", ["count"], " de ", ["total"]],
   "48f84d1e9a268072": ["Mixto · sesión iniciada en ", ["count"], " de ", ["total"]],
   "e093287cf174e3bb": "Sin permiso para cambiarlo",
-  "2b2a670d42a82cb0": "Desactivado"
+  "2b2a670d42a82cb0": "Desactivado",
+  "bcff11c396b1fc61": "Base de datos HPQL",
+  "0200737a02813c7d": "Guarda hilos e historial en HPQL en lugar de SQLite. Este cambio es irreversible: tu base de datos SQLite se migrará en el próximo reinicio del servidor y no existe migración de HPQL a SQLite.",
+  "b592d803ab67ea21": "Activado. Tu base de datos SQLite se migrará a HPQL en el próximo reinicio del servidor. No existe migración de HPQL a SQLite.",
+  "5f79ba8ca55476b1": "Activo en este servidor. Este cambio es irreversible; no existe migración de HPQL a SQLite.",
+  "5250bf7b21eec1c0": "¿Cambiar a la base de datos HPQL?",
+  "ebaeb6354b6ac41e": "Este cambio es irreversible. Tu base de datos SQLite se migrará a HPQL en el próximo reinicio del servidor y no existe migración de HPQL a SQLite. Los cambios posteriores no se pueden mover de vuelta a SQLite.",
+  "6c3e5484eba0c7af": "Cambiar a HPQL",
+  "c0a5a2f8ee7a78c3": "beta hpql sqlite base de datos almacenamiento rust migracion irreversible"
 }

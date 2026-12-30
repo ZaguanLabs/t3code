@@ -8575,5 +8575,13 @@
   "090873a9148d7a14": "Usa 48 caracteres o menos.",
   "e16b34af251301d1": "Otro tema ya tiene este nombre.",
   "b1735c6043d3add0": ["Introduce un color como ", ["example"], "."],
-  "3bc863e1b606f92e": "Pegar JSON"
+  "3bc863e1b606f92e": "Pegar JSON",
+  "0200737a02813c7d": "Guarda hilos e historial en HPQL en lugar de SQLite. Este cambio es irreversible: tu base de datos SQLite se migrará en el próximo reinicio del servidor y no existe migración de HPQL a SQLite.",
+  "b592d803ab67ea21": "Activado. Tu base de datos SQLite se migrará a HPQL en el próximo reinicio del servidor. No existe migración de HPQL a SQLite.",
+  "5f79ba8ca55476b1": "Activo en este servidor. Este cambio es irreversible; no existe migración de HPQL a SQLite.",
+  "5250bf7b21eec1c0": "¿Cambiar a la base de datos HPQL?",
+  "ebaeb6354b6ac41e": "Este cambio es irreversible. Tu base de datos SQLite se migrará a HPQL en el próximo reinicio del servidor y no existe migración de HPQL a SQLite. Los cambios posteriores no se pueden mover de vuelta a SQLite.",
+  "6c3e5484eba0c7af": "Cambiar a HPQL",
+  "bcff11c396b1fc61": "Base de datos HPQL",
+  "0a95976b2e34f8cd": "hpql"
 }

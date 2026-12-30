@@ -13240,5 +13240,13 @@
   "b6a3887f9f88accc": ["Misto · conectado em ", ["count"], " de ", ["total"]],
   "48f84d1e9a268072": ["Misto · conectado em ", ["count"], " de ", ["total"]],
   "e093287cf174e3bb": "Sem permissão para alterar",
-  "2b2a670d42a82cb0": "Desativado"
+  "2b2a670d42a82cb0": "Desativado",
+  "bcff11c396b1fc61": "Banco de dados HPQL",
+  "0200737a02813c7d": "Armazene threads e histórico no HPQL em vez do SQLite. Esta troca é irreversível: seu banco SQLite será migrado na próxima reinicialização do servidor e não há migração de HPQL para SQLite.",
+  "b592d803ab67ea21": "Ativado. Seu banco SQLite será migrado para HPQL na próxima reinicialização do servidor. Não há migração de HPQL para SQLite.",
+  "5f79ba8ca55476b1": "Ativo neste servidor. Esta troca é irreversível; não há migração de HPQL para SQLite.",
+  "5250bf7b21eec1c0": "Trocar para o banco de dados HPQL?",
+  "ebaeb6354b6ac41e": "Esta troca é irreversível. Seu banco SQLite será migrado para HPQL na próxima reinicialização do servidor e não há migração de HPQL para SQLite. Alterações feitas após a troca não podem voltar para o SQLite.",
+  "6c3e5484eba0c7af": "Trocar para HPQL",
+  "c0a5a2f8ee7a78c3": "beta hpql sqlite banco de dados armazenamento rust migracao irreversivel"
 }

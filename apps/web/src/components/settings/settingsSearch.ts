@@ -81,6 +81,7 @@ export interface SettingsSearchItem {
   readonly fastWorktreeCheckoutOnly?: boolean;
   readonly deleteOldToolCallsOnly?: boolean;
   readonly phoneAlertHoldOnly?: boolean;
+  readonly hpqlStorageOnly?: boolean;
   readonly agentFeedbackOnly?: boolean;
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
@@ -100,6 +101,7 @@ export interface SettingsSearchAvailability {
   readonly hasFastWorktreeCheckoutEnvironment?: boolean;
   readonly hasDeleteOldToolCallsEnvironment?: boolean;
   readonly hasPhoneAlertHoldEnvironment?: boolean;
+  readonly hasHpqlStorageEnvironment?: boolean;
   readonly hasAgentFeedbackEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
@@ -697,6 +699,14 @@ const SETTINGS_ROWS = [
     scope: "environment-defaults",
     deleteOldToolCallsOnly: true,
     searchTerms: [msg("beta database size disk storage cleanup retention tool output reasoning")],
+  },
+  {
+    id: "hpql-storage",
+    title: msg("HPQL database"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    hpqlStorageOnly: true,
+    searchTerms: [msg("beta hpql sqlite database storage embedded rust migration one-way")],
   },
   {
     id: "voice-transcription-destination",
@@ -2045,6 +2055,7 @@ const SETTINGS_SUBSECTIONS = {
       "background-compaction-beta",
       "keep-running-in-tray",
       "delete-old-tool-calls",
+      "hpql-storage",
     ],
   },
   "really-early": { title: msg("REALLY EARLY BE WARNED"), rows: ["fold-background-updates"] },
@@ -2239,6 +2250,7 @@ export function filterAvailableSettingsSearchItems(
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
       (!item.deleteOldToolCallsOnly || availability.hasDeleteOldToolCallsEnvironment === true) &&
       (!item.phoneAlertHoldOnly || availability.hasPhoneAlertHoldEnvironment === true) &&
+      (!item.hpqlStorageOnly || availability.hasHpqlStorageEnvironment === true) &&
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true),

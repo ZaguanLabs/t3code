@@ -12752,5 +12752,13 @@
   "b6a3887f9f88accc": ["Mixed · connected on ", ["count"], " of ", ["total"]],
   "48f84d1e9a268072": ["Mixed · signed in on ", ["count"], " of ", ["total"]],
   "e093287cf174e3bb": "No permission to change it",
-  "2b2a670d42a82cb0": "Turned off"
+  "2b2a670d42a82cb0": "Turned off",
+  "bcff11c396b1fc61": "HPQL database",
+  "0200737a02813c7d": "Store threads and history in HPQL instead of SQLite. This is a one-way switch: your SQLite database migrates on the next server restart, and there is no HPQL to SQLite migration.",
+  "b592d803ab67ea21": "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration.",
+  "5f79ba8ca55476b1": "Active on this server. This is a one-way switch; there is no HPQL to SQLite migration.",
+  "5250bf7b21eec1c0": "Switch to HPQL database?",
+  "ebaeb6354b6ac41e": "This is a one-way switch. Your SQLite database will migrate to HPQL on the next server restart, and there is no HPQL to SQLite migration. Changes made after switching cannot be moved back to SQLite.",
+  "6c3e5484eba0c7af": "Switch to HPQL",
+  "c0a5a2f8ee7a78c3": "beta hpql sqlite database storage embedded rust migration one-way"
 }

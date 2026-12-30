@@ -125,6 +125,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   storageCleanupRun: Schema.optionalKey(Schema.Boolean),
   /** Honors the deleteOldToolCalls setting. */
   deleteOldToolCalls: Schema.optionalKey(Schema.Boolean),
+  /** Bundles @hpql/embedded and honors the one-way useHpqlStorage Labs setting. */
+  hpqlStorage: Schema.optionalKey(Schema.Boolean),
+  /** Currently running on HPQL storage instead of SQLite. */
+  hpqlStorageActive: Schema.optionalKey(Schema.Boolean),
   databaseStorage: Schema.optionalKey(Schema.Boolean),
   otlpEndpointCheck: Schema.optionalKey(Schema.Boolean),
   /** Settings patches take `{ update }` text generator entries; older servers reject them. */

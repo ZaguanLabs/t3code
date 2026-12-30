@@ -13339,5 +13339,13 @@
   "b6a3887f9f88accc": ["Mixte · connecté sur ", ["count"], " sur ", ["total"]],
   "48f84d1e9a268072": ["Mixte · connecté sur ", ["count"], " sur ", ["total"]],
   "e093287cf174e3bb": "Pas d'autorisation de le modifier",
-  "2b2a670d42a82cb0": "Désactivé"
+  "2b2a670d42a82cb0": "Désactivé",
+  "bcff11c396b1fc61": "Base de données HPQL",
+  "0200737a02813c7d": "Stocke les fils et l'historique dans HPQL au lieu de SQLite. Ce changement est irréversible : votre base SQLite sera migrée au prochain redémarrage du serveur, et il n'existe pas de migration de HPQL vers SQLite.",
+  "b592d803ab67ea21": "Activé. Votre base SQLite sera migrée vers HPQL au prochain redémarrage du serveur. Il n'existe pas de migration de HPQL vers SQLite.",
+  "5f79ba8ca55476b1": "Actif sur ce serveur. Ce changement est irréversible ; il n'existe pas de migration de HPQL vers SQLite.",
+  "5250bf7b21eec1c0": "Passer à la base de données HPQL ?",
+  "ebaeb6354b6ac41e": "Ce changement est irréversible. Votre base SQLite sera migrée vers HPQL au prochain redémarrage du serveur, et il n'existe pas de migration de HPQL vers SQLite. Les modifications effectuées après le basculement ne pourront pas revenir vers SQLite.",
+  "6c3e5484eba0c7af": "Passer à HPQL",
+  "c0a5a2f8ee7a78c3": "beta hpql sqlite base de donnees stockage rust migration irreversible"
 }

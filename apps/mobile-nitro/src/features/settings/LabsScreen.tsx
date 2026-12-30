@@ -1,4 +1,14 @@
-import { backgroundCompactionDescription } from "@t3tools/client-runtime/contract-labels";
+import {
+  backgroundCompactionDescription,
+  hpqlStorageActiveNote,
+  hpqlStorageConfirmAction,
+  hpqlStorageConfirmMessage,
+  hpqlStorageConfirmTitle,
+  hpqlStorageDescription,
+  hpqlStoragePendingRestartNote,
+  hpqlStorageTitle,
+  resolveHpqlStorageState,
+} from "@t3tools/client-runtime/contract-labels";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
@@ -22,6 +32,7 @@ import { GroupedSection } from "../../ui/Grouped.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { confirmAlert } from "../../ui/uikit.ts";
 import { Note, SettingsPage, ToggleRow } from "./controls.tsx";
 
 interface LabsEnvironment {
@@ -69,6 +80,9 @@ export function LabsScreen() {
   const oldToolCalls = environments.filter(
     (entry) => entry.config.environment.capabilities.deleteOldToolCalls === true,
   );
+  const hpqlStorage = environments.filter(
+    (entry) => entry.config.environment.capabilities.hpqlStorage === true,
+  );
   return (
     <SettingsPage>
       {preferencesLoaded && !noticeDismissed ? <LabsNotice key="labs-notice" /> : null}
@@ -99,6 +113,17 @@ export function LabsScreen() {
               environment={entry}
               setting="deleteOldToolCalls"
             />
+          ))}
+        </GroupedSection>
+      )}
+      {hpqlStorage.length === 0 ? null : (
+        <GroupedSection
+          key="hpql-storage"
+          title={m(msg`Beta: ${{ feature: m(hpqlStorageTitle) }}`)}
+          footer={m(hpqlStorageDescription)}
+        >
+          {hpqlStorage.map((entry) => (
+            <HpqlStorageRow key={entry.environmentId} environment={entry} />
           ))}
         </GroupedSection>
       )}
@@ -213,6 +238,45 @@ function MachineBetaRow(props: {
       value={environment.config.settings[setting] === true}
       disabled={managed || !writable}
       onChange={(value) => updateSettings(environment.environmentId, { [setting]: value })}
+    />
+  );
+}
+
+function HpqlStorageRow(props: { readonly environment: LabsEnvironment }) {
+  const { environment } = props;
+  const m = useMessages();
+  const writable = useEnvironmentScope(environment.environmentId, AuthSettingsWriteScope);
+  const policy = environment.config.managedPolicy;
+  const managed = isManagedSettingPath(policy, "useHpqlStorage");
+  const state = resolveHpqlStorageState({
+    capabilities: environment.config.environment.capabilities,
+    settings: environment.config.settings,
+  });
+  const description = managed
+    ? m(msg`Managed by ${{ organization: policy?.organization }}.`)
+    : state.active
+      ? m(hpqlStorageActiveNote)
+      : state.pendingRestart
+        ? m(hpqlStoragePendingRestartNote)
+        : undefined;
+  return (
+    <ToggleRow
+      title={environment.label}
+      {...(description === undefined ? {} : { description })}
+      value={state.enabled}
+      disabled={state.locked || managed || !writable}
+      onChange={(value) => {
+        if (!value || state.locked) return;
+        void confirmAlert({
+          title: m(hpqlStorageConfirmTitle),
+          message: m(hpqlStorageConfirmMessage),
+          confirmTitle: m(hpqlStorageConfirmAction),
+          destructive: true,
+        }).then((confirmed) => {
+          if (!confirmed) return;
+          void updateSettings(environment.environmentId, { useHpqlStorage: true });
+        });
+      }}
     />
   );
 }

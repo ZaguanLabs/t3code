@@ -1750,8 +1750,25 @@ export class Launcher {
   }
 
   async #serviceStartDiskSpaceBlocker(): Promise<string | undefined> {
-    const defaultDbName =
-      this.#environment.T3CODE_STORAGE_BACKEND === "hpql" ? "statev2.hpqldb" : "statev2.sqlite";
+    const configuredBackend = this.#environment.T3CODE_STORAGE_BACKEND;
+    let useHpql = configuredBackend === "hpql";
+    if (configuredBackend !== "hpql" && configuredBackend !== "sqlite") {
+      try {
+        const raw = await NodeFSP.readFile(
+          NodePath.join(this.#baseDir, "userdata", "settings.json"),
+          "utf8",
+        );
+        const parsed: unknown = JSON.parse(raw);
+        useHpql =
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          (parsed as { readonly useHpqlStorage?: unknown }).useHpqlStorage === true;
+      } catch {
+        useHpql = false;
+      }
+    }
+    const defaultDbName = useHpql ? "statev2.hpqldb" : "statev2.sqlite";
     const databasePath =
       this.#state.update?.status === "pending"
         ? this.#state.update.dbPath

@@ -1,6 +1,17 @@
-import { backgroundCompactionDescription } from "@t3tools/client-runtime/contract-labels";
+import {
+  backgroundCompactionDescription,
+  hpqlStorageActiveNote,
+  hpqlStorageConfirmAction,
+  hpqlStorageConfirmMessage,
+  hpqlStorageConfirmTitle,
+  hpqlStorageDescription,
+  hpqlStoragePendingRestartNote,
+  hpqlStorageTitle,
+  resolveHpqlStorageState,
+} from "@t3tools/client-runtime/contract-labels";
 import { T, useGT, useMessages } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { Notice } from "../../components/ui/Notice";
 import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
@@ -79,6 +90,7 @@ export function SettingsLabsRouteScreen() {
           setting="deleteOldToolCalls"
           description={gt`Permanently delete outdated tool calls from old threads.`}
         />
+        <HpqlStorageSection />
         <MachineBetaSection
           title={gt`Background compaction`}
           icon="arrow.down.right.and.arrow.up.left"
@@ -426,6 +438,75 @@ function MachineBetaSection({
         })}
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">{description}</Text>
+    </View>
+  );
+}
+
+/** One-way per-machine opt-in to HPQL storage (no HPQL -> SQLite migration). */
+function HpqlStorageSection() {
+  const gt = useGT();
+  const m = useMessages();
+  const { environments } = useEnvironments();
+  const supported = environments.filter(
+    (environment) =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig != null &&
+      environment.serverConfig.environment.capabilities.hpqlStorage === true,
+  );
+  const writable = useEnvironmentsWithScope(supported, AuthSettingsWriteScope);
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
+    label: "useHpqlStorage beta update",
+    reportFailure: true,
+  });
+  if (supported.length === 0) return null;
+  return (
+    <View className="gap-3">
+      <SettingsSection title={gt`Beta: ${{ feature: m(hpqlStorageTitle) }}`}>
+        {supported.map((environment) => {
+          const policy = environment.serverConfig?.managedPolicy;
+          const managed = isManagedSettingPath(policy, "useHpqlStorage");
+          const state = resolveHpqlStorageState(
+            environment.serverConfig == null
+              ? null
+              : {
+                  capabilities: environment.serverConfig.environment.capabilities,
+                  settings: environment.serverConfig.settings,
+                },
+          );
+          const subtitle = managed
+            ? gt`Managed by ${{ organization: policy?.organization }}.`
+            : state.active
+              ? m(hpqlStorageActiveNote)
+              : state.pendingRestart
+                ? m(hpqlStoragePendingRestartNote)
+                : undefined;
+          return (
+            <SettingsSwitchRow
+              key={environment.environmentId}
+              icon="internaldrive"
+              label={environment.label}
+              {...(subtitle === undefined ? {} : { subtitle })}
+              value={state.enabled}
+              disabled={state.locked || managed || !writable.has(environment.environmentId)}
+              onValueChange={(value) => {
+                if (!value || state.locked) return;
+                void Dialog.confirm({
+                  title: m(hpqlStorageConfirmTitle),
+                  message: m(hpqlStorageConfirmMessage),
+                  confirmText: m(hpqlStorageConfirmAction),
+                  destructive: true,
+                  onConfirm: () =>
+                    void updateSettings({
+                      environmentId: environment.environmentId,
+                      input: { patch: { useHpqlStorage: true } },
+                    }),
+                });
+              }}
+            />
+          );
+        })}
+      </SettingsSection>
+      <Text className="px-2 text-sm text-foreground-muted">{m(hpqlStorageDescription)}</Text>
     </View>
   );
 }

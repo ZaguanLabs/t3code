@@ -210,6 +210,91 @@ export function managedCapabilityDenial(
 
 export const backgroundCompactionDescription = msg`Compact threads in the background to avoid pauses (${{ providers: "Codex, Claude, Pi, OpenCode" }}).`;
 
+export const hpqlStorageTitle = msg("HPQL database");
+
+export const hpqlStorageDescription = msg(
+  "Store threads and history in HPQL instead of SQLite. This is a one-way switch: your SQLite database migrates on the next server restart, and there is no HPQL to SQLite migration.",
+);
+
+export const hpqlStoragePendingRestartNote = msg(
+  "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration.",
+);
+
+export const hpqlStorageActiveNote = msg(
+  "Active on this server. This is a one-way switch; there is no HPQL to SQLite migration.",
+);
+
+export const hpqlStorageConfirmTitle = msg("Switch to HPQL database?");
+
+export const hpqlStorageConfirmMessage = msg(
+  "This is a one-way switch. Your SQLite database will migrate to HPQL on the next server restart, and there is no HPQL to SQLite migration. Changes made after switching cannot be moved back to SQLite.",
+);
+
+export const hpqlStorageConfirmAction = msg("Switch to HPQL");
+
+export interface HpqlStorageEnvironmentInput {
+  readonly capabilities: {
+    readonly hpqlStorage?: boolean | undefined;
+    readonly hpqlStorageActive?: boolean | undefined;
+  };
+  readonly settings: {
+    readonly useHpqlStorage?: boolean | undefined;
+  };
+}
+
+export interface HpqlStorageState {
+  readonly supported: boolean;
+  readonly active: boolean;
+  readonly enabled: boolean;
+  readonly pendingRestart: boolean;
+  readonly locked: boolean;
+}
+
+/** @public Pure state derivation for one environment's one-way HPQL storage toggle. */
+export function resolveHpqlStorageState(
+  input: HpqlStorageEnvironmentInput | null | undefined,
+): HpqlStorageState {
+  const supported = input?.capabilities.hpqlStorage === true;
+  const active = input?.capabilities.hpqlStorageActive === true;
+  const enabled = active || input?.settings.useHpqlStorage === true;
+  return {
+    supported,
+    active,
+    enabled,
+    pendingRestart: enabled && !active,
+    locked: enabled,
+  };
+}
+
+/** @public Aggregate state across a scoped list of connected environments. */
+export function resolveScopedHpqlStorageState(
+  environments: ReadonlyArray<HpqlStorageEnvironmentInput | null | undefined>,
+): {
+  readonly supported: boolean;
+  readonly allEnabled: boolean;
+  readonly someEnabled: boolean;
+  readonly allActive: boolean;
+  readonly anyPendingRestart: boolean;
+} {
+  if (environments.length === 0) {
+    return {
+      supported: false,
+      allEnabled: false,
+      someEnabled: false,
+      allActive: false,
+      anyPendingRestart: false,
+    };
+  }
+  const states = environments.map(resolveHpqlStorageState);
+  return {
+    supported: states.every((state) => state.supported),
+    allEnabled: states.every((state) => state.enabled),
+    someEnabled: states.some((state) => state.enabled),
+    allActive: states.every((state) => state.active),
+    anyPendingRestart: states.some((state) => state.pendingRestart),
+  };
+}
+
 const IDLE_COMPACTION_MODE_LABELS: Record<IdleCompactionMode | "default", string | Msg> = {
   default: msg("Use default"),
   onReturn: msg("When you return"),

@@ -33,6 +33,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -335,6 +336,45 @@ const secretProviderConfigGuards = new Map(
 );
 
 // Rejects a kind this server has not loaded rather than storing a config it cannot check.
+function ensureHpqlStorageWriteAllowed(
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  settingsPath: string,
+  options: { readonly hpqlActive: boolean; readonly checkAvailable: boolean },
+): Effect.Effect<void, ServerSettingsError> {
+  if (patch.useHpqlStorage === undefined) return Effect.void;
+  if (patch.useHpqlStorage === false && (current.useHpqlStorage || options.hpqlActive)) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "write-file",
+        cause: new Error("HPQL storage is a one-way switch. There is no HPQL to SQLite migration."),
+      }),
+    );
+  }
+  if (
+    patch.useHpqlStorage === true &&
+    !current.useHpqlStorage &&
+    !options.hpqlActive &&
+    options.checkAvailable
+  ) {
+    return Effect.promise(() => NodeHpqlClient.isHpqlEmbeddedAvailable()).pipe(
+      Effect.flatMap((available) =>
+        available
+          ? Effect.void
+          : Effect.fail(
+              new ServerSettingsError({
+                settingsPath,
+                operation: "write-file",
+                cause: new Error("HPQL storage is not available on this server."),
+              }),
+            ),
+      ),
+    );
+  }
+  return Effect.void;
+}
+
 function ensureSecretProviderWritesAllowed(
   patch: ServerSettingsPatch,
   settingsPath: string,
@@ -495,7 +535,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     getSettings,
     updateSettings: (patch, guard) =>
       updateTestSettings(
-        (currentSettings) => Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        (currentSettings) =>
+          ensureHpqlStorageWriteAllowed(currentSettings, patch, "test settings", {
+            hpqlActive: false,
+            checkAvailable: false,
+          }).pipe(Effect.as(applyServerSettingsPatch(currentSettings, patch))),
         guard,
       ),
     updateProviderInstance: (mutation, patch = {}) =>
@@ -854,6 +898,7 @@ const unreadableSettings = (
   continueThreadsAfterServerUpdate: false,
   usageHistoryRetentionDays: "unlimited",
   deleteOldToolCalls: false,
+  useHpqlStorage: false,
   requireConnectDeviceApproval: true,
   enablePreviewTunnel: false,
   enableAgentBrowserAccess: false,
@@ -1180,7 +1225,8 @@ function foldLegacyProjectSettings(
 }
 
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const { dbPath, settingsPath } = yield* ServerConfig.ServerConfig;
+  const hpqlActive = dbPath.endsWith(".hpqldb");
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -2043,6 +2089,12 @@ const make = Effect.gen(function* () {
         patch,
         (current) =>
           ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
+            Effect.andThen(
+              ensureHpqlStorageWriteAllowed(current, patch, settingsPath, {
+                hpqlActive,
+                checkAvailable: true,
+              }),
+            ),
             Effect.as(applyServerSettingsPatch(current, patch)),
           ),
         guard,

@@ -1,3 +1,7 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- read synchronously before Sqlite layer opens the database.
+import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- join settings.json beside stateDir synchronously before boot.
+import * as NodePath from "node:path";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -44,9 +48,25 @@ const defaultStorageBackend: StorageBackend =
     ? "sqlite"
     : __T3CODE_DEFAULT_STORAGE_BACKEND__;
 
-export const resolveStorageBackend = (): StorageBackend => {
+const readUseHpqlStorageSetting = (stateDir: string): boolean => {
+  try {
+    const raw = NodeFS.readFileSync(NodePath.join(stateDir, "settings.json"), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as { readonly useHpqlStorage?: unknown }).useHpqlStorage === true
+    );
+  } catch {
+    return false;
+  }
+};
+
+export const resolveStorageBackend = (stateDir?: string): StorageBackend => {
   const configured = process.env.T3CODE_STORAGE_BACKEND;
   if (configured === "hpql" || configured === "sqlite") return configured;
+  if (stateDir !== undefined && readUseHpqlStorageSetting(stateDir)) return "hpql";
   return defaultStorageBackend;
 };
 
@@ -175,7 +195,7 @@ export const deriveServerPaths = Effect.fn(function* (
     baseDir,
     devUrl !== undefined && !options.baseDirIsExplicit ? "dev" : "userdata",
   );
-  const storageBackend = options.storageBackend ?? resolveStorageBackend();
+  const storageBackend = options.storageBackend ?? resolveStorageBackend(stateDir);
   const dbPath = join(stateDir, storageBackend === "hpql" ? "statev2.hpqldb" : "statev2.sqlite");
   const attachmentsDir = join(stateDir, "attachments");
   const logsDir = join(stateDir, "logs");

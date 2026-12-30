@@ -7640,5 +7640,13 @@
   "090873a9148d7a14": "请使用不超过 48 个字符。",
   "e16b34af251301d1": "已有其他主题使用此名称。",
   "b1735c6043d3add0": ["请输入颜色，例如 ", ["example"], "。"],
-  "3bc863e1b606f92e": "粘贴 JSON"
+  "3bc863e1b606f92e": "粘贴 JSON",
+  "0200737a02813c7d": "使用 HPQL 而不是 SQLite 存储对话与历史记录。此切换不可逆：下次重启服务器时会将现有 SQLite 数据库迁移至 HPQL，且不支持从 HPQL 迁移回 SQLite。",
+  "b592d803ab67ea21": "已启用。下次重启服务器时会将你的 SQLite 数据库迁移至 HPQL。不支持从 HPQL 迁移回 SQLite。",
+  "5f79ba8ca55476b1": "已在此服务器上启用。此切换不可逆；不支持从 HPQL 迁移回 SQLite。",
+  "5250bf7b21eec1c0": "切换到 HPQL 数据库？",
+  "ebaeb6354b6ac41e": "此切换不可逆。下次重启服务器时会将你的 SQLite 数据库迁移至 HPQL，且不支持从 HPQL 迁移回 SQLite。切换后的更改无法迁回 SQLite。",
+  "6c3e5484eba0c7af": "切换到 HPQL",
+  "bcff11c396b1fc61": "HPQL 数据库",
+  "0a95976b2e34f8cd": "hpql"
 }

@@ -442,6 +442,15 @@ export const loadHpqlEmbeddedModule = (modulePath?: string): Promise<HpqlEmbedde
   return cachedModulePromise;
 };
 
+export const isHpqlEmbeddedAvailable = async (modulePath?: string): Promise<boolean> => {
+  try {
+    const mod = await loadHpqlEmbeddedModule(modulePath);
+    return typeof mod?.Database?.open === "function";
+  } catch {
+    return false;
+  }
+};
+
 const hpqlDatabases = new WeakMap<Client.SqlClient, HpqlDatabase>();
 
 export const getHpqlDatabase = (client: Client.SqlClient): HpqlDatabase | undefined =>

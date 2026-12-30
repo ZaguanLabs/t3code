@@ -1,3 +1,7 @@
+import {
+  resolveHpqlStorageState,
+  resolveScopedHpqlStorageState,
+} from "@t3tools/client-runtime/contract-labels";
 import { describe, expect, it } from "vite-plus/test";
 import { mSource, type Msg } from "gt-react";
 
@@ -201,6 +205,8 @@ describe("searchSettings", () => {
       managedTunnelActive: true,
       hasPeerLinkHost: true,
       hasFastWorktreeCheckoutEnvironment: true,
+      hasDeleteOldToolCallsEnvironment: true,
+      hasHpqlStorageEnvironment: true,
       hasAgentFeedbackEnvironment: true,
       hasTextGeneratorsEnvironment: true,
       hasSecretProvidersEnvironment: true,
@@ -231,5 +237,66 @@ describe("searchSettings", () => {
       expect(isSettingsSearchScopeAvailable(scope, "project")).toBe(true);
       expect(isSettingsSearchScopeAvailable(scope, "checkout")).toBe(true);
     }
+  });
+
+  it("lists HPQL storage in Labs search only when an environment supports it and tracks one-way state", () => {
+    const findHpql = (hasHpqlStorageEnvironment: boolean) =>
+      searchSettings(
+        "hpql",
+        filterAvailableSettingsSearchItems({
+          hasCloudPublicConfig: false,
+          hasEnvironment: true,
+          hasProviderSettingsEnvironment: false,
+          canManageLocalBackend: false,
+          isWslSettingsRowVisible: false,
+          hasThreadAutoSettlement: false,
+          hasHpqlStorageEnvironment,
+        }),
+      ).map((item) => item.id);
+    expect(findHpql(false)).toEqual([]);
+    expect(findHpql(true)).toEqual(["hpql-storage"]);
+
+    const sqliteEnv = { capabilities: { hpqlStorage: true }, settings: { useHpqlStorage: false } };
+    const pendingEnv = { capabilities: { hpqlStorage: true }, settings: { useHpqlStorage: true } };
+    const activeEnv = {
+      capabilities: { hpqlStorage: true, hpqlStorageActive: true },
+      settings: { useHpqlStorage: false },
+    };
+
+    expect(resolveHpqlStorageState(sqliteEnv)).toEqual({
+      supported: true,
+      active: false,
+      enabled: false,
+      pendingRestart: false,
+      locked: false,
+    });
+    expect(resolveHpqlStorageState(pendingEnv)).toEqual({
+      supported: true,
+      active: false,
+      enabled: true,
+      pendingRestart: true,
+      locked: true,
+    });
+    expect(resolveHpqlStorageState(activeEnv)).toEqual({
+      supported: true,
+      active: true,
+      enabled: true,
+      pendingRestart: false,
+      locked: true,
+    });
+    expect(resolveScopedHpqlStorageState([sqliteEnv, activeEnv])).toEqual({
+      supported: true,
+      allEnabled: false,
+      someEnabled: true,
+      allActive: false,
+      anyPendingRestart: false,
+    });
+    expect(resolveScopedHpqlStorageState([pendingEnv, activeEnv])).toEqual({
+      supported: true,
+      allEnabled: true,
+      someEnabled: true,
+      allActive: false,
+      anyPendingRestart: true,
+    });
   });
 });

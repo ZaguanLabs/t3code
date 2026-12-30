@@ -8089,5 +8089,13 @@
   "090873a9148d7a14": "Use 48 characters or fewer.",
   "e16b34af251301d1": "Another theme has this name.",
   "b1735c6043d3add0": ["Enter a color such as ", ["example"], "."],
-  "3bc863e1b606f92e": "Paste JSON"
+  "3bc863e1b606f92e": "Paste JSON",
+  "0200737a02813c7d": "Store threads and history in HPQL instead of SQLite. This is a one-way switch: your SQLite database migrates on the next server restart, and there is no HPQL to SQLite migration.",
+  "b592d803ab67ea21": "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration.",
+  "5f79ba8ca55476b1": "Active on this server. This is a one-way switch; there is no HPQL to SQLite migration.",
+  "5250bf7b21eec1c0": "Switch to HPQL database?",
+  "ebaeb6354b6ac41e": "This is a one-way switch. Your SQLite database will migrate to HPQL on the next server restart, and there is no HPQL to SQLite migration. Changes made after switching cannot be moved back to SQLite.",
+  "6c3e5484eba0c7af": "Switch to HPQL",
+  "bcff11c396b1fc61": "HPQL database",
+  "0a95976b2e34f8cd": "hpql"
 }

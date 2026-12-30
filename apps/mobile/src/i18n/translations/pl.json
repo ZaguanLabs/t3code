@@ -9217,5 +9217,13 @@
   "090873a9148d7a14": "Użyj najwyżej 48 znaków.",
   "e16b34af251301d1": "Inny motyw ma już tę nazwę.",
   "b1735c6043d3add0": ["Wpisz kolor, na przykład ", ["example"], "."],
-  "3bc863e1b606f92e": "Wklej JSON"
+  "3bc863e1b606f92e": "Wklej JSON",
+  "0200737a02813c7d": "Przechowuj wątki i historię w HPQL zamiast w SQLite. To zmiana w jedną stronę: baza SQLite zostanie zmigrowana przy następnym restarcie serwera i nie ma migracji z HPQL do SQLite.",
+  "b592d803ab67ea21": "Włączono. Baza SQLite zostanie zmigrowana do HPQL przy następnym restarcie serwera. Nie ma migracji z HPQL do SQLite.",
+  "5f79ba8ca55476b1": "Aktywna na tym serwerze. To zmiana w jedną stronę; nie ma migracji z HPQL do SQLite.",
+  "5250bf7b21eec1c0": "Przełączyć na bazę danych HPQL?",
+  "ebaeb6354b6ac41e": "To zmiana w jedną stronę. Baza SQLite zostanie zmigrowana do HPQL przy następnym restarcie serwera i nie ma migracji z HPQL do SQLite. Zmian wprowadzonych po przełączeniu nie można przenieść z powrotem do SQLite.",
+  "6c3e5484eba0c7af": "Przełącz na HPQL",
+  "bcff11c396b1fc61": "Baza danych HPQL",
+  "0a95976b2e34f8cd": "hpql"
 }

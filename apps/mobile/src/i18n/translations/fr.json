@@ -8595,5 +8595,13 @@
   "090873a9148d7a14": "Utilisez 48 caractères au maximum.",
   "e16b34af251301d1": "Un autre thème porte déjà ce nom.",
   "b1735c6043d3add0": ["Saisissez une couleur, par exemple ", ["example"], "."],
-  "3bc863e1b606f92e": "Coller le JSON"
+  "3bc863e1b606f92e": "Coller le JSON",
+  "0200737a02813c7d": "Stocke les fils et l'historique dans HPQL au lieu de SQLite. Ce changement est irréversible : votre base SQLite sera migrée au prochain redémarrage du serveur, et il n'existe pas de migration de HPQL vers SQLite.",
+  "b592d803ab67ea21": "Activé. Votre base SQLite sera migrée vers HPQL au prochain redémarrage du serveur. Il n'existe pas de migration de HPQL vers SQLite.",
+  "5f79ba8ca55476b1": "Actif sur ce serveur. Ce changement est irréversible ; il n'existe pas de migration de HPQL vers SQLite.",
+  "5250bf7b21eec1c0": "Passer à la base de données HPQL ?",
+  "ebaeb6354b6ac41e": "Ce changement est irréversible. Votre base SQLite sera migrée vers HPQL au prochain redémarrage du serveur, et il n'existe pas de migration de HPQL vers SQLite. Les modifications effectuées après le basculement ne pourront pas revenir vers SQLite.",
+  "6c3e5484eba0c7af": "Passer à HPQL",
+  "bcff11c396b1fc61": "Base de données HPQL",
+  "0a95976b2e34f8cd": "hpql"
 }
