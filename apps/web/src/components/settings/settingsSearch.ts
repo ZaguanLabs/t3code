@@ -706,7 +706,7 @@ const SETTINGS_ROWS = [
     to: "/settings/labs",
     scope: "environment-defaults",
     hpqlStorageOnly: true,
-    searchTerms: [msg("beta hpql sqlite database storage embedded rust migration one-way")],
+    searchTerms: [msg("beta hpql sqlite database storage embedded rust migration")],
   },
   {
     id: "voice-transcription-destination",

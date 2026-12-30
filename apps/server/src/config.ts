@@ -48,25 +48,26 @@ const defaultStorageBackend: StorageBackend =
     ? "sqlite"
     : __T3CODE_DEFAULT_STORAGE_BACKEND__;
 
-const readUseHpqlStorageSetting = (stateDir: string): boolean => {
+const readUseHpqlStorageSetting = (stateDir: string): boolean | undefined => {
   try {
     const raw = NodeFS.readFileSync(NodePath.join(stateDir, "settings.json"), "utf8");
     const parsed: unknown = JSON.parse(raw);
-    return (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed) &&
-      (parsed as { readonly useHpqlStorage?: unknown }).useHpqlStorage === true
-    );
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const value = (parsed as { readonly useHpqlStorage?: unknown }).useHpqlStorage;
+    return typeof value === "boolean" ? value : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 };
 
 export const resolveStorageBackend = (stateDir?: string): StorageBackend => {
   const configured = process.env.T3CODE_STORAGE_BACKEND;
   if (configured === "hpql" || configured === "sqlite") return configured;
-  if (stateDir !== undefined && readUseHpqlStorageSetting(stateDir)) return "hpql";
+  if (stateDir !== undefined) {
+    const setting = readUseHpqlStorageSetting(stateDir);
+    if (setting === true) return "hpql";
+    if (setting === false) return "sqlite";
+  }
   return defaultStorageBackend;
 };
 

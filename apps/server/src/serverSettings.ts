@@ -335,26 +335,15 @@ const secretProviderConfigGuards = new Map(
   ]),
 );
 
-// Rejects a kind this server has not loaded rather than storing a config it cannot check.
 function ensureHpqlStorageWriteAllowed(
   current: ServerSettings,
   patch: ServerSettingsPatch,
   settingsPath: string,
   options: { readonly hpqlActive: boolean; readonly checkAvailable: boolean },
 ): Effect.Effect<void, ServerSettingsError> {
-  if (patch.useHpqlStorage === undefined) return Effect.void;
-  if (patch.useHpqlStorage === false && (current.useHpqlStorage || options.hpqlActive)) {
-    return Effect.fail(
-      new ServerSettingsError({
-        settingsPath,
-        operation: "write-file",
-        cause: new Error("HPQL storage is a one-way switch. There is no HPQL to SQLite migration."),
-      }),
-    );
-  }
   if (
     patch.useHpqlStorage === true &&
-    !current.useHpqlStorage &&
+    current.useHpqlStorage !== true &&
     !options.hpqlActive &&
     options.checkAvailable
   ) {
@@ -375,6 +364,7 @@ function ensureHpqlStorageWriteAllowed(
   return Effect.void;
 }
 
+// Rejects a kind this server has not loaded rather than storing a config it cannot check.
 function ensureSecretProviderWritesAllowed(
   patch: ServerSettingsPatch,
   settingsPath: string,

@@ -213,24 +213,36 @@ export const backgroundCompactionDescription = msg`Compact threads in the backgr
 export const hpqlStorageTitle = msg("HPQL database");
 
 export const hpqlStorageDescription = msg(
-  "Store threads and history in HPQL instead of SQLite. This is a one-way switch: your SQLite database migrates on the next server restart, and there is no HPQL to SQLite migration.",
+  "Store threads and history in HPQL instead of SQLite. Changes take effect on the next server restart. Your SQLite database migrates to HPQL, but there is no HPQL to SQLite migration if you switch back.",
 );
 
-export const hpqlStoragePendingRestartNote = msg(
-  "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration.",
+export const hpqlStoragePendingEnableNote = msg(
+  "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration if you switch back.",
+);
+
+export const hpqlStoragePendingDisableNote = msg(
+  "Disabled. This server will switch back to SQLite on the next restart. Changes made in HPQL will not be migrated back to SQLite.",
 );
 
 export const hpqlStorageActiveNote = msg(
-  "Active on this server. This is a one-way switch; there is no HPQL to SQLite migration.",
+  "Active on this server. Switching back to SQLite does not migrate changes made in HPQL.",
 );
 
 export const hpqlStorageConfirmTitle = msg("Switch to HPQL database?");
 
 export const hpqlStorageConfirmMessage = msg(
-  "This is a one-way switch. Your SQLite database will migrate to HPQL on the next server restart, and there is no HPQL to SQLite migration. Changes made after switching cannot be moved back to SQLite.",
+  "Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration, so if you switch back later, changes made in HPQL will not be moved back to SQLite.",
 );
 
 export const hpqlStorageConfirmAction = msg("Switch to HPQL");
+
+export const hpqlStorageDisableConfirmTitle = msg("Switch back to SQLite?");
+
+export const hpqlStorageDisableConfirmMessage = msg(
+  "This server will switch back to SQLite on the next restart. There is no HPQL to SQLite migration, so changes made in HPQL will not be moved back to SQLite.",
+);
+
+export const hpqlStorageDisableConfirmAction = msg("Switch to SQLite");
 
 export interface HpqlStorageEnvironmentInput {
   readonly capabilities: {
@@ -238,7 +250,7 @@ export interface HpqlStorageEnvironmentInput {
     readonly hpqlStorageActive?: boolean | undefined;
   };
   readonly settings: {
-    readonly useHpqlStorage?: boolean | undefined;
+    readonly useHpqlStorage?: boolean | null | undefined;
   };
 }
 
@@ -246,23 +258,24 @@ export interface HpqlStorageState {
   readonly supported: boolean;
   readonly active: boolean;
   readonly enabled: boolean;
-  readonly pendingRestart: boolean;
-  readonly locked: boolean;
+  readonly pendingEnable: boolean;
+  readonly pendingDisable: boolean;
 }
 
-/** @public Pure state derivation for one environment's one-way HPQL storage toggle. */
+/** @public Pure state derivation for one environment's HPQL storage toggle. */
 export function resolveHpqlStorageState(
   input: HpqlStorageEnvironmentInput | null | undefined,
 ): HpqlStorageState {
   const supported = input?.capabilities.hpqlStorage === true;
   const active = input?.capabilities.hpqlStorageActive === true;
-  const enabled = active || input?.settings.useHpqlStorage === true;
+  const configured = input?.settings.useHpqlStorage;
+  const enabled = typeof configured === "boolean" ? configured : active;
   return {
     supported,
     active,
     enabled,
-    pendingRestart: enabled && !active,
-    locked: enabled,
+    pendingEnable: enabled && !active,
+    pendingDisable: !enabled && active,
   };
 }
 
@@ -274,7 +287,9 @@ export function resolveScopedHpqlStorageState(
   readonly allEnabled: boolean;
   readonly someEnabled: boolean;
   readonly allActive: boolean;
-  readonly anyPendingRestart: boolean;
+  readonly someActive: boolean;
+  readonly anyPendingEnable: boolean;
+  readonly anyPendingDisable: boolean;
 } {
   if (environments.length === 0) {
     return {
@@ -282,7 +297,9 @@ export function resolveScopedHpqlStorageState(
       allEnabled: false,
       someEnabled: false,
       allActive: false,
-      anyPendingRestart: false,
+      someActive: false,
+      anyPendingEnable: false,
+      anyPendingDisable: false,
     };
   }
   const states = environments.map(resolveHpqlStorageState);
@@ -291,7 +308,9 @@ export function resolveScopedHpqlStorageState(
     allEnabled: states.every((state) => state.enabled),
     someEnabled: states.some((state) => state.enabled),
     allActive: states.every((state) => state.active),
-    anyPendingRestart: states.some((state) => state.pendingRestart),
+    someActive: states.some((state) => state.active),
+    anyPendingEnable: states.some((state) => state.pendingEnable),
+    anyPendingDisable: states.some((state) => state.pendingDisable),
   };
 }
 

@@ -2858,20 +2858,39 @@ it.effect(
     ),
 );
 
-it.effect("treats useHpqlStorage as a one-way switch once enabled", () =>
+it.effect("allows toggling useHpqlStorage on and off and persists explicit false", () =>
   Effect.gen(function* () {
     const service = yield* ServerSettingsModule.ServerSettingsService;
-    assert.isFalse((yield* service.getSettings).useHpqlStorage);
+    const config = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+
+    assert.isNull((yield* service.getSettings).useHpqlStorage);
+
+    const disabled = yield* service.updateSettings({ useHpqlStorage: false });
+    assert.isFalse(disabled.useHpqlStorage);
+    const savedDisabled = JSON.parse(yield* fs.readFileString(config.settingsPath)) as {
+      useHpqlStorage?: unknown;
+    };
+    assert.strictEqual(savedDisabled.useHpqlStorage, false);
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(layerServerSettings(), ManagedPolicy.layerTest()).pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect("allows toggling useHpqlStorage freely in test service", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    assert.isNull((yield* service.getSettings).useHpqlStorage);
 
     const enabled = yield* service.updateSettings({ useHpqlStorage: true });
     assert.isTrue(enabled.useHpqlStorage);
 
-    // Idempotent true patch still succeeds (e.g. All-environments Labs toggle).
-    const stillEnabled = yield* service.updateSettings({ useHpqlStorage: true });
-    assert.isTrue(stillEnabled.useHpqlStorage);
-
-    const revert = yield* service.updateSettings({ useHpqlStorage: false }).pipe(Effect.flip);
-    assert.equal(revert._tag, "ServerSettingsError");
-    assert.isTrue((yield* service.getSettings).useHpqlStorage);
+    const reverted = yield* service.updateSettings({ useHpqlStorage: false });
+    assert.isFalse(reverted.useHpqlStorage);
+    assert.isFalse((yield* service.getSettings).useHpqlStorage);
   }).pipe(Effect.provide(ServerSettingsModule.layerTest())),
 );

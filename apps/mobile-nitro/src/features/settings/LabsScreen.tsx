@@ -5,7 +5,11 @@ import {
   hpqlStorageConfirmMessage,
   hpqlStorageConfirmTitle,
   hpqlStorageDescription,
-  hpqlStoragePendingRestartNote,
+  hpqlStorageDisableConfirmAction,
+  hpqlStorageDisableConfirmMessage,
+  hpqlStorageDisableConfirmTitle,
+  hpqlStoragePendingDisableNote,
+  hpqlStoragePendingEnableNote,
   hpqlStorageTitle,
   resolveHpqlStorageState,
 } from "@t3tools/client-runtime/contract-labels";
@@ -254,27 +258,47 @@ function HpqlStorageRow(props: { readonly environment: LabsEnvironment }) {
   });
   const description = managed
     ? m(msg`Managed by ${{ organization: policy?.organization }}.`)
-    : state.active
-      ? m(hpqlStorageActiveNote)
-      : state.pendingRestart
-        ? m(hpqlStoragePendingRestartNote)
-        : undefined;
+    : state.pendingDisable
+      ? m(hpqlStoragePendingDisableNote)
+      : state.pendingEnable
+        ? m(hpqlStoragePendingEnableNote)
+        : state.active
+          ? m(hpqlStorageActiveNote)
+          : undefined;
   return (
     <ToggleRow
       title={environment.label}
       {...(description === undefined ? {} : { description })}
       value={state.enabled}
-      disabled={state.locked || managed || !writable}
+      disabled={managed || !writable}
       onChange={(value) => {
-        if (!value || state.locked) return;
+        if (value) {
+          if (state.active) {
+            void updateSettings(environment.environmentId, { useHpqlStorage: true });
+            return;
+          }
+          void confirmAlert({
+            title: m(hpqlStorageConfirmTitle),
+            message: m(hpqlStorageConfirmMessage),
+            confirmTitle: m(hpqlStorageConfirmAction),
+          }).then((confirmed) => {
+            if (!confirmed) return;
+            void updateSettings(environment.environmentId, { useHpqlStorage: true });
+          });
+          return;
+        }
+        if (!state.active) {
+          void updateSettings(environment.environmentId, { useHpqlStorage: false });
+          return;
+        }
         void confirmAlert({
-          title: m(hpqlStorageConfirmTitle),
-          message: m(hpqlStorageConfirmMessage),
-          confirmTitle: m(hpqlStorageConfirmAction),
+          title: m(hpqlStorageDisableConfirmTitle),
+          message: m(hpqlStorageDisableConfirmMessage),
+          confirmTitle: m(hpqlStorageDisableConfirmAction),
           destructive: true,
         }).then((confirmed) => {
           if (!confirmed) return;
-          void updateSettings(environment.environmentId, { useHpqlStorage: true });
+          void updateSettings(environment.environmentId, { useHpqlStorage: false });
         });
       }}
     />

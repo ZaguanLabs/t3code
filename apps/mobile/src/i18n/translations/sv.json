@@ -8342,12 +8342,16 @@
   "e16b34af251301d1": "Ett annat tema har redan det namnet.",
   "b1735c6043d3add0": ["Ange en färg, till exempel ", ["example"], "."],
   "3bc863e1b606f92e": "Klistra in JSON",
-  "0200737a02813c7d": "Lagra trådar och historik i HPQL i stället för SQLite. Det här är ett enkelriktat byte: din SQLite-databas migreras vid nästa serveromstart och det finns ingen migrering från HPQL tillbaka till SQLite.",
-  "b592d803ab67ea21": "Aktiverat. Din SQLite-databas migreras till HPQL vid nästa serveromstart. Det finns ingen migrering från HPQL tillbaka till SQLite.",
-  "5f79ba8ca55476b1": "Aktivt på den här servern. Det här är ett enkelriktat byte; det finns ingen migrering från HPQL tillbaka till SQLite.",
   "5250bf7b21eec1c0": "Byta till HPQL-databas?",
-  "ebaeb6354b6ac41e": "Det här är ett enkelriktat byte. Din SQLite-databas migreras till HPQL vid nästa serveromstart och det finns ingen migrering från HPQL tillbaka till SQLite. Ändringar efter bytet kan inte flyttas tillbaka till SQLite.",
   "6c3e5484eba0c7af": "Byt till HPQL",
   "bcff11c396b1fc61": "HPQL-databas",
-  "0a95976b2e34f8cd": "hpql"
+  "0a95976b2e34f8cd": "hpql",
+  "33566e173fb07b6a": "Lagra trådar och historik i HPQL i stället för SQLite. Ändringar träder i kraft vid nästa serveromstart. Din SQLite-databas migreras till HPQL, men det finns ingen migrering från HPQL till SQLite om du byter tillbaka.",
+  "747fc3e2b1736f98": "Aktiverad. Din SQLite-databas migreras till HPQL vid nästa serveromstart. Det finns ingen migrering från HPQL till SQLite om du byter tillbaka.",
+  "314b203ddcc9fd36": "Inaktiverad. Den här servern byter tillbaka till SQLite vid nästa omstart. Ändringar som gjorts i HPQL migreras inte tillbaka till SQLite.",
+  "7613c423fdd5a71d": "Aktiv på den här servern. Att byta tillbaka till SQLite migrerar inte ändringar som gjorts i HPQL.",
+  "ecc9f2ae1ce90a62": "Din SQLite-databas migreras till HPQL vid nästa serveromstart. Det finns ingen migrering från HPQL till SQLite, så om du byter tillbaka senare flyttas inte ändringar gjorda i HPQL tillbaka till SQLite.",
+  "743265b5799331fb": "Byta tillbaka till SQLite?",
+  "ea24fe29321dd77a": "Den här servern byter tillbaka till SQLite vid nästa omstart. Det finns ingen migrering från HPQL till SQLite, så ändringar som gjorts i HPQL flyttas inte tillbaka till SQLite.",
+  "2598d05125c00f06": "Byt till SQLite"
 }

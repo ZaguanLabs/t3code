@@ -12315,11 +12315,15 @@
   "e093287cf174e3bb": "无权更改",
   "2b2a670d42a82cb0": "已关闭",
   "bcff11c396b1fc61": "HPQL 数据库",
-  "0200737a02813c7d": "使用 HPQL 而不是 SQLite 存储对话与历史记录。此切换不可逆：下次重启服务器时会将现有 SQLite 数据库迁移至 HPQL，且不支持从 HPQL 迁移回 SQLite。",
-  "b592d803ab67ea21": "已启用。下次重启服务器时会将你的 SQLite 数据库迁移至 HPQL。不支持从 HPQL 迁移回 SQLite。",
-  "5f79ba8ca55476b1": "已在此服务器上启用。此切换不可逆；不支持从 HPQL 迁移回 SQLite。",
   "5250bf7b21eec1c0": "切换到 HPQL 数据库？",
-  "ebaeb6354b6ac41e": "此切换不可逆。下次重启服务器时会将你的 SQLite 数据库迁移至 HPQL，且不支持从 HPQL 迁移回 SQLite。切换后的更改无法迁回 SQLite。",
   "6c3e5484eba0c7af": "切换到 HPQL",
-  "c0a5a2f8ee7a78c3": "beta hpql sqlite 数据库 存储 rust 迁移 单向"
+  "5f76edd8b3ece11c": "测试版 hpql sqlite 数据库 存储 嵌入式 rust 迁移",
+  "33566e173fb07b6a": "使用 HPQL 而非 SQLite 存储会话和历史记录。更改将在下次重启服务器时生效。你的 SQLite 数据库会迁移到 HPQL，但如果切回 SQLite，不支持从 HPQL 迁移回 SQLite。",
+  "747fc3e2b1736f98": "已启用。你的 SQLite 数据库将在下次重启服务器时迁移到 HPQL。如果切回 SQLite，不支持从 HPQL 迁移回 SQLite。",
+  "314b203ddcc9fd36": "已禁用。此服务器将在下次重启时切回 SQLite。在 HPQL 中所做的更改不会迁移回 SQLite。",
+  "7613c423fdd5a71d": "已在此服务器上启用。切回 SQLite 不会迁移在 HPQL 中所做的更改。",
+  "ecc9f2ae1ce90a62": "你的 SQLite 数据库将在下次重启服务器时迁移到 HPQL。不支持从 HPQL 迁移回 SQLite，因此如果以后切回，在 HPQL 中所做的更改不会移回 SQLite。",
+  "743265b5799331fb": "切回 SQLite？",
+  "ea24fe29321dd77a": "此服务器将在下次重启时切回 SQLite。不支持从 HPQL 迁移回 SQLite，因此在 HPQL 中所做的更改不会移回 SQLite。",
+  "2598d05125c00f06": "切换到 SQLite"
 }

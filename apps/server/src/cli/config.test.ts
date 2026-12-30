@@ -743,7 +743,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
-  it.effect("selects HPQL dbPath when settings.json enables useHpqlStorage", () =>
+  it.effect("selects HPQL or SQLite dbPath from settings.json useHpqlStorage", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hpql-setting-" });
@@ -758,12 +758,19 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           NodePath.join(stateDir, "settings.json"),
           JSON.stringify({ useHpqlStorage: true }),
         );
-        const after = yield* deriveServerPaths(baseDir, undefined);
-        expect(NodePath.basename(after.dbPath)).toBe("statev2.hpqldb");
+        const enabled = yield* deriveServerPaths(baseDir, undefined);
+        expect(NodePath.basename(enabled.dbPath)).toBe("statev2.hpqldb");
 
-        vi.stubEnv("T3CODE_STORAGE_BACKEND", "sqlite");
+        yield* fs.writeFileString(
+          NodePath.join(stateDir, "settings.json"),
+          JSON.stringify({ useHpqlStorage: false }),
+        );
+        const disabled = yield* deriveServerPaths(baseDir, undefined);
+        expect(NodePath.basename(disabled.dbPath)).toBe("statev2.sqlite");
+
+        vi.stubEnv("T3CODE_STORAGE_BACKEND", "hpql");
         const overridden = yield* deriveServerPaths(baseDir, undefined);
-        expect(NodePath.basename(overridden.dbPath)).toBe("statev2.sqlite");
+        expect(NodePath.basename(overridden.dbPath)).toBe("statev2.hpqldb");
       } finally {
         vi.unstubAllEnvs();
       }

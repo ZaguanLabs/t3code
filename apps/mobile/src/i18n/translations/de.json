@@ -8736,12 +8736,16 @@
   "e16b34af251301d1": "Ein anderes Design hat diesen Namen.",
   "b1735c6043d3add0": ["Gib eine Farbe ein, zum Beispiel ", ["example"], "."],
   "3bc863e1b606f92e": "JSON einfügen",
-  "0200737a02813c7d": "Threads und Verlauf in HPQL statt SQLite speichern. Dies ist ein unumkehrbarer Wechsel: Deine SQLite-Datenbank wird beim nächsten Serverneustart migriert, und es gibt keine Migration von HPQL zurück zu SQLite.",
-  "b592d803ab67ea21": "Aktiviert. Deine SQLite-Datenbank wird beim nächsten Serverneustart zu HPQL migriert. Es gibt keine Migration von HPQL zurück zu SQLite.",
-  "5f79ba8ca55476b1": "Auf diesem Server aktiv. Dies ist ein unumkehrbarer Wechsel; es gibt keine Migration von HPQL zurück zu SQLite.",
   "5250bf7b21eec1c0": "Zur HPQL-Datenbank wechseln?",
-  "ebaeb6354b6ac41e": "Dies ist ein unumkehrbarer Wechsel. Deine SQLite-Datenbank wird beim nächsten Serverneustart zu HPQL migriert, und es gibt keine Migration von HPQL zurück zu SQLite. Änderungen nach dem Wechsel können nicht zurück zu SQLite übertragen werden.",
   "6c3e5484eba0c7af": "Zu HPQL wechseln",
   "bcff11c396b1fc61": "HPQL-Datenbank",
-  "0a95976b2e34f8cd": "hpql"
+  "0a95976b2e34f8cd": "hpql",
+  "33566e173fb07b6a": "Threads und Verlauf in HPQL statt in SQLite speichern. Änderungen werden beim nächsten Serverneustart wirksam. Ihre SQLite-Datenbank wird zu HPQL migriert, aber beim Zurückwechseln gibt es keine Migration von HPQL zu SQLite.",
+  "747fc3e2b1736f98": "Aktiviert. Ihre SQLite-Datenbank wird beim nächsten Serverneustart zu HPQL migriert. Beim Zurückwechseln gibt es keine Migration von HPQL zu SQLite.",
+  "314b203ddcc9fd36": "Deaktiviert. Dieser Server wechselt beim nächsten Neustart zurück zu SQLite. Änderungen aus HPQL werden nicht zurück zu SQLite migriert.",
+  "7613c423fdd5a71d": "Auf diesem Server aktiv. Beim Zurückwechseln zu SQLite werden Änderungen aus HPQL nicht migriert.",
+  "ecc9f2ae1ce90a62": "Ihre SQLite-Datenbank wird beim nächsten Serverneustart zu HPQL migriert. Es gibt keine Migration von HPQL zu SQLite – wenn Sie später zurückwechseln, werden Änderungen aus HPQL nicht zurück nach SQLite übertragen.",
+  "743265b5799331fb": "Zurück zu SQLite wechseln?",
+  "ea24fe29321dd77a": "Dieser Server wechselt beim nächsten Neustart zurück zu SQLite. Es gibt keine Migration von HPQL zu SQLite, daher werden Änderungen aus HPQL nicht zurück nach SQLite übertragen.",
+  "2598d05125c00f06": "Zu SQLite wechseln"
 }

@@ -13341,11 +13341,15 @@
   "e093287cf174e3bb": "Pas d'autorisation de le modifier",
   "2b2a670d42a82cb0": "Désactivé",
   "bcff11c396b1fc61": "Base de données HPQL",
-  "0200737a02813c7d": "Stocke les fils et l'historique dans HPQL au lieu de SQLite. Ce changement est irréversible : votre base SQLite sera migrée au prochain redémarrage du serveur, et il n'existe pas de migration de HPQL vers SQLite.",
-  "b592d803ab67ea21": "Activé. Votre base SQLite sera migrée vers HPQL au prochain redémarrage du serveur. Il n'existe pas de migration de HPQL vers SQLite.",
-  "5f79ba8ca55476b1": "Actif sur ce serveur. Ce changement est irréversible ; il n'existe pas de migration de HPQL vers SQLite.",
   "5250bf7b21eec1c0": "Passer à la base de données HPQL ?",
-  "ebaeb6354b6ac41e": "Ce changement est irréversible. Votre base SQLite sera migrée vers HPQL au prochain redémarrage du serveur, et il n'existe pas de migration de HPQL vers SQLite. Les modifications effectuées après le basculement ne pourront pas revenir vers SQLite.",
   "6c3e5484eba0c7af": "Passer à HPQL",
-  "c0a5a2f8ee7a78c3": "beta hpql sqlite base de donnees stockage rust migration irreversible"
+  "5f76edd8b3ece11c": "beta hpql sqlite base de données stockage intégré rust migration",
+  "33566e173fb07b6a": "Stockez les fils et l'historique dans HPQL au lieu de SQLite. Les changements prennent effet au prochain redémarrage du serveur. Votre base SQLite migre vers HPQL, mais il n'existe pas de migration de HPQL vers SQLite en cas de retour arrière.",
+  "747fc3e2b1736f98": "Activé. Votre base de données SQLite migrera vers HPQL au prochain redémarrage du serveur. Il n'existe aucune migration de HPQL vers SQLite en cas de retour arrière.",
+  "314b203ddcc9fd36": "Désactivé. Ce serveur repassera sur SQLite au prochain redémarrage. Les modifications faites dans HPQL ne seront pas migrées vers SQLite.",
+  "7613c423fdd5a71d": "Actif sur ce serveur. Repasser à SQLite ne migre pas les modifications faites dans HPQL.",
+  "ecc9f2ae1ce90a62": "Votre base de données SQLite migrera vers HPQL au prochain redémarrage du serveur. Il n'existe pas de migration de HPQL vers SQLite : si vous revenez en arrière plus tard, les modifications effectuées dans HPQL ne seront pas transférées vers SQLite.",
+  "743265b5799331fb": "Revenir à SQLite ?",
+  "ea24fe29321dd77a": "Ce serveur repassera sur SQLite au prochain redémarrage. Il n'existe pas de migration de HPQL vers SQLite, les modifications effectuées dans HPQL ne seront donc pas transférées vers SQLite.",
+  "2598d05125c00f06": "Passer à SQLite"
 }

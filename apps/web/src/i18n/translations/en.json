@@ -12754,11 +12754,15 @@
   "e093287cf174e3bb": "No permission to change it",
   "2b2a670d42a82cb0": "Turned off",
   "bcff11c396b1fc61": "HPQL database",
-  "0200737a02813c7d": "Store threads and history in HPQL instead of SQLite. This is a one-way switch: your SQLite database migrates on the next server restart, and there is no HPQL to SQLite migration.",
-  "b592d803ab67ea21": "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration.",
-  "5f79ba8ca55476b1": "Active on this server. This is a one-way switch; there is no HPQL to SQLite migration.",
   "5250bf7b21eec1c0": "Switch to HPQL database?",
-  "ebaeb6354b6ac41e": "This is a one-way switch. Your SQLite database will migrate to HPQL on the next server restart, and there is no HPQL to SQLite migration. Changes made after switching cannot be moved back to SQLite.",
   "6c3e5484eba0c7af": "Switch to HPQL",
-  "c0a5a2f8ee7a78c3": "beta hpql sqlite database storage embedded rust migration one-way"
+  "5f76edd8b3ece11c": "beta hpql sqlite database storage embedded rust migration",
+  "33566e173fb07b6a": "Store threads and history in HPQL instead of SQLite. Changes take effect on the next server restart. Your SQLite database migrates to HPQL, but there is no HPQL to SQLite migration if you switch back.",
+  "747fc3e2b1736f98": "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration if you switch back.",
+  "314b203ddcc9fd36": "Disabled. This server will switch back to SQLite on the next restart. Changes made in HPQL will not be migrated back to SQLite.",
+  "7613c423fdd5a71d": "Active on this server. Switching back to SQLite does not migrate changes made in HPQL.",
+  "ecc9f2ae1ce90a62": "Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration, so if you switch back later, changes made in HPQL will not be moved back to SQLite.",
+  "743265b5799331fb": "Switch back to SQLite?",
+  "ea24fe29321dd77a": "This server will switch back to SQLite on the next restart. There is no HPQL to SQLite migration, so changes made in HPQL will not be moved back to SQLite.",
+  "2598d05125c00f06": "Switch to SQLite"
 }

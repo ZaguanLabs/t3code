@@ -239,7 +239,7 @@ describe("searchSettings", () => {
     }
   });
 
-  it("lists HPQL storage in Labs search only when an environment supports it and tracks one-way state", () => {
+  it("lists HPQL storage in Labs search only when an environment supports it and derives toggle state", () => {
     const findHpql = (hasHpqlStorageEnvironment: boolean) =>
       searchSettings(
         "hpql",
@@ -256,9 +256,16 @@ describe("searchSettings", () => {
     expect(findHpql(false)).toEqual([]);
     expect(findHpql(true)).toEqual(["hpql-storage"]);
 
-    const sqliteEnv = { capabilities: { hpqlStorage: true }, settings: { useHpqlStorage: false } };
-    const pendingEnv = { capabilities: { hpqlStorage: true }, settings: { useHpqlStorage: true } };
-    const activeEnv = {
+    const sqliteEnv = { capabilities: { hpqlStorage: true }, settings: { useHpqlStorage: null } };
+    const pendingEnableEnv = {
+      capabilities: { hpqlStorage: true },
+      settings: { useHpqlStorage: true },
+    };
+    const activeDefaultEnv = {
+      capabilities: { hpqlStorage: true, hpqlStorageActive: true },
+      settings: { useHpqlStorage: null },
+    };
+    const pendingDisableEnv = {
       capabilities: { hpqlStorage: true, hpqlStorageActive: true },
       settings: { useHpqlStorage: false },
     };
@@ -267,36 +274,56 @@ describe("searchSettings", () => {
       supported: true,
       active: false,
       enabled: false,
-      pendingRestart: false,
-      locked: false,
+      pendingEnable: false,
+      pendingDisable: false,
     });
-    expect(resolveHpqlStorageState(pendingEnv)).toEqual({
+    expect(resolveHpqlStorageState(pendingEnableEnv)).toEqual({
       supported: true,
       active: false,
       enabled: true,
-      pendingRestart: true,
-      locked: true,
+      pendingEnable: true,
+      pendingDisable: false,
     });
-    expect(resolveHpqlStorageState(activeEnv)).toEqual({
+    expect(resolveHpqlStorageState(activeDefaultEnv)).toEqual({
       supported: true,
       active: true,
       enabled: true,
-      pendingRestart: false,
-      locked: true,
+      pendingEnable: false,
+      pendingDisable: false,
     });
-    expect(resolveScopedHpqlStorageState([sqliteEnv, activeEnv])).toEqual({
+    expect(resolveHpqlStorageState(pendingDisableEnv)).toEqual({
+      supported: true,
+      active: true,
+      enabled: false,
+      pendingEnable: false,
+      pendingDisable: true,
+    });
+    expect(resolveScopedHpqlStorageState([sqliteEnv, activeDefaultEnv])).toEqual({
       supported: true,
       allEnabled: false,
       someEnabled: true,
       allActive: false,
-      anyPendingRestart: false,
+      someActive: true,
+      anyPendingEnable: false,
+      anyPendingDisable: false,
     });
-    expect(resolveScopedHpqlStorageState([pendingEnv, activeEnv])).toEqual({
+    expect(resolveScopedHpqlStorageState([pendingEnableEnv, pendingDisableEnv])).toEqual({
+      supported: true,
+      allEnabled: false,
+      someEnabled: true,
+      allActive: false,
+      someActive: true,
+      anyPendingEnable: true,
+      anyPendingDisable: true,
+    });
+    expect(resolveScopedHpqlStorageState([pendingEnableEnv, activeDefaultEnv])).toEqual({
       supported: true,
       allEnabled: true,
       someEnabled: true,
       allActive: false,
-      anyPendingRestart: true,
+      someActive: true,
+      anyPendingEnable: true,
+      anyPendingDisable: false,
     });
   });
 });

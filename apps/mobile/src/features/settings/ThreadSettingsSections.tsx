@@ -5,7 +5,11 @@ import {
   hpqlStorageConfirmMessage,
   hpqlStorageConfirmTitle,
   hpqlStorageDescription,
-  hpqlStoragePendingRestartNote,
+  hpqlStorageDisableConfirmAction,
+  hpqlStorageDisableConfirmMessage,
+  hpqlStorageDisableConfirmTitle,
+  hpqlStoragePendingDisableNote,
+  hpqlStoragePendingEnableNote,
   hpqlStorageTitle,
   resolveHpqlStorageState,
 } from "@t3tools/client-runtime/contract-labels";
@@ -442,7 +446,7 @@ function MachineBetaSection({
   );
 }
 
-/** One-way per-machine opt-in to HPQL storage (no HPQL -> SQLite migration). */
+/** Per-machine HPQL storage toggle (SQLite migrates to HPQL, but there is no HPQL -> SQLite migration). */
 function HpqlStorageSection() {
   const gt = useGT();
   const m = useMessages();
@@ -475,11 +479,18 @@ function HpqlStorageSection() {
           );
           const subtitle = managed
             ? gt`Managed by ${{ organization: policy?.organization }}.`
-            : state.active
-              ? m(hpqlStorageActiveNote)
-              : state.pendingRestart
-                ? m(hpqlStoragePendingRestartNote)
-                : undefined;
+            : state.pendingDisable
+              ? m(hpqlStoragePendingDisableNote)
+              : state.pendingEnable
+                ? m(hpqlStoragePendingEnableNote)
+                : state.active
+                  ? m(hpqlStorageActiveNote)
+                  : undefined;
+          const save = (useHpqlStorage: boolean) =>
+            void updateSettings({
+              environmentId: environment.environmentId,
+              input: { patch: { useHpqlStorage } },
+            });
           return (
             <SettingsSwitchRow
               key={environment.environmentId}
@@ -487,19 +498,31 @@ function HpqlStorageSection() {
               label={environment.label}
               {...(subtitle === undefined ? {} : { subtitle })}
               value={state.enabled}
-              disabled={state.locked || managed || !writable.has(environment.environmentId)}
+              disabled={managed || !writable.has(environment.environmentId)}
               onValueChange={(value) => {
-                if (!value || state.locked) return;
+                if (value) {
+                  if (state.active) {
+                    save(true);
+                    return;
+                  }
+                  void Dialog.confirm({
+                    title: m(hpqlStorageConfirmTitle),
+                    message: m(hpqlStorageConfirmMessage),
+                    confirmText: m(hpqlStorageConfirmAction),
+                    onConfirm: () => save(true),
+                  });
+                  return;
+                }
+                if (!state.active) {
+                  save(false);
+                  return;
+                }
                 void Dialog.confirm({
-                  title: m(hpqlStorageConfirmTitle),
-                  message: m(hpqlStorageConfirmMessage),
-                  confirmText: m(hpqlStorageConfirmAction),
+                  title: m(hpqlStorageDisableConfirmTitle),
+                  message: m(hpqlStorageDisableConfirmMessage),
+                  confirmText: m(hpqlStorageDisableConfirmAction),
                   destructive: true,
-                  onConfirm: () =>
-                    void updateSettings({
-                      environmentId: environment.environmentId,
-                      input: { patch: { useHpqlStorage: true } },
-                    }),
+                  onConfirm: () => save(false),
                 });
               }}
             />

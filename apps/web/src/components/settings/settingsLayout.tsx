@@ -494,7 +494,7 @@ export function SettingsRow({
         keys={settingKeys}
         field={settingField}
         // Actions save together with their shortcuts, on their own page.
-        // One-way storage migrations require explicit confirmation in the row itself.
+        // Storage backend changes require explicit confirmation in the row itself.
         canApplyToAll={
           writable &&
           !settingKeys.includes("defaultProjectScripts") &&

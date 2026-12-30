@@ -5,7 +5,11 @@ import {
   hpqlStorageConfirmMessage,
   hpqlStorageConfirmTitle,
   hpqlStorageDescription,
-  hpqlStoragePendingRestartNote,
+  hpqlStorageDisableConfirmAction,
+  hpqlStorageDisableConfirmMessage,
+  hpqlStorageDisableConfirmTitle,
+  hpqlStoragePendingDisableNote,
+  hpqlStoragePendingEnableNote,
   managedCapabilityDenial,
   resolveScopedHpqlStorageState,
 } from "@t3tools/client-runtime/contract-labels";
@@ -372,7 +376,7 @@ function HpqlStorageRow() {
   const updateSettings = useUpdateScopedSettings();
   const gt = useGT();
   const m = useMessages();
-  const [confirming, setConfirming] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<"enable" | "disable" | null>(null);
 
   if (scope.kind === "project" || scope.kind === "checkout") return null;
 
@@ -388,11 +392,13 @@ function HpqlStorageRow() {
   );
   if (!hpqlState.supported) return null;
 
-  const status = hpqlState.allActive
-    ? m(hpqlStorageActiveNote)
-    : hpqlState.anyPendingRestart
-      ? m(hpqlStoragePendingRestartNote)
-      : undefined;
+  const status = hpqlState.anyPendingDisable
+    ? m(hpqlStoragePendingDisableNote)
+    : hpqlState.anyPendingEnable
+      ? m(hpqlStoragePendingEnableNote)
+      : hpqlState.allActive
+        ? m(hpqlStorageActiveNote)
+        : undefined;
 
   return (
     <SettingsRow
@@ -407,31 +413,59 @@ function HpqlStorageRow() {
           <Switch
             mixed={hpqlState.someEnabled && !hpqlState.allEnabled}
             checked={hpqlState.allEnabled}
-            disabled={hpqlState.allEnabled}
             onCheckedChange={(checked) => {
-              if (!checked || hpqlState.allEnabled) return;
-              setConfirming(true);
+              if (checked) {
+                if (hpqlState.allActive) {
+                  updateSettings({ useHpqlStorage: true });
+                } else {
+                  setPendingConfirm("enable");
+                }
+                return;
+              }
+              if (hpqlState.someActive) {
+                setPendingConfirm("disable");
+              } else {
+                updateSettings({ useHpqlStorage: false });
+              }
             }}
             aria-label={gt`HPQL database`}
           />
-          <AlertDialog open={confirming} onOpenChange={setConfirming}>
+          <AlertDialog
+            open={pendingConfirm !== null}
+            onOpenChange={(open) => {
+              if (!open) setPendingConfirm(null);
+            }}
+          >
             <AlertDialogPopup>
               <AlertDialogHeader>
-                <AlertDialogTitle>{m(hpqlStorageConfirmTitle)}</AlertDialogTitle>
-                <AlertDialogDescription>{m(hpqlStorageConfirmMessage)}</AlertDialogDescription>
+                <AlertDialogTitle>
+                  {pendingConfirm === "disable"
+                    ? m(hpqlStorageDisableConfirmTitle)
+                    : m(hpqlStorageConfirmTitle)}
+                </AlertDialogTitle>
+                <AlertDialogDescription>
+                  {pendingConfirm === "disable"
+                    ? m(hpqlStorageDisableConfirmMessage)
+                    : m(hpqlStorageConfirmMessage)}
+                </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogClose render={<Button variant="outline" />}>
                   <T>Cancel</T>
                 </AlertDialogClose>
                 <Button
-                  variant="destructive"
+                  variant={pendingConfirm === "disable" ? "destructive" : "default"}
                   onClick={() => {
-                    setConfirming(false);
-                    updateSettings({ useHpqlStorage: true });
+                    const action = pendingConfirm;
+                    setPendingConfirm(null);
+                    if (action !== null) {
+                      updateSettings({ useHpqlStorage: action === "enable" });
+                    }
                   }}
                 >
-                  {m(hpqlStorageConfirmAction)}
+                  {pendingConfirm === "disable"
+                    ? m(hpqlStorageDisableConfirmAction)
+                    : m(hpqlStorageConfirmAction)}
                 </Button>
               </AlertDialogFooter>
             </AlertDialogPopup>

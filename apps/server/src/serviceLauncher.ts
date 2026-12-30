@@ -53,6 +53,12 @@ import {
   legacyOwnerStartTimeCommand,
 } from "./legacyServerOwner.ts";
 
+declare const __T3CODE_DEFAULT_STORAGE_BACKEND__: "sqlite" | "hpql" | undefined;
+const defaultStorageBackend: "sqlite" | "hpql" =
+  typeof __T3CODE_DEFAULT_STORAGE_BACKEND__ === "undefined"
+    ? "sqlite"
+    : __T3CODE_DEFAULT_STORAGE_BACKEND__;
+
 const HANDOFF_DELAY_MS = 2_000;
 // The client stops listening after 30s. Leave time to persist the selection and send acceptance.
 const UPDATE_REPLY_TIMEOUT_MS = 30_000;
@@ -1751,24 +1757,25 @@ export class Launcher {
 
   async #serviceStartDiskSpaceBlocker(): Promise<string | undefined> {
     const configuredBackend = this.#environment.T3CODE_STORAGE_BACKEND;
-    let useHpql = configuredBackend === "hpql";
-    if (configuredBackend !== "hpql" && configuredBackend !== "sqlite") {
+    let useHpql: boolean | undefined =
+      configuredBackend === "hpql" ? true : configuredBackend === "sqlite" ? false : undefined;
+    if (useHpql === undefined) {
       try {
         const raw = await NodeFSP.readFile(
           NodePath.join(this.#baseDir, "userdata", "settings.json"),
           "utf8",
         );
         const parsed: unknown = JSON.parse(raw);
-        useHpql =
-          typeof parsed === "object" &&
-          parsed !== null &&
-          !Array.isArray(parsed) &&
-          (parsed as { readonly useHpqlStorage?: unknown }).useHpqlStorage === true;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          const setting = (parsed as { readonly useHpqlStorage?: unknown }).useHpqlStorage;
+          if (typeof setting === "boolean") useHpql = setting;
+        }
       } catch {
-        useHpql = false;
+        // Ignore missing or unreadable settings.json.
       }
     }
-    const defaultDbName = useHpql ? "statev2.hpqldb" : "statev2.sqlite";
+    const defaultDbName =
+      (useHpql ?? defaultStorageBackend === "hpql") ? "statev2.hpqldb" : "statev2.sqlite";
     const databasePath =
       this.#state.update?.status === "pending"
         ? this.#state.update.dbPath
