@@ -16,6 +16,7 @@ const SANITIZED_HTML_SELECTOR = [
   "script",
   "style",
   "svg",
+  "math",
   '[aria-hidden="true"]',
   "[data-footnote-backref]",
   MARKDOWN_CHROME_SELECTOR,
@@ -45,7 +46,12 @@ function checkboxMarker(element: Element): string {
 function isSkippedElement(element: Element, inTableCell = false): boolean {
   if (element.tagName === "INPUT" && (!inTableCell || element.getAttribute("type") !== "checkbox"))
     return true;
-  if (SKIPPED_TAGS.has(element.tagName) || element.localName === "svg") return true;
+  if (
+    SKIPPED_TAGS.has(element.tagName) ||
+    element.localName === "svg" ||
+    element.localName === "math"
+  )
+    return true;
   if (element.getAttribute("aria-hidden") === "true") return true;
   return SKIPPED_CLASS_NAMES.some((className) => element.classList.contains(className));
 }
@@ -1470,7 +1476,11 @@ function sanitizedHtmlFrom(container: Element): string {
       node.classList.contains("chat-markdown-file-link") ||
       node.closest(".chat-markdown-file-link")
     ) {
-      if (node.getAttribute("aria-hidden") === "true" || node.localName === "svg") {
+      if (
+        node.getAttribute("aria-hidden") === "true" ||
+        node.localName === "svg" ||
+        node.localName === "math"
+      ) {
         node.remove();
       }
       continue;

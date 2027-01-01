@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/fastmd-core",
+  "crates/fastmd-highlight",
+  "crates/fastmd-html",
+  "crates/fastmd-term",
+  "crates/fastmd-math",
+  "crates/fastmd-wire",
+  "crates/fastmd-wasm",
+  "crates/fastmd-ffi",
+  "crates/fastmd-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["ZaguanAI"]
+repository = "https://github.com/zaguanai/fastmd"
+
+[workspace.dependencies]
+fastmd-core = { path = "crates/fastmd-core", default-features = false }
+fastmd-highlight = { path = "crates/fastmd-highlight", default-features = false }
+fastmd-html = { path = "crates/fastmd-html", default-features = false }
+fastmd-term = { path = "crates/fastmd-term" }
+fastmd-math = { path = "crates/fastmd-math", default-features = false }
+fastmd-wire = { path = "crates/fastmd-wire", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

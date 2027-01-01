@@ -1,10 +1,15 @@
 import type { Element, ElementContent, Root, Text } from "hast";
 import {
-  init as initWords,
-  renderToHtml as wordsRenderToHtml,
-  type RenderOptions as WordsRenderOptions,
-} from "@pierre/words/core";
-import wordsWasm from "@pierre/words/wasm";
+  BlockKind,
+  createHtmlSession,
+  OpKind,
+  PatchSlot,
+  Preset,
+  renderToHtml as fastMdRenderToHtml,
+  SecurityProfile,
+  type FastMdHtmlSession,
+  type FastMdRenderOptions,
+} from "@t3tools/fastmd/core";
 import { decodeHTML, decodeHTMLAttribute } from "entities";
 import { find, html as htmlSchema, svg as svgSchema } from "property-information";
 import { resolveCodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
@@ -139,28 +144,57 @@ const TABLE_SECTIONS = new Set(["thead", "tbody", "tfoot"]);
 const CAPTION_AND_COLGROUP = new Set(["caption", "colgroup"]);
 const TABLE_PARTS = new Set("caption col colgroup tbody td tfoot th thead tr".split(" "));
 
-type RenderOptions = Omit<WordsRenderOptions, "frontmatter">;
+interface RenderOptions {
+  readonly math?: boolean;
+  readonly texDelimiters?: boolean;
+  readonly autolinkBoundaries?: boolean;
+  readonly cjk?: boolean;
+  readonly singleTilde?: boolean;
+  readonly leadingWhitespace?: boolean | { readonly indent: number };
+  readonly windowsPaths?: boolean;
+  readonly codeMeta?: boolean;
+  readonly sourcePositions?: boolean;
+  readonly escapeHtml?: boolean;
+  readonly skipHtml?: boolean;
+  readonly directives?: readonly string[];
+}
 
-const decoder = new TextDecoder();
-const encoder = new TextEncoder();
+function toFastMdOptions(options: RenderOptions): FastMdRenderOptions {
+  const math = Boolean(options.math);
+  return {
+    preset: Preset.Gfm,
+    security: SecurityProfile.UnsafeRaw,
+    gfmFootnotes: true,
+    disableGfmTagfilter: true,
+    disableAlerts: true,
+    disableSemanticBlocks: true,
+    disableDiagrams: true,
+    disableCitations: true,
+    requireClosedMath: true,
+    mathFences: math,
+    mathMlAriaLabel: math,
+    math,
+    texDelimiters: Boolean(options.texDelimiters),
+    cjk: Boolean(options.cjk),
+    singleTilde: options.singleTilde !== false,
+    windowsPaths: Boolean(options.windowsPaths),
+    autolinkBoundaries: Boolean(options.autolinkBoundaries),
+    codeMeta: Boolean(options.codeMeta),
+    sourcePositions: Boolean(options.sourcePositions),
+    escapeHtml: Boolean(options.escapeHtml),
+    skipHtml: Boolean(options.skipHtml),
+    leadingWhitespace: options.leadingWhitespace ?? false,
+    ...(options.directives ? { directives: options.directives } : {}),
+  };
+}
 
-let wordsInitAttempted = false;
-
-function renderToHtml(markdown: string, options: RenderOptions, fallback = markdown): Uint8Array {
+function renderToHtml(markdown: string, options: RenderOptions, fallback = markdown): string {
   // Compiled on the first render, not at startup. Browsers can disable WebAssembly (JIT off by
   // policy, CSP); the render below then throws and falls back.
-  if (!wordsInitAttempted) {
-    wordsInitAttempted = true;
-    try {
-      initWords(new WebAssembly.Module(wordsWasm));
-    } catch {}
-  }
   try {
-    return wordsRenderToHtml(markdown, options);
+    return fastMdRenderToHtml(markdown, toFastMdOptions(options));
   } catch {
-    return encoder.encode(
-      `<p>${fallback.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll("\n", "<br>")}</p>`,
-    );
+    return `<p>${fallback.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll("\n", "<br>")}</p>`;
   }
 }
 
@@ -198,6 +232,8 @@ interface Tokenized {
   readonly hardBreaks: Array<{ readonly element: Element; readonly raw: boolean }>;
   /** How much of the HTML was read. */
   readonly end: number;
+  /** True when no open tags, bare anchors, or unmatched closing tags cross this fragment's edges. */
+  readonly balanced: boolean;
 }
 
 const markdownHardBreaks = new WeakSet<Element>();
@@ -241,6 +277,9 @@ function opensWithAlertMarker(quote: Element): boolean {
  * and is sanitized afterwards, so a misnested tag can only change structure, never safety.
  * With `blockAt`, it reads only the top-level block that starts there.
  */
+// Components only read source positions on links, images, code blocks, list items, math, and directives.
+const SOURCEPOS_TAGS = new Set(["a", "img", "pre", "li", "math"]);
+
 function tokenize(
   html: string,
   offsetOf: (byte: number) => number,
@@ -252,6 +291,8 @@ function tokenize(
   const hardBreaks: Array<{ readonly element: Element; readonly raw: boolean }> = [];
   const stack: Array<Root | Element> = [root];
   let svgDepth = 0;
+  let mathDepth = 0;
+  let unmatchedClose = false;
   let last = blockAt ?? 0;
   // rehypePreserveBareAnchorPlaceholders: an `<a>` with no attributes that never closes is text.
   // One that does close also closed the attributed anchor it opened in (`nested`), as `<a>` does.
@@ -293,7 +334,7 @@ function tokenize(
     const tagName = match[2]?.toLowerCase();
     if (!tagName) continue;
     // An HTML parser reads `</br>` as `<br>`, without its attributes.
-    const endBreak = Boolean(match[1]) && tagName === "br" && svgDepth === 0;
+    const endBreak = Boolean(match[1]) && tagName === "br" && svgDepth === 0 && mathDepth === 0;
     if (match[1] && !endBreak) {
       const anchor = tagName === "a" ? popAnchor() : undefined;
       if (tagName === "p" && openParagraph(stack) < 0) {
@@ -315,9 +356,13 @@ function tokenize(
       );
       if (at > 0) {
         for (let index = at; index < stack.length; index++) {
-          if ((stack[index] as Element).tagName === "svg") svgDepth--;
+          const popped = (stack[index] as Element).tagName;
+          if (popped === "svg") svgDepth--;
+          if (popped === "math") mathDepth--;
         }
         stack.length = at;
+      } else {
+        unmatchedClose = true;
       }
       if (anchor?.nested) {
         popAnchor();
@@ -333,15 +378,18 @@ function tokenize(
       continue;
     }
     const inSvg = svgDepth > 0 || tagName === "svg";
+    const inMath = mathDepth > 0 || tagName === "math";
+    const inForeign = inSvg || inMath;
     // Table parts outside a table are ignored, as in an HTML parser; keeping them traps </p>.
     if (
-      !inSvg &&
+      !inForeign &&
       TABLE_PARTS.has(tagName) &&
       !stack.some((node) => node.type === "element" && node.tagName === "table")
     ) {
+      unmatchedClose = true;
       continue;
     }
-    if (!inSvg && (tagName === "li" || tagName === "dd" || tagName === "dt")) {
+    if (!inForeign && (tagName === "li" || tagName === "dd" || tagName === "dt")) {
       for (let index = stack.length - 1; index > 0; index--) {
         const openTag = (stack[index] as Element).tagName;
         if (tagName === "li" ? openTag === "li" : openTag === "dd" || openTag === "dt") {
@@ -352,7 +400,7 @@ function tokenize(
       }
     }
     // A new cell closes the open cell and a new row the open row, as an HTML parser does.
-    if (!inSvg && (tagName === "td" || tagName === "th" || tagName === "tr")) {
+    if (!inForeign && (tagName === "td" || tagName === "th" || tagName === "tr")) {
       for (let index = stack.length - 1; index > 0; index--) {
         const openTag = (stack[index] as Element).tagName;
         if (tagName === "tr" ? openTag === "tr" : openTag === "td" || openTag === "th") {
@@ -364,7 +412,7 @@ function tokenize(
       }
     }
     // A new section, caption or column group closes the open section, row and cell in its table.
-    if (!inSvg && (TABLE_SECTIONS.has(tagName) || CAPTION_AND_COLGROUP.has(tagName))) {
+    if (!inForeign && (TABLE_SECTIONS.has(tagName) || CAPTION_AND_COLGROUP.has(tagName))) {
       for (let index = stack.length - 1; index > 0; index--) {
         const openTag = (stack[index] as Element).tagName;
         if (TABLE_SECTIONS.has(openTag)) stack.length = index;
@@ -374,21 +422,21 @@ function tokenize(
       }
     }
     // A ruby base, reading or bracket ends the open one inside its ruby, as an HTML parser does.
-    if (!inSvg && RUBY_PARTS.has(tagName) && stack.some(isRuby)) {
+    if (!inForeign && RUBY_PARTS.has(tagName) && stack.some(isRuby)) {
       const parts = tagName === "rb" || tagName === "rtc" ? RUBY_PARTS : RUBY_READINGS;
       while (parts.has((stack.at(-1) as Element).tagName)) stack.pop();
     }
-    if (!inSvg && CLOSES_PARAGRAPH.has(tagName)) {
+    if (!inForeign && CLOSES_PARAGRAPH.has(tagName)) {
       const paragraph = openParagraph(stack);
       if (paragraph > 0) stack.length = paragraph;
     }
     // A heading start tag closes the heading it opens in, as `<h1>Title<h2>` does in an HTML parser.
     const current = stack.at(-1)!;
-    if (!inSvg && HEADING.test(tagName) && current.type === "element") {
+    if (!inForeign && HEADING.test(tagName) && current.type === "element") {
       if (HEADING.test(current.tagName)) stack.length--;
     }
     const attributed = !endBreak && Boolean(match[3]?.trim());
-    const outer = !inSvg && attributed && tagName === "a" ? (links.pop() ?? -1) : -1;
+    const outer = !inForeign && attributed && tagName === "a" ? (links.pop() ?? -1) : -1;
     if (outer >= 0) {
       // Bare anchors opened inside the attributed one close with it and stay text.
       for (const anchor of anchors.splice(outer)) {
@@ -407,17 +455,19 @@ function tokenize(
     const sourcepos = element.properties.dataSourcepos;
     if (typeof sourcepos === "string") {
       delete element.properties.dataSourcepos;
-      const [start, end] = sourcepos.split("-").map((byte) => offsetOf(Number(byte)));
-      element.position = {
-        start: { line: 1, column: start! + 1, offset: start! },
-        end: { line: 1, column: end! + 1, offset: end! },
-      };
-      positioned.push(element);
+      if (SOURCEPOS_TAGS.has(tagName) || element.properties.dataDirective !== undefined) {
+        const [start, end] = sourcepos.split("-").map((byte) => offsetOf(Number(byte)));
+        element.position = {
+          start: { line: 1, column: start! + 1, offset: start! },
+          end: { line: 1, column: end! + 1, offset: end! },
+        };
+        positioned.push(element);
+      }
     }
     const parent = stack.at(-1)!;
     (parent.children as ElementContent[]).push(element);
     if (
-      !inSvg &&
+      !inForeign &&
       !endBreak &&
       tagName === "br" &&
       html[last] === "\n" &&
@@ -426,19 +476,20 @@ function tokenize(
       hardBreaks.push({ element, raw: match[0] !== "<br />" });
     }
     if (tagName === "a") {
-      if (attributed && !inSvg) link = element;
+      if (attributed && !inForeign) link = element;
       if (attributed) links.push(anchors.length);
       anchors.push(
         attributed ? null : { element, parent, tag: match[0], nested: anchors.at(-1) === null },
       );
     }
     // The HTML parser ignores `/>` on elements that are not void, such as `<a/>`.
-    if (!VOID.has(tagName) && (!match[4] || !inSvg)) {
+    if (!VOID.has(tagName) && (!match[4] || !inForeign)) {
       stack.push(element);
       if (tagName === "svg") svgDepth++;
+      if (tagName === "math") mathDepth++;
     }
     // An HTML parser drops the line ending right after `<pre>` and `<listing>`.
-    if (!inSvg && (tagName === "pre" || tagName === "listing")) {
+    if (!inForeign && (tagName === "pre" || tagName === "listing")) {
       last += /^(?:\r\n?|\n)/.exec(html.slice(last, last + 2))?.[0].length ?? 0;
     }
   }
@@ -477,7 +528,8 @@ function tokenize(
     lastChild.value = lastChild.value.replace(/\n$/, "");
     if (lastChild.value.trim() === "") root.children.pop();
   }
-  return { root, positioned, hardBreaks, end };
+  const balanced = !unmatchedClose && stack.length === 1 && !anchors.some((a) => a !== null);
+  return { root, positioned, hardBreaks, end, balanced };
 }
 
 const positionKey = (node: Element) =>
@@ -530,12 +582,10 @@ function markdownHtml(markdown: string, options: RenderOptions): MarkdownHtml {
     options,
     offsetOf: utf16Offsets(markdown, escapes),
     render: (respell, escapeHtml) =>
-      decoder.decode(
-        renderToHtml(
-          respell ? respell(source) : source,
-          { ...options, ...(escapeHtml && { escapeHtml }), sourcePositions: true },
-          markdown,
-        ),
+      renderToHtml(
+        respell ? respell(source) : source,
+        { ...options, ...(escapeHtml && { escapeHtml }), sourcePositions: true },
+        markdown,
       ),
     copiesPositions: !options.escapeHtml && !options.skipHtml && /-sourcepos/i.test(markdown),
   };
@@ -698,29 +748,65 @@ const isMarkdownImage = (node: unknown): boolean =>
 
 const BREAK: ElementContent = { type: "element", tagName: "br", properties: {}, children: [] };
 
-// Words' math: these elements and presentation attributes, and no links or handlers.
-const MATH_ELEMENTS = new Set(["svg", "g", "text", "tspan", "rect", "path"]);
+// FastMD's MathML Core: these elements and presentation attributes, and no links or handlers.
+const MATH_ELEMENTS = new Set([
+  "math",
+  "mrow",
+  "mi",
+  "mn",
+  "mo",
+  "mtext",
+  "mfrac",
+  "msqrt",
+  "mroot",
+  "msub",
+  "msup",
+  "msubsup",
+  "munder",
+  "mover",
+  "munderover",
+  "mtable",
+  "mtr",
+  "mtd",
+  "mspace",
+  "mstyle",
+  "mpadded",
+  "mphantom",
+  "semantics",
+  "annotation",
+  "menclose",
+  "mmultiscripts",
+  "mprescripts",
+  "none",
+]);
 const MATH_PROPERTIES = new Set([
   "xmlns",
-  "width",
-  "height",
-  "viewBox",
-  "fill",
-  "fontFamily",
-  "fontSize",
-  "fontStyle",
-  "fontWeight",
+  "display",
   "role",
   "ariaLabel",
-  "x",
-  "y",
-  "dx",
-  "dy",
-  "d",
-  "transform",
-  "stroke",
-  "strokeWidth",
-  "textAnchor",
+  "mathvariant",
+  "stretchy",
+  "lspace",
+  "rspace",
+  "linethickness",
+  "fence",
+  "separator",
+  "accent",
+  "accentunder",
+  "width",
+  "height",
+  "depth",
+  "columnalign",
+  "rowalign",
+  "columnspacing",
+  "rowspacing",
+  "mathcolor",
+  "mathbackground",
+  "mathsize",
+  "scriptlevel",
+  "displaystyle",
+  "notation",
+  "encoding",
 ]);
 const MATH_STYLE = /^(?:display|vertical-align|overflow|margin|white-space)$/;
 
@@ -1103,8 +1189,8 @@ function transform(node: Root | Element, walk: Walk, inLink: boolean, inCode: bo
       continue;
     }
     const { tagName, properties: props } = child;
-    if (tagName === "svg") {
-      // Sanitizing drops SVG, so math waits under a placeholder until after it.
+    if (tagName === "math") {
+      // Sanitizing drops MathML, so math waits under a placeholder until after it.
       const clean = walk.mathEnabled && child.position ? sanitizeMath(child) : null;
       if (clean) {
         const entry: StashedMath = { svg: clean, searchText: "" };
@@ -1458,7 +1544,7 @@ function populateMathSearchText(walk: Walk, normalize = walk.options.mathSearch 
   normalizeMathSearchText(targets, walk);
 }
 
-const SVG_POSITION = /<svg [^<>]*?data-sourcepos="(\d+)-(\d+)"/g;
+const MATH_POSITION = /<math [^<>]*?data-sourcepos="(\d+)-(\d+)"/g;
 
 /** Search text for all of a file's math at once, by `positionKey`: it takes a parse of the file. */
 function documentMathSearchTexts(
@@ -1467,12 +1553,12 @@ function documentMathSearchTexts(
   offsetOf: (byte: number) => number,
 ): ReadonlyMap<string, string> {
   const targets = new Map<string, MathSearchTarget>();
-  for (const match of html.matchAll(SVG_POSITION)) {
+  for (const match of html.matchAll(MATH_POSITION)) {
     const start = offsetOf(Number(match[1]));
     const end = offsetOf(Number(match[2]));
     const raw = walk.source.slice(start, end);
     if (raw && !/^(?:`{3,}|~{3,})/.test(raw)) {
-      targets.set(`svg:${start}-${end}`, { entry: { searchText: raw }, start, end, raw });
+      targets.set(`math:${start}-${end}`, { entry: { searchText: raw }, start, end, raw });
     }
   }
   if ([...targets.values()].some(({ raw }) => MATH_SEARCH_MARKDOWN_SYNTAX.test(raw))) {
@@ -1508,14 +1594,12 @@ function normalizeMathSearchText(targets: MathSearchTarget[], walk: Walk): void 
 
   const plain = sanitizeChatHast(
     tokenize(
-      decoder.decode(
-        renderToHtml(marked, {
-          ...walk.renderOptions,
-          math: false,
-          texDelimiters: false,
-          leadingWhitespace: false,
-        }),
-      ),
+      renderToHtml(marked, {
+        ...walk.renderOptions,
+        math: false,
+        texDelimiters: false,
+        leadingWhitespace: false,
+      }),
       () => 0,
     ).root,
   );
@@ -1620,7 +1704,9 @@ function normalizeMathSearchText(targets: MathSearchTarget[], walk: Walk): void 
 
 function mathWrapper(svg: Element, searchText?: string): Element {
   const tex = String(svg.properties.ariaLabel ?? "").trim();
-  const display = /display:\s*block/.test(String(svg.properties.style ?? ""));
+  const display =
+    svg.properties.display === "block" ||
+    /display:\s*block/.test(String(svg.properties.style ?? ""));
   // Read aloud tints the formula whose words it is saying by this markdown range.
   const source = svg.position && {
     dataMathStart: svg.position.start.offset,
@@ -1861,6 +1947,7 @@ function flattenPreview(tree: Root, preview: NonNullable<MarkdownExtensions["pre
                 ...svg,
                 properties: {
                   ...svg.properties,
+                  ...(svg.tagName === "math" ? { display: "inline" } : {}),
                   style: "display:inline;vertical-align:middle;overflow:visible",
                 },
               },
@@ -2219,6 +2306,748 @@ export function wordsBlocks(markdown: string, math: boolean): WordsBlocks {
   };
 }
 
+export interface FastMdStreamHast {
+  /**
+   * Incrementally advance the stream to `fullText` (must extend the previous `fullText`).
+   * Returns a sanitized HAST `Root` preserving object identity for every unchanged top-level block,
+   * or `null` if the document uses whole-document syntax that requires a full `wordsHast` fallback.
+   */
+  push(fullText: string): Root | null;
+  /** Release the underlying WASM streaming session. */
+  free(): void;
+}
+
+const STREAM_NEWLINE: Text = { type: "text", value: "\n" };
+const CLOSING_FENCE_PREFIX = /^[ ]{0,3}(?:`{3,}|~{3,})[ \t]*$/;
+
+interface StreamBlock {
+  readonly id: number;
+  kind: BlockKind;
+  sealed: boolean;
+  nodes: ElementContent[];
+  rawNodes: ElementContent[];
+  hasHeading: boolean;
+  hasAuthoredId: boolean;
+  assignedIds: ReadonlyArray<string | undefined> | undefined;
+  codeText: string | undefined;
+  codePre: Element | undefined;
+  codeEl: Element | undefined;
+  isMathFence: boolean;
+  tableEl: Element | undefined;
+  tableBody: Element | undefined;
+}
+
+function cloneStrippingHeadingIds(node: ElementContent): ElementContent {
+  if (node.type !== "element") return node;
+  let props = node.properties;
+  if (HEADING.test(node.tagName) && props.id !== undefined) {
+    const { id: _id, ...rest } = props;
+    props = rest;
+  }
+  const children = node.children.map(cloneStrippingHeadingIds);
+  return { ...node, properties: props, children };
+}
+
+function sameIds(
+  a: ReadonlyArray<string | undefined> | undefined,
+  b: ReadonlyArray<string | undefined>,
+): boolean {
+  if (a === undefined || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function incrementalUtf16Offsets() {
+  const steps: number[] = [];
+  let readIndex = 0;
+  let readByte = 0;
+  let asciiOnly = true;
+  let scannedLen = 0;
+
+  return (byte: number, source: string): number => {
+    if (source.length > scannedLen) {
+      if (asciiOnly) {
+        for (let i = scannedLen; i < source.length; i++) {
+          if (source.charCodeAt(i) >= 0x80) {
+            asciiOnly = false;
+            break;
+          }
+        }
+      }
+      scannedLen = source.length;
+    }
+    if (asciiOnly) return Math.min(byte, source.length);
+    const bytesAt = (index: number) => {
+      const code = source.charCodeAt(index);
+      if (code < 0x80) return 1;
+      if (code < 0x800) return 2;
+      return source.codePointAt(index)! >= 0x10000 ? 4 : 3;
+    };
+    while (readIndex < source.length && readByte <= byte) {
+      const bytes = bytesAt(readIndex);
+      if (readByte + bytes > (steps.length / 2) * OFFSET_STEP) steps.push(readIndex, readByte);
+      readByte += bytes;
+      readIndex += bytes === 4 ? 2 : 1;
+    }
+    if (steps.length === 0) return 0;
+    const step = Math.min(Math.floor(byte / OFFSET_STEP), steps.length / 2 - 1) * 2;
+    let index = steps[step]!;
+    let start = steps[step + 1]!;
+    while (index < source.length) {
+      const bytes = bytesAt(index);
+      if (start + bytes > byte) return index;
+      start += bytes;
+      index += bytes === 4 ? 2 : 1;
+    }
+    return source.length;
+  };
+}
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+/**
+ * Incremental streaming HAST builder powered by FastMD's `FastMdHtmlSession` (`FMD1` patches).
+ * Keeps each unchanged top-level block's HAST nodes cached by `BlockId`, avoiding O(N^2) re-parsing
+ * and re-sanitization when `splitMarkdownStreamBlocks` falls back to whole-document streaming.
+ */
+export function createFastMdStreamHast(
+  options: WordsHastOptions,
+  finalizeBlock?: (blockRoot: Root, text: string) => void,
+): FastMdStreamHast | null {
+  const { extensions } = options;
+  if (
+    options.insights ||
+    options.mathSearch ||
+    extensions.preview ||
+    extensions.footnotes ||
+    extensions.inert
+  ) {
+    return null;
+  }
+  const renderOptions = wordsOptions(options);
+  let session: FastMdHtmlSession | null = null;
+  try {
+    session = createHtmlSession({
+      ...toFastMdOptions(renderOptions),
+      sourcePositions: true,
+      emitBlockIds: false,
+    });
+  } catch {
+    return null;
+  }
+
+  let committedLen = 0;
+  let seenLen = 0;
+  let prevText = "";
+  let degraded = false;
+  let hasRefDefs = false;
+  let refDefsDirty = false;
+  let refDefsPrefix = "";
+  let refDefsByteLen = 0;
+  let anyHeading = false;
+  let anyAuthoredId = false;
+  let persistentHeadingIds = createHeadingIds();
+  let persistentHeadingCount = 0;
+  let needsFullHeadingReconcile = false;
+
+  const blocks: StreamBlock[] = [];
+  const blockById = new Map<number, StreamBlock>();
+  const mapByte = incrementalUtf16Offsets();
+
+  const canHandleChunk = (chunk: string): boolean => {
+    if (
+      chunk.includes("[^") ||
+      chunk.includes("[!") ||
+      /-sourcepos/i.test(chunk) ||
+      chunk.includes("t3-thread://") ||
+      (options.questions && chunk.includes(":::")) ||
+      (options.breaks && RAW_HEADING.test(chunk)) ||
+      (renderOptions.texDelimiters && (chunk.includes("$$") || chunk.includes("\\[")))
+    ) {
+      return false;
+    }
+    if (chunk.includes("]:")) {
+      hasRefDefs = true;
+      refDefsDirty = true;
+    }
+    return true;
+  };
+
+  const makeBlockWalk = (fullText: string): Walk => ({
+    definitions: (md) =>
+      [...markdownReferenceDefinitions(md), ...markdownReferenceDefinitions(fullText)]
+        .map((def) => `${def}\n\n`)
+        .join(""),
+    render: (md, indent) =>
+      parse(md, {
+        ...renderOptions,
+        leadingWhitespace: extensions.leadingWhitespace === true && { indent },
+      }),
+    source: fullText,
+    options,
+    renderOptions,
+    mathEnabled: renderOptions.math === true,
+    math: new Map(),
+    mathEntries: [],
+    mathKey: `t3-math-${Math.random().toString(36).slice(2)}`,
+    insightMarker: null,
+    breakHeadings: options.breaks,
+  });
+
+  const compileHtml = (
+    html: string,
+    fullText: string,
+    offsetOf: (byte: number) => number,
+  ): {
+    nodes: ElementContent[];
+    hasHeading: boolean;
+    hasAuthoredId: boolean;
+  } | null => {
+    const tokenized = tokenize(html, offsetOf);
+    if (!tokenized.balanced) return null;
+    if (renderOptions.math && fullText.includes("$")) {
+      for (const node of tokenized.positioned) {
+        if (node.tagName !== "a" || !node.position || typeof node.properties.href !== "string") {
+          continue;
+        }
+        const value = literalFileLinkLabel(fullText, node.properties.href, node.children);
+        if (value !== null) node.children = [{ type: "text", value }];
+      }
+    }
+    const walk = makeBlockWalk(fullText);
+    const hast = chatHast(tokenized.root, walk, false);
+    if (walk.math.size > 0) restoreMath(hast, walk.math);
+    addTextDirection(hast as never);
+    groupChipPunctuation(hast as never);
+    if (finalizeBlock) finalizeBlock(hast, fullText);
+    return {
+      nodes: hast.children as ElementContent[],
+      hasHeading: HEADING_TAG.test(html),
+      hasAuthoredId: HAS_ID.test(html),
+    };
+  };
+
+  const attachBlockMetadata = (block: StreamBlock) => {
+    block.codePre = undefined;
+    block.codeEl = undefined;
+    block.codeText = undefined;
+    block.isMathFence = false;
+    block.tableEl = undefined;
+    block.tableBody = undefined;
+    if (block.kind === BlockKind.FencedCode && block.nodes.length === 1) {
+      const pre = block.nodes[0];
+      if (
+        isElement(pre, "pre") &&
+        pre.children.length === 1 &&
+        isElement(pre.children[0], "code")
+      ) {
+        const code = pre.children[0];
+        block.codePre = pre;
+        block.codeEl = code;
+        block.codeText = textOf(code);
+        const cls = code.properties.className;
+        block.isMathFence =
+          Array.isArray(cls) && cls.some((c) => String(c).toLowerCase() === "language-math");
+      }
+    } else if (block.kind === BlockKind.Table && block.nodes.length === 1) {
+      const table = block.nodes[0];
+      if (isElement(table, "table")) {
+        block.tableEl = table;
+        block.tableBody = table.children.find((c): c is Element => isElement(c, "tbody"));
+      }
+    }
+  };
+
+  const makeCodeNodes = (
+    block: StreamBlock,
+    codeText: string,
+    endOffset: number,
+    fullText: string,
+  ): ElementContent[] => {
+    const pre = block.codePre!;
+    const code = block.codeEl!;
+    const nextCode: Element = {
+      ...code,
+      children: codeText.length > 0 ? [{ type: "text", value: codeText }] : [],
+    };
+    const nextPre: Element = {
+      ...pre,
+      ...(pre.position
+        ? {
+            position: {
+              start: pre.position.start,
+              end: { line: 1, column: endOffset + 1, offset: endOffset },
+            },
+          }
+        : {}),
+      children: [nextCode],
+    };
+    const root: Root = { type: "root", children: [nextPre] };
+    if (finalizeBlock) finalizeBlock(root, fullText);
+    return root.children as ElementContent[];
+  };
+
+  const ensureRefDefs = (fullText: string, upTo: number) => {
+    if (!hasRefDefs || !refDefsDirty) return;
+    const defs = markdownReferenceDefinitions(fullText.slice(0, upTo));
+    refDefsPrefix = defs.length > 0 ? `${defs.join("\n\n")}\n\n` : "";
+    refDefsByteLen = utf8ByteLength(refDefsPrefix);
+    refDefsDirty = false;
+  };
+
+  const compileSlice = (
+    fullText: string,
+    sliceStartUtf16: number,
+    sliceStartByte: number,
+  ): { nodes: ElementContent[]; hasHeading: boolean; hasAuthoredId: boolean } | null => {
+    const slice = fullText.slice(sliceStartUtf16);
+    if (slice.trim().length === 0) {
+      return { nodes: [], hasHeading: false, hasAuthoredId: false };
+    }
+    const useRefs = hasRefDefs && slice.includes("[");
+    if (useRefs) ensureRefDefs(fullText, sliceStartUtf16);
+    const input = useRefs && refDefsPrefix ? refDefsPrefix + slice : slice;
+    const prefixBytes = useRefs ? refDefsByteLen : 0;
+    const html = renderToHtml(input, { ...renderOptions, sourcePositions: true }, slice);
+    return compileHtml(html, fullText, (byte) => {
+      const rel = byte - prefixBytes;
+      return rel <= 0 ? sliceStartUtf16 : mapByte(sliceStartByte + rel, fullText);
+    });
+  };
+
+  const setHeadingIdFirst = (nodes: ElementContent[]) => {
+    for (const node of nodes) {
+      if (
+        node.type === "element" &&
+        HEADING.test(node.tagName) &&
+        node.properties.id !== undefined
+      ) {
+        const { id, ...rest } = node.properties;
+        node.properties = { id, ...rest };
+      }
+    }
+  };
+
+  const reconcileHeadingIds = (
+    extraTail: { nodes: ElementContent[]; hasHeading: boolean; hasAuthoredId: boolean } | null,
+    skipLastCommitted: boolean,
+  ): ElementContent[] | null => {
+    if (!anyHeading && !extraTail?.hasHeading) return null;
+    const limit = skipLastCommitted ? blocks.length - 1 : blocks.length;
+
+    // Fast O(1) append-only path when no authored ids exist and no earlier heading was replaced/removed.
+    if (
+      !needsFullHeadingReconcile &&
+      !anyAuthoredId &&
+      !extraTail?.hasAuthoredId &&
+      persistentHeadingCount <= limit
+    ) {
+      for (let i = persistentHeadingCount; i < limit; i++) {
+        const b = blocks[i]!;
+        if (!b.hasHeading) continue;
+        const cloned = b.rawNodes.map(cloneStrippingHeadingIds);
+        const assigned = persistentHeadingIds.assign({ type: "root", children: cloned as never });
+        setHeadingIdFirst(cloned);
+        b.nodes = cloned;
+        b.assignedIds = assigned;
+      }
+      persistentHeadingCount = limit;
+      if (!extraTail?.hasHeading) return null;
+      // Assign only the transient partial tail heading without re-cloning committed headings.
+      const tailIds = createHeadingIds();
+      for (let i = 0; i < limit; i++) {
+        const b = blocks[i]!;
+        if (!b.assignedIds) continue;
+        for (const id of b.assignedIds) {
+          if (id !== undefined) tailIds.reserve({ properties: { id } });
+        }
+      }
+      const cloned = extraTail.nodes.map(cloneStrippingHeadingIds);
+      tailIds.assign({ type: "root", children: cloned as never });
+      setHeadingIdFirst(cloned);
+      return cloned;
+    }
+
+    const ids = createHeadingIds();
+    if (anyAuthoredId || extraTail?.hasAuthoredId) {
+      for (let i = 0; i < limit; i++) {
+        const b = blocks[i]!;
+        if (b.hasAuthoredId) ids.reserve({ type: "root", children: b.rawNodes as never });
+      }
+      if (extraTail?.hasAuthoredId) {
+        ids.reserve({ type: "root", children: extraTail.nodes as never });
+      }
+    }
+    for (let i = 0; i < limit; i++) {
+      const b = blocks[i]!;
+      if (!b.hasHeading) continue;
+      const cloned = b.rawNodes.map(cloneStrippingHeadingIds);
+      const assigned = ids.assign({ type: "root", children: cloned as never });
+      if (!sameIds(b.assignedIds, assigned)) {
+        setHeadingIdFirst(cloned);
+        b.nodes = cloned;
+        b.assignedIds = assigned;
+      }
+    }
+    if (!anyAuthoredId && !extraTail?.hasAuthoredId && !extraTail?.hasHeading) {
+      persistentHeadingIds = ids;
+      persistentHeadingCount = limit;
+      needsFullHeadingReconcile = false;
+    } else if (extraTail?.hasHeading) {
+      const cloned = extraTail.nodes.map(cloneStrippingHeadingIds);
+      ids.assign({ type: "root", children: cloned as never });
+      setHeadingIdFirst(cloned);
+      return cloned;
+    }
+    return null;
+  };
+
+  const free = () => {
+    if (session) {
+      session.free();
+      session = null;
+    }
+    blocks.length = 0;
+    blockById.clear();
+  };
+
+  return {
+    push(fullText: string): Root | null {
+      if (degraded || !session) return null;
+      if (fullText.length < prevText.length || !fullText.startsWith(prevText)) {
+        degraded = true;
+        free();
+        return null;
+      }
+      if (fullText.length > seenLen) {
+        if (!canHandleChunk(fullText.slice(seenLen))) {
+          degraded = true;
+          free();
+          return null;
+        }
+        seenLen = fullText.length;
+      }
+      prevText = fullText;
+
+      const lastNl = fullText.lastIndexOf("\n");
+      const nextCommittedLen = lastNl >= 0 ? lastNl + 1 : 0;
+      let headingsDirty = false;
+
+      if (nextCommittedLen > committedLen) {
+        const delta = fullText.slice(committedLen, nextCommittedLen);
+        committedLen = nextCommittedLen;
+        const offsetFn = (byte: number) => mapByte(byte, fullText);
+        let failed = false;
+
+        session.forEachPushOp(delta, (kind, slot, blockKind, _provisional, blockId, html) => {
+          if (failed) return;
+          if (kind === OpKind.AppendBlock) {
+            const compiled = compileHtml(html, fullText, offsetFn);
+            if (!compiled) {
+              failed = true;
+              return;
+            }
+            const block: StreamBlock = {
+              id: blockId,
+              kind: blockKind,
+              sealed: false,
+              nodes: compiled.nodes,
+              rawNodes: compiled.nodes,
+              hasHeading: compiled.hasHeading,
+              hasAuthoredId: compiled.hasAuthoredId,
+              assignedIds: undefined,
+              codeText: undefined,
+              codePre: undefined,
+              codeEl: undefined,
+              isMathFence: false,
+              tableEl: undefined,
+              tableBody: undefined,
+            };
+            attachBlockMetadata(block);
+            blocks.push(block);
+            blockById.set(blockId, block);
+            if (compiled.hasHeading) {
+              anyHeading = true;
+              headingsDirty = true;
+            }
+            if (compiled.hasAuthoredId) {
+              anyAuthoredId = true;
+              headingsDirty = true;
+            }
+          } else if (kind === OpKind.ReplaceBlock) {
+            const existing = blockById.get(blockId);
+            const compiled = compileHtml(html, fullText, offsetFn);
+            if (!compiled) {
+              failed = true;
+              return;
+            }
+            if (existing) {
+              if (existing.hasHeading || compiled.hasHeading) {
+                anyHeading = true;
+                headingsDirty = true;
+                needsFullHeadingReconcile = true;
+              }
+              if (existing.hasAuthoredId || compiled.hasAuthoredId) {
+                anyAuthoredId = true;
+                headingsDirty = true;
+                needsFullHeadingReconcile = true;
+              }
+              existing.kind = blockKind;
+              existing.nodes = compiled.nodes;
+              existing.rawNodes = compiled.nodes;
+              existing.hasHeading = compiled.hasHeading;
+              existing.hasAuthoredId = compiled.hasAuthoredId;
+              existing.assignedIds = undefined;
+              attachBlockMetadata(existing);
+            } else {
+              const block: StreamBlock = {
+                id: blockId,
+                kind: blockKind,
+                sealed: false,
+                nodes: compiled.nodes,
+                rawNodes: compiled.nodes,
+                hasHeading: compiled.hasHeading,
+                hasAuthoredId: compiled.hasAuthoredId,
+                assignedIds: undefined,
+                codeText: undefined,
+                codePre: undefined,
+                codeEl: undefined,
+                isMathFence: false,
+                tableEl: undefined,
+                tableBody: undefined,
+              };
+              attachBlockMetadata(block);
+              blocks.push(block);
+              blockById.set(blockId, block);
+              if (compiled.hasHeading) {
+                anyHeading = true;
+                headingsDirty = true;
+              }
+              if (compiled.hasAuthoredId) {
+                anyAuthoredId = true;
+                headingsDirty = true;
+              }
+            }
+          } else if (kind === OpKind.AppendBlockContent) {
+            const existing = blockById.get(blockId);
+            if (!existing) return;
+            if (slot === PatchSlot.CodeBody && existing.codePre && existing.codeEl) {
+              existing.codeText = (existing.codeText ?? "") + decode(html);
+              existing.nodes = makeCodeNodes(existing, existing.codeText, committedLen, fullText);
+              existing.rawNodes = existing.nodes;
+            } else if (slot === PatchSlot.TableBody && existing.tableEl) {
+              const rowCompiled = compileHtml(
+                `<table><tbody>${html}</tbody></table>`,
+                fullText,
+                offsetFn,
+              );
+              if (!rowCompiled || !isElement(rowCompiled.nodes[0], "table")) {
+                failed = true;
+                return;
+              }
+              const newTbody = rowCompiled.nodes[0].children.find((c): c is Element =>
+                isElement(c, "tbody"),
+              );
+              const newRows = newTbody?.children ?? [];
+              const prevTbody = existing.tableBody;
+              let nextTable: Element;
+              let nextTbody: Element;
+              if (prevTbody) {
+                nextTbody = { ...prevTbody, children: [...prevTbody.children, ...newRows] };
+                nextTable = {
+                  ...existing.tableEl,
+                  children: existing.tableEl.children.map((c) => (c === prevTbody ? nextTbody : c)),
+                };
+              } else {
+                nextTbody = {
+                  type: "element",
+                  tagName: "tbody",
+                  properties: {},
+                  children: [STREAM_NEWLINE, ...newRows],
+                };
+                nextTable = {
+                  ...existing.tableEl,
+                  children: [...existing.tableEl.children, nextTbody, STREAM_NEWLINE],
+                };
+              }
+              existing.tableEl = nextTable;
+              existing.tableBody = nextTbody;
+              existing.nodes = [nextTable];
+              existing.rawNodes = existing.nodes;
+            }
+          } else if (kind === OpKind.RemoveBlock) {
+            const existing = blockById.get(blockId);
+            if (existing) {
+              blockById.delete(blockId);
+              const idx = blocks.indexOf(existing);
+              if (idx >= 0) blocks.splice(idx, 1);
+              if (existing.hasHeading || existing.hasAuthoredId) {
+                headingsDirty = true;
+                needsFullHeadingReconcile = true;
+              }
+            }
+          } else if (kind === OpKind.SealBlock) {
+            const existing = blockById.get(blockId);
+            if (existing) {
+              existing.sealed = true;
+              if (existing.kind === BlockKind.FencedCode && existing.codePre && existing.codeEl) {
+                if (renderOptions.math && existing.isMathFence && existing.codePre.position) {
+                  const startUtf16 = existing.codePre.position.start.offset!;
+                  const startByte = utf8ByteLength(fullText.slice(0, startUtf16));
+                  const mathSlice = fullText.slice(startUtf16, committedLen);
+                  const mathHtml = renderToHtml(
+                    mathSlice,
+                    { ...renderOptions, sourcePositions: true },
+                    mathSlice,
+                  );
+                  const compiled = compileHtml(mathHtml, fullText, (byte) =>
+                    mapByte(startByte + byte, fullText),
+                  );
+                  if (!compiled) {
+                    failed = true;
+                    return;
+                  }
+                  existing.nodes = compiled.nodes;
+                  existing.rawNodes = compiled.nodes;
+                  existing.codePre = undefined;
+                  existing.codeEl = undefined;
+                } else {
+                  existing.nodes = makeCodeNodes(
+                    existing,
+                    existing.codeText ?? "",
+                    committedLen,
+                    fullText,
+                  );
+                  existing.rawNodes = existing.nodes;
+                }
+              }
+            }
+          }
+        });
+
+        if (failed) {
+          degraded = true;
+          free();
+          return null;
+        }
+      }
+
+      const openStartByte = session.openBlockStart();
+      const tailLen = fullText.length - committedLen;
+      const lastBlock = blocks.at(-1);
+
+      // A pending link reference definition at the tail (`[late]: https://...` before a blank line
+      // or EOF) can retroactively resolve an earlier block; render whole just for this transient
+      // chunk while keeping the session alive for subsequent lines.
+      const openPendingRefDef =
+        (tailLen > 0 && fullText.slice(committedLen).includes("]:")) ||
+        (openStartByte !== null &&
+          lastBlock !== undefined &&
+          !lastBlock.sealed &&
+          lastBlock.kind === BlockKind.Paragraph &&
+          fullText.slice(mapByte(openStartByte, fullText)).includes("]:"));
+      if (openPendingRefDef) {
+        const fallback = wordsHast(fullText, options);
+        if (finalizeBlock) finalizeBlock(fallback, fullText);
+        return fallback;
+      }
+
+      let skipLastCommitted = false;
+      let extraTail: {
+        nodes: ElementContent[];
+        hasHeading: boolean;
+        hasAuthoredId: boolean;
+      } | null = null;
+
+      if (openStartByte !== null && lastBlock && !lastBlock.sealed) {
+        if (lastBlock.kind === BlockKind.FencedCode && lastBlock.codePre && lastBlock.codeEl) {
+          if (tailLen > 0) {
+            const tail = fullText.slice(committedLen);
+            if (!CLOSING_FENCE_PREFIX.test(tail)) {
+              skipLastCommitted = true;
+              extraTail = {
+                nodes: makeCodeNodes(
+                  lastBlock,
+                  `${lastBlock.codeText ?? ""}${tail}\n`,
+                  fullText.length,
+                  fullText,
+                ),
+                hasHeading: false,
+                hasAuthoredId: false,
+              };
+            }
+          }
+        } else {
+          const openStartUtf16 = mapByte(openStartByte, fullText);
+          const needsOpenRender =
+            tailLen > 0 ||
+            lastBlock.kind === BlockKind.MathBlock ||
+            (lastBlock.kind === BlockKind.Paragraph &&
+              fullText
+                .slice(openStartUtf16, Math.min(fullText.length, openStartUtf16 + 8))
+                .trimStart()
+                .startsWith("["));
+          if (needsOpenRender) {
+            const compiled = compileSlice(fullText, openStartUtf16, openStartByte);
+            if (!compiled) {
+              degraded = true;
+              free();
+              return null;
+            }
+            skipLastCommitted = true;
+            extraTail = compiled;
+            if (compiled.hasHeading || compiled.hasAuthoredId) headingsDirty = true;
+          }
+        }
+      } else if (tailLen > 0) {
+        const committedByte = utf8ByteLength(fullText.slice(0, committedLen));
+        const compiled = compileSlice(fullText, committedLen, committedByte);
+        if (!compiled) {
+          degraded = true;
+          free();
+          return null;
+        }
+        extraTail = compiled;
+        if (compiled.hasHeading || compiled.hasAuthoredId) headingsDirty = true;
+      }
+
+      let tailNodes = extraTail?.nodes ?? null;
+      if (headingsDirty || extraTail?.hasHeading || extraTail?.hasAuthoredId) {
+        const patchedTail = reconcileHeadingIds(extraTail, skipLastCommitted);
+        if (patchedTail !== null) tailNodes = patchedTail;
+      }
+
+      const children: ElementContent[] = [];
+      const limit = skipLastCommitted ? blocks.length - 1 : blocks.length;
+      for (let i = 0; i < limit; i++) {
+        const nodes = blocks[i]!.nodes;
+        if (nodes.length === 0) continue;
+        if (children.length > 0) children.push(STREAM_NEWLINE);
+        for (const node of nodes) children.push(node);
+      }
+      if (tailNodes && tailNodes.length > 0) {
+        if (children.length > 0) children.push(STREAM_NEWLINE);
+        for (const node of tailNodes) children.push(node);
+      }
+
+      return { type: "root", children };
+    },
+    free,
+  };
+}
+
 // An attribute can follow a quoted value or a `/` with no space.
 const HAS_ID = /[\s"'/]id\s*=/i;
 const HEADING_TAG = /<h[1-6][\s>]/i;
@@ -2331,10 +3160,10 @@ export function markdownMathRanges(text: string): Array<{ start: number; end: nu
   if (!mayContainMath(text) && !(text.includes("$") && /\\[\r\n]/.test(text))) return [];
   const rendered = markdownHtml(text, { math: true, texDelimiters: true });
   const html = rendered.render();
-  if (!html.includes("<svg")) return [];
-  // The composer asks on every key press, and most of the HTML is glyph paths.
+  if (!html.includes("<math")) return [];
+  // The composer asks on every key press; fast path scans data-sourcepos directly.
   if (!RAW_HTML.test(text) && !DOLLAR_LINK.test(html)) {
-    return Array.from(html.matchAll(SVG_POSITION), (match) => ({
+    return Array.from(html.matchAll(MATH_POSITION), (match) => ({
       start: rendered.offsetOf(Number(match[1])),
       end: rendered.offsetOf(Number(match[2])),
     }));
@@ -2343,7 +3172,7 @@ export function markdownMathRanges(text: string): Array<{ start: number; end: nu
   const visit = (node: Root | Element) => {
     for (const child of node.children) {
       if (child.type !== "element") continue;
-      if (child.tagName === "svg") {
+      if (child.tagName === "math") {
         if (child.position) {
           ranges.push({ start: child.position.start.offset!, end: child.position.end.offset! });
         }
@@ -2392,7 +3221,7 @@ export function markdownHtmlComments(markdown: string): Array<{ start: number; e
     marked += `${markdown.slice(from, at + 4)}\uE000${index}\uE001`;
     from = at + 4;
   }
-  const html = decoder.decode(renderToHtml(marked + markdown.slice(from), { windowsPaths: true }));
+  const html = renderToHtml(marked + markdown.slice(from), { windowsPaths: true });
   return [...html.matchAll(/<!--\uE000(\d+)\uE001/g)].map((match) => {
     const start = openers[Number(match[1])]!;
     const close = markdown.indexOf("-->", start + 4);

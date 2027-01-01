@@ -75,7 +75,7 @@ export function renderedMarkdownText(tree: Root, base: MarkdownLinkBase): string
       if (standalone) flush();
       return;
     }
-    if (tag === "svg") return;
+    if (tag === "svg" || tag === "math") return;
     // Text only screen readers get, such as the footnotes heading, is not shown, so find skips it.
     const className = node.type === "element" ? node.properties.className : undefined;
     if (Array.isArray(className) && className.includes("sr-only")) {

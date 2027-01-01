@@ -36,74 +36,14 @@ import { parseAssistantCitationHref } from "./assistantCitations.ts";
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "./proposedPlanText.ts";
 import { foldThreadSearchCase } from "./threadSearch.ts";
-import type { Nodes } from "mdast";
-import { defaultHandlers } from "mdast-util-to-hast";
-import { recoveredListItemBlocks } from "./markdownListIndentation.ts";
-import { unified } from "unified";
-import remarkParse from "remark-parse";
-import remarkRehype from "remark-rehype";
+import { fastmdChatHast } from "./fastmdHast.ts";
 import {
-  remarkAssistantInsights,
-  CHAT_MARKDOWN_REHYPE_PLUGINS,
-  CHAT_MARKDOWN_REMARK_PLUGINS,
-  CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
-  CHAT_USER_MARKDOWN_REMARK_PLUGINS,
   chatMarkdownImageSource,
   decodeMarkdownLinkEscapes,
   type ChatMarkdownImageProperties,
 } from "./markdownPipeline.ts";
 
 // Inline wrappers (including Shiki token spans) must not split a search phrase.
-
-function assistantTextProcessor(lineBreaks = false, renderInsights = false) {
-  return unified()
-    .use(remarkParse)
-    .use(renderInsights ? [remarkAssistantInsights] : [])
-    .use(lineBreaks ? CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS : CHAT_MARKDOWN_REMARK_PLUGINS)
-    .use(remarkRehype, { allowDangerousHtml: true })
-    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
-}
-// Tight <li> unwraps child paragraphs; over-indented <li> skips breakLines in wordsHast.ts.
-const listItemHtml = new WeakSet<object>();
-const recoveredListItems = new WeakSet<object>();
-const recoveredMdastHtml = new WeakSet<object>();
-const recoveredParagraphHtml = new WeakSet<object>();
-const markRecoveredHtml = (node: Nodes): void => {
-  if (node.type === "html") recoveredMdastHtml.add(node);
-  else if ("children" in node) node.children.forEach(markRecoveredHtml);
-};
-function createUserProcessor() {
-  return unified()
-    .use(remarkParse)
-    .use(CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS)
-    .use(CHAT_USER_MARKDOWN_REMARK_PLUGINS)
-    .use(remarkRehype, {
-      allowDangerousHtml: true,
-      handlers: {
-        listItem(state, node, parent) {
-          const blocks = recoveredListItemBlocks.get(node);
-          if (blocks) {
-            for (const child of node.children)
-              if (blocks.has(child) && child.type === "paragraph") markRecoveredHtml(child);
-          }
-          const out = defaultHandlers.listItem(state, node, parent);
-          if (blocks && out) recoveredListItems.add(out);
-          return out;
-        },
-        html(state, node, parent) {
-          const out = defaultHandlers.html(state, node);
-          if (out && parent?.type === "listItem") listItemHtml.add(out);
-          if (out && recoveredMdastHtml.has(node)) recoveredParagraphHtml.add(out);
-          return out;
-        },
-      },
-    });
-}
-let assistantProcessor: ReturnType<typeof assistantTextProcessor> | undefined;
-let assistantBreaksProcessor: ReturnType<typeof assistantTextProcessor> | undefined;
-let insightProcessor: ReturnType<typeof assistantTextProcessor> | undefined;
-let insightBreaksProcessor: ReturnType<typeof assistantTextProcessor> | undefined;
-let userProcessor: ReturnType<typeof createUserProcessor> | undefined;
 
 interface TextTree {
   readonly type: string;
@@ -196,16 +136,14 @@ function markdownThreadFindText(
 ): string[] {
   const fast = plainTextThreadFindSegments(markdown, userMessage || lineBreaks);
   if (fast !== null) return fast;
-  const renderer = renderInsights
-    ? lineBreaks
-      ? (insightBreaksProcessor ??= assistantTextProcessor(true, true))
-      : (insightProcessor ??= assistantTextProcessor(false, true))
-    : userMessage
-      ? (userProcessor ??= createUserProcessor())
-      : lineBreaks
-        ? (assistantBreaksProcessor ??= assistantTextProcessor(true))
-        : (assistantProcessor ??= assistantTextProcessor());
-  const tree = renderer.runSync(renderer.parse(markdown), markdown);
+  const tree = fastmdChatHast(markdown, {
+    userMessage,
+    breaks: userMessage || lineBreaks,
+    insights: renderInsights,
+    escapeHtml: userMessage,
+    leadingWhitespace: userMessage,
+    singleTilde: !userMessage,
+  }) as unknown as TextTree;
   const resolvedPaths = (hrefs: string[]) =>
     hrefs.flatMap((href) => {
       const resolved = resolveMarkdownFileLink(href, cwd, cwd, homeDirectory);
@@ -225,30 +163,13 @@ function markdownThreadFindText(
   const parentSuffixes = buildFileLinkParentSuffixByPath(paths);
   const segments: string[] = [];
   let text = "";
-  let trimFloor = 0;
   const flush = () => {
     if (text.trim()) segments.push(text);
     text = "";
-    trimFloor = 0;
   };
-  const breakLine = (next = "") => {
-    let end = text.length;
-    while (end > trimFloor && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
-    text = text.slice(0, end);
-    flush();
-    text = ` ${next}`;
-  };
-  const isInline = (n?: TextTree): n is TextTree =>
-    Boolean(n && !THREAD_FIND_BLOCK_TAGS.has(n.tagName ?? ""));
   const labelText = (node: TextTree): string =>
     node.value ?? (node.children ?? []).map(labelText).join("");
-  const visit = (
-    node: TextTree,
-    inPre = false,
-    inlineSkills = false,
-    inAnchor = false,
-    rawBreak: "p" | "li" | false = false,
-  ) => {
+  const visit = (node: TextTree, inPre = false, inlineSkills = false, inAnchor = false) => {
     const href = node.properties?.href ?? node.properties?.src;
     if (userMessage && typeof href === "string" && parseComposerContextHref(href)) {
       flush();
@@ -300,7 +221,7 @@ function markdownThreadFindText(
       if (candidate && resolved) {
         // A descriptive link label is the link itself; path, empty, and image-only labels are chips.
         if (node.tagName === "a" && !isMarkdownFileLinkLabel(labelText(node), candidate)) {
-          node.children?.forEach((child) => visit(child, inPre, false, true, rawBreak));
+          node.children?.forEach((child) => visit(child, inPre, false, true));
         } else if (node.tagName === "img" && inAnchor) {
           // A chip inside a link would nest links, so ChatMarkdown shows the alt text instead.
           text += String(node.properties?.alt ?? "") || fileBasename(resolved.position.path);
@@ -322,7 +243,7 @@ function markdownThreadFindText(
     }
     const block = THREAD_FIND_BLOCK_TAGS.has(node.tagName ?? "");
     if (block) flush();
-    if (node.type === "text" || (userMessage && node.type === "raw")) {
+    if (node.type === "text") {
       let value = node.value ?? "";
       if (inlineSkills) {
         let cursor = 0;
@@ -333,12 +254,7 @@ function markdownThreadFindText(
         }
         value = rendered + value.slice(cursor);
       }
-      const mode = rawBreak || (recoveredParagraphHtml.has(node) ? "p" : false);
-      if (mode && node.type === "raw") {
-        const [first, ...rest] = value.split(/\r\n|\r|\n/);
-        text += first!;
-        for (const line of rest) breakLine(mode === "p" ? line.replace(/^[ \t]+/, "") : line);
-      } else text += inPre ? value : value.replace(/\r\n|\r|\n/g, " ");
+      text += inPre ? value : value.replace(/\r\n|\r|\n/g, " ");
     }
     const renderSkills =
       node.tagName === "code" || node.tagName === "a"
@@ -348,29 +264,8 @@ function markdownThreadFindText(
           node.tagName === "li" ||
           node.tagName === "th" ||
           node.tagName === "td";
-    // Footnote and recovered over-indented <li> nodes skip direct-child breakLines in wordsHast.ts.
-    const isLi =
-      userMessage &&
-      node.tagName === "li" &&
-      !recoveredListItems.has(node) &&
-      !String(node.properties?.id ?? "").startsWith("user-content-fn-");
-    const childBreak =
-      (userMessage && (node.tagName === "p" || node.tagName === "h1" || node.tagName === "h2")) ||
-      (rawBreak && !block)
-        ? "p"
-        : false;
-    node.children?.forEach((child, i, children) => {
-      const [prev, next] = [children[i - 1], children[i + 1]];
-      if (isLi && child.type === "text" && child.value === "\n" && isInline(prev) && isInline(next))
-        if (listItemHtml.has(prev) || listItemHtml.has(next)) return breakLine();
-      visit(
-        child,
-        inPre || node.tagName === "pre",
-        renderSkills,
-        inAnchor || node.tagName === "a",
-        isLi ? (listItemHtml.has(child) ? "li" : "p") : childBreak,
-      );
-      if (child.type === "element") trimFloor = text.length;
+    node.children?.forEach((child) => {
+      visit(child, inPre || node.tagName === "pre", renderSkills, inAnchor || node.tagName === "a");
     });
     if (block) flush();
   };

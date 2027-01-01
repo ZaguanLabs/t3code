@@ -454,7 +454,7 @@ describe("wordsHast", () => {
       expect(wordsHtml(escapeAsterisksOutsideMath(text), options)).toBe(text);
     }
     expect(wordsHtml(escapeAsterisksOutsideMath("**x** $a*b$"), options)).toMatch(
-      /^\*\*x\*\* <span[^>]* data-markdown-math="inline"[^>]*><svg [^>]*aria-label="a\*b"/,
+      /^\*\*x\*\* <span[^>]* data-markdown-math="inline"[^>]*><math [^>]*aria-label="a\*b"/,
     );
   });
 
@@ -496,7 +496,7 @@ describe("wordsHast", () => {
     expect(html).toContain('href="https://forge.dev/api/attachments/2"');
   });
 
-  it("renders math as SVG, and keeps money as text", () => {
+  it("renders math as MathML, and keeps money as text", () => {
     const html = toHtml(
       wordsHast("Costs $34.58 and $15.00, and $x^2 \\text{ for } n$ is math.\n\n$$\na\n$$", {
         ...ASSISTANT,
@@ -504,9 +504,9 @@ describe("wordsHast", () => {
       }),
     );
     expect(html).toContain("Costs $34.58 and $15.00, and ");
-    expect(html.match(/<svg /g)).toHaveLength(2);
+    expect(html.match(/<math /g)).toHaveLength(2);
     expect(html).toContain('aria-label="x^2 \\text{ for } n"');
-    expect(html).toContain('style="white-space:pre"> for </text>');
+    expect(html).toContain('style="white-space:pre"> for </mtext>');
     // A heading slugs math from its TeX, so links GitHub would write still reach it.
     expect(wordsHtml("## Energy $E=mc^2$", { math: true })).toContain(
       'id="user-content-energy-emc2"',
@@ -515,7 +515,7 @@ describe("wordsHast", () => {
     const split = wordsHtml("\\[ x_a\n=\ny_b \\]\n\n\\[Note] Identity\n=\nEnd with `\\]`.", {
       math: true,
     });
-    expect(split.match(/<svg /g)).toHaveLength(1);
+    expect(split.match(/<math /g)).toHaveLength(1);
     expect(split.match(/<h1/g)).toHaveLength(1);
     expect(split).toContain(">\\]</code>");
     for (const [source, expected] of [
@@ -525,7 +525,7 @@ describe("wordsHast", () => {
       ["\\[x^2\\]", '<p dir="ltr">[x^2]</p>'],
       ["```math\nx^2\n```", '<pre><code class="language-math">x^2\n</code></pre>'],
     ] as const) {
-      expect(wordsHtml(source, { math: true })).toContain("<svg ");
+      expect(wordsHtml(source, { math: true })).toContain("<math ");
       const userHtml = wordsHtml(source, { math: true, extensions: { userMessage: true } });
       expect(userHtml).toBe(expected);
       expect(userHtml).toBe(wordsHtml(source, { extensions: { userMessage: true } }));
@@ -542,9 +542,9 @@ describe("wordsHast", () => {
       math: true,
       extensions: { changeRequest },
     });
-    expect(html).not.toContain("<svg ");
+    expect(html).not.toContain("<math ");
     expect(html).toContain("[Endpoint MFE] text, (foo bar)");
-    expect(wordsHtml("$x^2$", { math: true, extensions: { changeRequest } })).toContain("<svg ");
+    expect(wordsHtml("$x^2$", { math: true, extensions: { changeRequest } })).toContain("<math ");
   });
 
   it("resolves an issue's GitLab uploads on its project and still typesets its math", () => {
@@ -556,7 +556,7 @@ describe("wordsHast", () => {
       },
     });
     expect(html).toContain(`src="https://gitlab.example.com/group/app${upload}"`);
-    expect(html).toContain("<svg ");
+    expect(html).toContain("<math ");
   });
 
   it.each([
@@ -601,7 +601,7 @@ describe("wordsHast", () => {
     const source = `${unclosed}\n\nLater \\(x\\) and \\[y\\] math.`;
     const html = wordsHtml(source, { math: true });
     expect(html.slice(html.lastIndexOf("<p"))).toContain("Later <span data-math-start=");
-    expect(html.match(/<svg /g)).toHaveLength(2);
+    expect(html.match(/<math /g)).toHaveLength(2);
   });
 
   it("preserves linked and adjacent formulas after a price and a file link", () => {
@@ -610,7 +610,7 @@ describe("wordsHast", () => {
     const html = wordsHtml(source, { math: true });
     expect(html).toContain('<a href="/r/$org-$repo.ts">$org-$repo.ts</a>');
     expect(html).toContain('<a href="/r/$id.ts">');
-    expect(html.match(/<svg /g)).toHaveLength(2);
+    expect(html.match(/<math /g)).toHaveLength(2);
     expect(markdownMathRanges(source).map(({ start, end }) => source.slice(start, end))).toEqual([
       "$[0,1)$",
       "$[a,b](x)$",
@@ -645,8 +645,8 @@ describe("wordsHast", () => {
 
   it("keeps control bytes, blank lines, unclosed blocks, shell vars, and table dollars intact in math", () => {
     const options = { ...ASSISTANT, math: true };
-    expect(toHtml(wordsHast("Pasted: $a\u001bb + c$", options))).toContain("<svg ");
-    expect(toHtml(wordsHast("$$\na = 1 \\\\\n\nb = 2\n$$", options))).toContain("<svg ");
+    expect(toHtml(wordsHast("Pasted: $a\u001bb + c$", options))).toContain("<math ");
+    expect(toHtml(wordsHast("$$\na = 1 \\\\\n\nb = 2\n$$", options))).toContain("<math ");
     expect(toHtml(wordsHast("$$\n\\frac{a}{b}", options))).toBe(
       '<p dir="ltr">$$\n\\frac{a}{b}</p>',
     );
@@ -726,10 +726,10 @@ describe("wordsHast", () => {
     },
   );
 
-  it("keeps only math's own SVG elements and attributes", () => {
+  it("keeps only math's own MathML elements and attributes", () => {
     const html = toHtml(
       wordsHast(
-        '<svg onload="x()" style="position:fixed;display:inline"><a href="javascript:x()"><text x="1">t</text></a><script>x()</script></svg> $y$',
+        '<svg onload="x()" style="position:fixed;display:inline"><a href="javascript:x()"><text x="1">t</text></a><script>x()</script></svg> <math onload="x()" style="position:fixed;display:inline"><a href="javascript:x()"><mtext>t</mtext></a><script>x()</script></math> $y$',
         { ...ASSISTANT, math: true },
       ),
     );
