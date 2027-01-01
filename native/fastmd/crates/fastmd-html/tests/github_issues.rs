@@ -676,3 +676,170 @@ fn issue14_windows_paths_preserves_backslash_before_open_bracket() {
         "<p><a href=\"https://example.com\">C:\\work\\[id]\\page.tsx</a></p>\n"
     );
 }
+
+// ============================================================================
+// T3 Code parity & performance regressions:
+//   - Single-paragraph fast path with gfm_footnotes + leading_whitespace + source_offset
+//   - Literal `\t` preservation in leading_whitespace (static + streaming preview)
+//   - Scoped data-sourcepos (only a, img, pre, li, math, directives) + source_offset
+//   - Extended fastmd-math LaTeX coverage in HTML output
+// ============================================================================
+
+#[test]
+fn t3code_single_paragraph_fast_path_with_footnotes_leading_ws_and_source_offset() {
+    let mut opts = Options::from_preset(Preset::Ai);
+    opts.leading_whitespace = true;
+    opts.source_positions = true;
+
+    let mut h_opts = HtmlRenderOptions::default();
+    h_opts.gfm_footnotes = true;
+    h_opts.source_positions = true;
+    h_opts.source_offset = 100;
+
+    // 1. Plain single paragraph with gfm_footnotes + leading_whitespace enabled
+    let plain = render_to_html_with_options("Hello world\n", &opts, &h_opts);
+    assert_eq!(plain, "<p>Hello world</p>\n");
+
+    // 2. Single paragraph with inline link + shifted source_offset
+    let linked = render_to_html_with_options("See [docs](https://example.com)!\n", &opts, &h_opts);
+    assert_eq!(
+        linked,
+        "<p>See <a href=\"https://example.com\" data-sourcepos=\"104-131\">docs</a>!</p>\n"
+    );
+
+    // 3. Paragraph with footnote citation still resolves via BlockEngine
+    let cited = render_to_html_with_options("See [^a].\n\n[^a]: Note body.\n", &opts, &h_opts);
+    assert!(
+        cited.contains("<section data-footnotes=\"\" class=\"footnotes\">"),
+        "expected footnotes section: {cited}"
+    );
+}
+
+#[test]
+fn t3code_literal_tab_preserved_in_leading_whitespace() {
+    let mut opts = Options::from_preset(Preset::Ai);
+    opts.leading_whitespace = true;
+
+    let md = "hello\n\tworld\n \tindented\n";
+    let html = render_to_html(md, &opts);
+    assert_eq!(
+        html,
+        "<p>hello\n<span data-leading-whitespace=\"\">\t</span>world\n<span data-leading-whitespace=\"\"> \t</span>indented</p>\n"
+    );
+
+    // Streaming live partial-line preview must also preserve literal `\t`
+    let mut sess = HtmlSession::new(opts);
+    let _ = sess.push_str("hello\n");
+    let preview = sess.push_str("\twor");
+    let preview_html = preview
+        .ops
+        .iter()
+        .find(|o| o.kind == HtmlPatchOpKind::ReplaceBlock)
+        .map(|o| preview.html_for(o))
+        .unwrap_or("");
+    assert!(
+        preview_html.contains("<span data-leading-whitespace=\"\">\t</span>wor"),
+        "streaming preview dropped literal tab: {preview_html}"
+    );
+}
+
+#[test]
+fn t3code_scoped_sourcepos_and_source_offset() {
+    let mut opts = Options::from_preset(Preset::Ai);
+    opts.source_positions = true;
+    opts.directives = vec!["card".into(), "tag".into()];
+
+    let mut h_opts = HtmlRenderOptions::default();
+    h_opts.source_positions = true;
+    h_opts.source_offset = 50;
+    h_opts.render_mathml = true;
+
+    let md = "\
+# Heading
+
+Paragraph with [link](https://x.dev), ![alt](img.png), $x^2$, and :tag[v]{a=\"1\"}.
+
+- item
+
+> quote
+
+| h |
+| - |
+| c |
+
+---
+
+```rs
+fn a(){}
+```
+
+::card[Hello]{k=\"v\"}
+";
+    let html = render_to_html_with_options(md, &opts, &h_opts);
+
+    // MUST emit shifted data-sourcepos on: a, img, math, inline directive, li, pre, leaf directive
+    let link_s = md.find("[link]").unwrap() + 50;
+    let link_e = link_s + "[link](https://x.dev)".len();
+    assert!(html.contains(&format!("<a href=\"https://x.dev\" data-sourcepos=\"{link_s}-{link_e}\">")), "{html}");
+
+    let img_s = md.find("![alt]").unwrap() + 50;
+    let img_e = img_s + "![alt](img.png)".len();
+    assert!(html.contains(&format!("data-sourcepos=\"{img_s}-{img_e}\" />")), "{html}");
+
+    let math_s = md.find("$x^2$").unwrap() + 50;
+    let math_e = math_s + "$x^2$".len();
+    assert!(html.contains(&format!("data-sourcepos=\"{math_s}-{math_e}\"")), "{html}");
+
+    let tag_s = md.find(":tag[v]").unwrap() + 50;
+    let tag_e = tag_s + ":tag[v]{a=\"1\"}".len();
+    assert!(html.contains(&format!("<span data-directive=\"tag\" data-attributes=\"{{&quot;a&quot;:&quot;1&quot;}}\" data-sourcepos=\"{tag_s}-{tag_e}\">")), "{html}");
+
+    let li_s = md.find("- item").unwrap() + 50;
+    let li_e = li_s + "- item".len();
+    assert!(html.contains(&format!("<li data-sourcepos=\"{li_s}-{li_e}\">")), "{html}");
+
+    let pre_s = md.find("```rs").unwrap() + 50;
+    let pre_e = md.rfind("```").unwrap() + 3 + 50;
+    assert!(html.contains(&format!("<pre data-sourcepos=\"{pre_s}-{pre_e}\">")), "{html}");
+
+    let card_s = md.find("::card").unwrap() + 50;
+    let card_e = card_s + "::card[Hello]{k=\"v\"}".len();
+    assert!(html.contains(&format!("<div data-directive=\"card\" data-attributes=\"{{&quot;k&quot;:&quot;v&quot;}}\" data-sourcepos=\"{card_s}-{card_e}\">")), "{html}");
+
+    // MUST NOT emit data-sourcepos on: <p>, <h1>, <ul>, <blockquote>, <table>, <hr>
+    assert!(html.contains("<h1>Heading</h1>"), "h1 should not have data-sourcepos: {html}");
+    assert!(html.contains("<p>Paragraph with"), "p should not have data-sourcepos: {html}");
+    assert!(html.contains("<ul>\n"), "ul should not have data-sourcepos: {html}");
+    assert!(html.contains("<blockquote>\n"), "blockquote should not have data-sourcepos: {html}");
+    assert!(html.contains("<table>\n"), "table should not have data-sourcepos: {html}");
+    assert!(html.contains("<hr />\n"), "hr should not have data-sourcepos: {html}");
+}
+
+#[cfg(feature = "math")]
+#[test]
+fn t3code_fastmd_math_latex_coverage_in_html() {
+    let opts = Options::from_preset(Preset::Ai);
+    let mut h_opts = HtmlRenderOptions::default();
+    h_opts.render_mathml = true;
+
+    let md = "\
+$$
+\\begin{aligned}
+a &= \\mathbb{R} \\\\
+b &= \\binom{n}{k} + \\vec{x}
+\\end{aligned}
+$$
+
+Inline $\\left(\\frac{a}{b}\\right) + \\mathcal{L} + \\overset{?}{=} + \\not= + \\boxed{42}$.
+";
+    let html = render_to_html_with_options(md, &opts, &h_opts);
+    assert!(html.contains("<mtable><mtr><mtd>"), "expected mtable for aligned env: {html}");
+    assert!(html.contains("<mi>ℝ</mi>"), "expected mathbb R: {html}");
+    assert!(html.contains("<mfrac linethickness=\"0\">"), "expected binom: {html}");
+    assert!(html.contains("<mover accent=\"true\"><mi>x</mi><mo>⃗</mo></mover>") || html.contains("→"), "expected vec accent: {html}");
+    assert!(html.contains("<mo stretchy=\"true\">(</mo>"), "expected stretchy delimiter: {html}");
+    assert!(html.contains("<mi>ℒ</mi>"), "expected mathcal L: {html}");
+    assert!(html.contains("<mover><mo>=</mo><mo>?</mo></mover>"), "expected overset: {html}");
+    assert!(html.contains("<mo>≠</mo>"), "expected \\not=: {html}");
+    assert!(html.contains("border:1px solid currentColor"), "expected boxed: {html}");
+}

@@ -3,7 +3,6 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -16,8 +15,9 @@ use fastmd_core::security::{
 use fastmd_core::util::{normalize_label, percent_encode_url_with_options};
 use fastmd_core::{
     AlertKind, Alignment, BlockData, BlockDelta, BlockEngine, BlockId, BlockKind, BlockNode,
-    Extensions, FenceKind, Inline, InlineContext, ListKind, Options, RefIndex, SecurityProfile,
-    StreamSession, StreamingPolicy, extract_plain_text, parse_document, parse_inlines,
+    Extensions, FenceKind, FootnoteDefs, Inline, InlineContext, ListKind, Options, RefIndex,
+    SecurityProfile, StreamSession, StreamingPolicy, extract_plain_text, parse_document,
+    parse_inlines,
 };
 
 #[cfg(feature = "highlight")]
@@ -120,8 +120,11 @@ pub struct HtmlRenderOptions {
     pub math_fences: bool,
     /// Emit `role="img" aria-label="..."` with the raw TeX source on `<math>` elements (Issue #7).
     pub mathml_aria_label: bool,
-    /// Emit `data-sourcepos="<start>-<end>"` UTF-8 byte range attributes on blocks and inline elements (Issue #9.1).
+    /// Emit `data-sourcepos="<start>-<end>"` UTF-8 byte range attributes on links, images,
+    /// code blocks (`<pre>`), list items (`<li>`), math, and directives (Issue #9.1).
     pub source_positions: bool,
+    /// Base UTF-8 byte offset added to every emitted `data-sourcepos` range (useful for chunked/tail static renders).
+    pub source_offset: u32,
     /// Emit fenced code info text after the language identifier as `data-meta="..."` on `<code>` (Issue #9.8).
     pub code_meta: bool,
     /// Escape raw HTML blocks and inline HTML tags as literal text, independent of `SecurityProfile` (Issue #9.9).
@@ -143,6 +146,7 @@ impl Default for HtmlRenderOptions {
             math_fences: false,
             mathml_aria_label: false,
             source_positions: false,
+            source_offset: 0,
             code_meta: false,
             escape_html: false,
             skip_html: false,
@@ -179,6 +183,8 @@ fn write_sourcepos_attr(out: &mut String, start: u32, end: u32) {
 }
 
 /// Write a valid JSON object string (HTML-attribute escaped) for directive `data-attributes="{...}"`.
+#[cold]
+#[inline(never)]
 fn write_json_attrs_html(attrs: &[(String, String)], out: &mut String) {
     out.push('{');
     for (idx, (k, v)) in attrs.iter().enumerate() {
@@ -222,7 +228,11 @@ fn write_json_str_html(s: &str, out: &mut String) {
 enum SourceMap<'a> {
     None,
     Offset(u32),
-    Lines(&'a [(u32, u32)]),
+    Lines {
+        first_doc_off: u32,
+        rest: &'a [(u32, u32)],
+        base_offset: u32,
+    },
 }
 
 impl<'a> SourceMap<'a> {
@@ -234,17 +244,18 @@ impl<'a> SourceMap<'a> {
                 base.saturating_add(rel.0),
                 base.saturating_add(rel.1),
             )),
-            SourceMap::Lines(lines) => {
-                if lines.is_empty() {
-                    return None;
-                }
+            SourceMap::Lines {
+                first_doc_off,
+                rest,
+                base_offset,
+            } => {
                 let map_pt = |p: u32| -> u32 {
-                    let idx = lines.partition_point(|&(coff, _)| coff <= p);
+                    let idx = rest.partition_point(|&(coff, _)| coff <= p);
                     if idx > 0 {
-                        let (coff, doff) = lines[idx - 1];
-                        doff.saturating_add(p - coff)
+                        let (coff, doff) = rest[idx - 1];
+                        doff.saturating_add(p - coff).saturating_add(base_offset)
                     } else {
-                        p
+                        first_doc_off.saturating_add(p).saturating_add(base_offset)
                     }
                 };
                 Some((map_pt(rel.0), map_pt(rel.1)))
@@ -254,24 +265,34 @@ impl<'a> SourceMap<'a> {
 }
 
 /// Tracks footnote citations in citation order for GFM `<section data-footnotes="">` rendering (Issue #3).
+/// Uses a lean flat `Vec` (zero `BTreeMap` monomorphization overhead).
 #[derive(Clone, Debug, Default)]
 struct FootnoteTracker {
-    order: Vec<String>,
-    /// Normalized footnote label -> (1-based display index, citation count).
-    cited: BTreeMap<String, (u32, u32)>,
+    /// Ordered by first citation: `(norm_label, 1-based display index, citation count)`.
+    entries: Vec<(String, u32, u32)>,
 }
 
 impl FootnoteTracker {
     fn cite(&mut self, norm_label: &str) -> (u32, u32) {
-        if let Some(entry) = self.cited.get_mut(norm_label) {
-            entry.1 += 1;
-            return *entry;
+        for (lbl, num, count) in &mut self.entries {
+            if lbl == norm_label {
+                *count += 1;
+                return (*num, *count);
+            }
         }
-        let num = self.order.len() as u32 + 1;
-        let owned = String::from(norm_label);
-        self.order.push(owned.clone());
-        self.cited.insert(owned, (num, 1));
+        let num = self.entries.len() as u32 + 1;
+        self.entries.push((String::from(norm_label), num, 1));
         (num, 1)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn total_citations(&self) -> u32 {
+        self.entries.iter().map(|e| e.2).sum()
     }
 }
 
@@ -279,9 +300,10 @@ const SYNTH_TAIL_ID: BlockId = BlockId(u32::MAX);
 const FOOTNOTES_SECTION_ID: BlockId = BlockId(u32::MAX - 1);
 
 /// Deterministic GitHub-style heading slug tracker with per-`BlockId` stability across streaming updates.
+/// Uses a lean flat `Vec` (zero `BTreeMap` monomorphization overhead).
 #[derive(Clone, Debug, Default)]
 pub struct HeadingSlugger {
-    by_block: BTreeMap<BlockId, (String, String)>, // BlockId -> (base_slug, assigned_slug)
+    by_block: Vec<(BlockId, String, String)>, // (BlockId, base_slug, assigned_slug)
 }
 
 impl HeadingSlugger {
@@ -290,35 +312,33 @@ impl HeadingSlugger {
     }
 
     pub fn remove(&mut self, id: BlockId) {
-        self.by_block.remove(&id);
+        if let Some(pos) = self.by_block.iter().position(|e| e.0 == id) {
+            self.by_block.swap_remove(pos);
+        }
     }
 
     /// Assign or return the deduplicated slug for `block_id` given its plain heading text.
     /// In static mode pass unique sequential `BlockId`s; in streaming mode pass the block's stable `BlockId`.
+    #[cold]
+    #[inline(never)]
     pub fn slug_for(&mut self, block_id: BlockId, heading_plain_text: &str) -> String {
         let base = github_slug(heading_plain_text);
-        if let Some((prev_base, prev_assigned)) = self.by_block.get(&block_id) {
-            if prev_base == &base {
-                return prev_assigned.clone();
+        if let Some(pos) = self.by_block.iter().position(|e| e.0 == block_id) {
+            if self.by_block[pos].1 == base {
+                return self.by_block[pos].2.clone();
             }
+            self.by_block.swap_remove(pos);
         }
-        // Remove previous entry for this block_id before checking collisions
-        self.by_block.remove(&block_id);
         let mut candidate = base.clone();
         let mut suffix = 1u32;
-        while self
-            .by_block
-            .values()
-            .any(|(_, assigned)| assigned == &candidate)
-        {
+        while self.by_block.iter().any(|e| e.2 == candidate) {
             candidate.clear();
             candidate.push_str(&base);
             candidate.push('-');
             push_u32(&mut candidate, suffix);
             suffix += 1;
         }
-        self.by_block
-            .insert(block_id, (base, candidate.clone()));
+        self.by_block.push((block_id, base, candidate.clone()));
         candidate
     }
 }
@@ -373,21 +393,16 @@ pub fn render_to_html_into(
         return;
     }
 
-    // Fast static single-paragraph path (Issue #6.3): bypasses BlockEngine/StreamSession/BTreeMap
-    // completely when input is guaranteed to be a single paragraph with no block-level triggers.
+    // Fast static single-paragraph path (Issue #6.3): bypasses BlockEngine/StreamSession
+    // completely when input is guaranteed to be a single paragraph with no block-level triggers,
+    // including when `gfm_footnotes` (without `^`) or `leading_whitespace` (without leading spaces) are active.
     if let Some(body) = try_single_paragraph_static_fast_path(input, options, html_opts) {
         let emit_sp = html_opts.source_positions || options.source_positions;
-        if emit_sp {
-            out.push_str("<p");
-            write_sourcepos_attr(out, 0, body.len() as u32);
-            out.push('>');
-        } else {
-            out.push_str("<p>");
-        }
+        out.push_str("<p>");
         let mut refs = RefIndex::new();
-        let fn_defs = BTreeMap::new();
+        let fn_defs = FootnoteDefs::new();
         let smap = if emit_sp {
-            SourceMap::Offset(0)
+            SourceMap::Offset(html_opts.source_offset)
         } else {
             SourceMap::None
         };
@@ -420,7 +435,7 @@ fn try_single_paragraph_static_fast_path<'a>(
     options: &Options,
     html_opts: &HtmlRenderOptions,
 ) -> Option<&'a str> {
-    if options.leading_whitespace || html_opts.gfm_footnotes || html_opts.emit_block_ids {
+    if html_opts.emit_block_ids {
         return None;
     }
     let bytes = input.as_bytes();
@@ -442,8 +457,12 @@ fn try_single_paragraph_static_fast_path<'a>(
         return None;
     }
     let body = &bytes[..body_end];
+    if html_opts.gfm_footnotes && fastmd_core::simd::find_byte(body, b'^').is_some() {
+        return None;
+    }
     // Every line must be non-empty and start with an ASCII letter or non-ASCII UTF-8 byte
-    // (cannot start any ATX/setext heading, list, quote, fence, hr, html, math, directive, refdef, or footnote).
+    // (cannot start any ATX/setext heading, list, quote, fence, hr, html, math, directive, refdef,
+    // footnote def, or leading-whitespace span).
     let mut line_start = 0usize;
     loop {
         if line_start >= body.len() {
@@ -500,7 +519,7 @@ fn render_engine_into(engine: &mut BlockEngine, html_opts: &HtmlRenderOptions, o
     }
 
     if let Some(mut tracker) = fn_tracker {
-        if !tracker.order.is_empty() {
+        if !tracker.is_empty() {
             render_gfm_footnotes_section(
                 blocks,
                 options,
@@ -516,12 +535,14 @@ fn render_engine_into(engine: &mut BlockEngine, html_opts: &HtmlRenderOptions, o
     }
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn render_gfm_footnotes_section(
     blocks: &[BlockNode],
     options: &Options,
     refs: &mut RefIndex,
-    footnote_defs: &BTreeMap<String, usize>,
+    footnote_defs: &FootnoteDefs,
     html_opts: &HtmlRenderOptions,
     slugger: &mut HeadingSlugger,
     tracker: &mut FootnoteTracker,
@@ -537,9 +558,9 @@ fn render_gfm_footnotes_section(
     out.push_str(">\n<ol>\n");
 
     let mut i = 0;
-    while i < tracker.order.len() {
-        let norm_label = tracker.order[i].clone();
-        let (num, _) = tracker.cited[&norm_label];
+    while i < tracker.entries.len() {
+        let norm_label = tracker.entries[i].0.clone();
+        let num = tracker.entries[i].1;
         if let Some(&def_idx) = footnote_defs.get(&norm_label) {
             out.push_str("<li id=\"fn-");
             push_u32(out, num);
@@ -564,7 +585,7 @@ fn render_gfm_footnotes_section(
             }
 
             // Re-read final citation count (in case another footnote also cited this one)
-            let final_count = tracker.cited[&norm_label].1;
+            let final_count = tracker.entries[i].2;
             let mut backrefs = String::new();
             for k in 1..=final_count {
                 backrefs.push_str(" <a href=\"#fnref-");
@@ -621,6 +642,7 @@ struct CodeBlockStreamState {
 }
 
 struct TrackedBlock {
+    arena_idx: usize,
     emitted: bool,
     sealed: bool,
     preview_dirty: bool,
@@ -632,9 +654,8 @@ struct TrackedBlock {
 pub struct HtmlSession {
     pub stream: StreamSession,
     pub html_opts: HtmlRenderOptions,
-    tracked: BTreeMap<BlockId, TrackedBlock>,
-    /// Mapping from `BlockId` -> arena index for top-level blocks (supports `StrictEventual` back-patches).
-    id_to_idx: BTreeMap<BlockId, usize>,
+    /// Direct O(1) slot table indexed by `BlockId.0` (zero `BTreeMap` overhead).
+    tracked: Vec<Option<TrackedBlock>>,
     /// Deduplicated heading anchor tracker persistent across streaming patches.
     slugger: HeadingSlugger,
     /// Currently displayed provisional tail block ID (if partial line creates a synthetic block).
@@ -655,14 +676,37 @@ impl HtmlSession {
         Self {
             stream: StreamSession::new(options),
             html_opts,
-            tracked: BTreeMap::new(),
-            id_to_idx: BTreeMap::new(),
+            tracked: Vec::new(),
             slugger: HeadingSlugger::new(),
             provisional_tail_id: None,
             provisional_tail_kind: BlockKind::Paragraph,
             #[cfg(feature = "highlight")]
             highlighter: None,
         }
+    }
+
+    #[inline]
+    fn tracked_get(&self, id: BlockId) -> Option<&TrackedBlock> {
+        self.tracked.get(id.0 as usize).and_then(|o| o.as_ref())
+    }
+
+    #[inline]
+    fn tracked_get_mut(&mut self, id: BlockId) -> Option<&mut TrackedBlock> {
+        self.tracked.get_mut(id.0 as usize).and_then(|o| o.as_mut())
+    }
+
+    #[inline]
+    fn tracked_set(&mut self, id: BlockId, tb: TrackedBlock) {
+        let idx = id.0 as usize;
+        if idx >= self.tracked.len() {
+            self.tracked.resize_with(idx + 1, || None);
+        }
+        self.tracked[idx] = Some(tb);
+    }
+
+    #[inline]
+    fn tracked_take(&mut self, id: BlockId) -> Option<TrackedBlock> {
+        self.tracked.get_mut(id.0 as usize).and_then(Option::take)
     }
 
     #[cfg(feature = "highlight")]
@@ -724,7 +768,7 @@ impl HtmlSession {
                 let id = self.stream.engine.blocks[idx].stable_id;
                 let bk = block_kind_of(&self.stream.engine.blocks[idx].data);
                 let mut html = String::new();
-                let before_citations: u32 = tracker.cited.values().map(|&(_, c)| c).sum();
+                let before_citations = tracker.total_citations();
                 render_block(
                     &mut self.stream.engine,
                     idx,
@@ -736,9 +780,9 @@ impl HtmlSession {
                     Some(&mut tracker),
                     &mut html,
                 );
-                let after_citations: u32 = tracker.cited.values().map(|&(_, c)| c).sum();
+                let after_citations = tracker.total_citations();
                 if after_citations > before_citations {
-                    let op = if self.tracked.get(&id).is_some_and(|t| t.emitted) {
+                    let op = if self.tracked_get(id).is_some_and(|t| t.emitted) {
                         HtmlPatchOpKind::ReplaceBlock
                     } else {
                         HtmlPatchOpKind::AppendBlock
@@ -747,7 +791,7 @@ impl HtmlSession {
                     batch.push_op(HtmlPatchOpKind::SealBlock, id, bk, PatchSlot::None, false, "");
                 }
             }
-            if !tracker.order.is_empty() {
+            if !tracker.is_empty() {
                 let mut sec_html = String::new();
                 let blocks = &self.stream.engine.blocks;
                 let options = &self.stream.engine.options;
@@ -829,7 +873,7 @@ impl HtmlSession {
                 }
                 BlockDelta::TableRowAppended { top_idx, row_idx } => {
                     let id = self.stream.engine.blocks[top_idx].stable_id;
-                    if self.tracked.get(&id).is_some_and(|t| t.preview_dirty) {
+                    if self.tracked_get(id).is_some_and(|t| t.preview_dirty) {
                         if !dirty_full.contains(&top_idx) {
                             dirty_full.push(top_idx);
                         }
@@ -842,10 +886,9 @@ impl HtmlSession {
                     let bk = block_kind_of(&self.stream.engine.blocks[idx].data);
                     dirty_full.retain(|&x| x != idx);
                     sealed.retain(|&x| x != idx);
-                    if self.tracked.remove(&id).is_some_and(|t| t.emitted) {
+                    if self.tracked_take(id).is_some_and(|t| t.emitted) {
                         removed.push((id, bk));
                     }
-                    self.id_to_idx.remove(&id);
                 }
                 BlockDelta::Sealed(idx) => {
                     if !sealed.contains(&idx) {
@@ -854,7 +897,8 @@ impl HtmlSession {
                 }
                 BlockDelta::InvalidatedByRef(bid) => {
                     if strict_eventual {
-                        if let Some(&idx) = self.id_to_idx.get(&bid) {
+                        if let Some(tb) = self.tracked_get(bid) {
+                            let idx = tb.arena_idx;
                             if !dirty_full.contains(&idx) {
                                 dirty_full.push(idx);
                             }
@@ -881,9 +925,8 @@ impl HtmlSession {
             let id = self.stream.engine.blocks[idx].stable_id;
             let bk = block_kind_of(&self.stream.engine.blocks[idx].data);
             let is_open = self.stream.engine.blocks[idx].open;
-            self.id_to_idx.insert(id, idx);
 
-            let already_emitted = self.tracked.get(&id).is_some_and(|t| t.emitted);
+            let already_emitted = self.tracked_get(id).is_some_and(|t| t.emitted);
             let mut html = String::new();
             let track_unres = strict_eventual;
             let mut tmp_fn_tracker = if self.html_opts.gfm_footnotes {
@@ -943,9 +986,10 @@ impl HtmlSession {
                 }
             });
 
-            self.tracked.insert(
+            self.tracked_set(
                 id,
                 TrackedBlock {
+                    arena_idx: idx,
                     emitted: true,
                     sealed: !is_open,
                     preview_dirty: false,
@@ -958,7 +1002,7 @@ impl HtmlSession {
         // 3. Emit O(line) AppendBlockContent for open FencedCode blocks!
         for (top_idx, line_idx) in code_appends {
             let id = self.stream.engine.blocks[top_idx].stable_id;
-            let Some(tb) = self.tracked.get_mut(&id) else {
+            let Some(tb) = self.tracked.get_mut(id.0 as usize).and_then(|o| o.as_mut()) else {
                 continue;
             };
             let Some(cs) = tb.code_stream.as_mut() else {
@@ -1022,7 +1066,7 @@ impl HtmlSession {
         // 4. Emit O(row) AppendBlockContent for open GFM Table blocks!
         for (top_idx, row_idx) in table_appends {
             let id = self.stream.engine.blocks[top_idx].stable_id;
-            let Some(tb) = self.tracked.get_mut(&id) else {
+            let Some(tb) = self.tracked.get_mut(id.0 as usize).and_then(|o| o.as_mut()) else {
                 continue;
             };
             if row_idx < tb.table_emitted_rows {
@@ -1082,14 +1126,14 @@ impl HtmlSession {
                     &self.stream.engine.blocks[idx].data,
                     BlockData::FencedCode { lang, closed: true, .. } if lang.eq_ignore_ascii_case("math")
                 );
-            let was_preview_dirty = self.tracked.get(&id).is_some_and(|t| t.preview_dirty);
+            let was_preview_dirty = self.tracked_get(id).is_some_and(|t| t.preview_dirty);
             let needs_final_replace = !matches!(bk, BlockKind::FencedCode | BlockKind::Table)
                 || matches!(self.stream.engine.blocks[idx].data, BlockData::List { .. })
                 || is_math_fence
                 || was_preview_dirty
                 || (self.html_opts.source_positions || self.stream.engine.options.source_positions);
 
-            if let Some(tb) = self.tracked.get_mut(&id) {
+            if let Some(tb) = self.tracked.get_mut(id.0 as usize).and_then(|o| o.as_mut()) {
                 if !tb.sealed {
                     tb.preview_dirty = false;
                     if needs_final_replace {
@@ -1150,6 +1194,7 @@ impl HtmlSession {
     /// Handles top-level FencedCode, top-level Paragraph, single-line block starters at Document tip
     /// (`# Title`, `- item`, `> quote`, ```` ```ts ````), and open container blocks (`List`, `BlockQuote`,
     /// `Table`, `MathBlock`, `SemanticBlock`, nested `Paragraph`) in $O(\text{active block})$ time (Issue #8).
+    #[inline(never)]
     fn emit_partial_line_preview(&mut self, batch: &mut HtmlPatchBatch) {
         let partial = self.stream.partial_line();
         if partial.is_empty() || self.stream.engine.finished {
@@ -1181,7 +1226,7 @@ impl HtmlSession {
                 #[cfg(feature = "highlight")]
                 if self.html_opts.highlight_code {
                     if let (Some(hl), Some(tb)) =
-                        (self.highlighter.as_ref(), self.tracked.get(&top_id))
+                        (self.highlighter.as_ref(), self.tracked_get(top_id))
                     {
                         if let Some(cs) = tb.code_stream.as_ref() {
                             let mut toks = Vec::new();
@@ -1212,7 +1257,7 @@ impl HtmlSession {
             }
             BlockData::Paragraph {
                 content,
-                line_leading_spaces,
+                line_leading_ws,
                 ..
             } if self.stream.engine.blocks[tip_idx].parent == 0 => {
                 let top_id = self.stream.engine.blocks[tip_idx].stable_id;
@@ -1223,16 +1268,21 @@ impl HtmlSession {
                 }
                 let trimmed_partial = partial.trim_start_matches([' ', '\t']);
                 combined.push_str(trimmed_partial);
-                let mut lw_vec: Vec<u16> = Vec::new();
+                let mut lw_vec: Vec<String> = Vec::new();
                 if self.stream.engine.options.leading_whitespace {
-                    lw_vec.extend_from_slice(line_leading_spaces);
-                    let p_spaces = partial
-                        .bytes()
-                        .take_while(|&b| b == b' ')
-                        .count()
-                        .saturating_sub(self.stream.engine.options.leading_whitespace_indent)
-                        .min(u16::MAX as usize) as u16;
-                    lw_vec.push(p_spaces);
+                    lw_vec.extend_from_slice(line_leading_ws);
+                    let p_ws = capture_leading_ws(
+                        partial,
+                        self.stream.engine.options.leading_whitespace_indent,
+                    );
+                    if !p_ws.is_empty() {
+                        let prev_lines = content.bytes().filter(|&b| b == b'\n').count()
+                            + usize::from(!content.is_empty());
+                        if lw_vec.len() < prev_lines {
+                            lw_vec.resize_with(prev_lines, String::new);
+                        }
+                        lw_vec.push(p_ws);
+                    }
                 }
                 let mut html = String::new();
                 let mut ctx = InlineContext {
@@ -1244,9 +1294,9 @@ impl HtmlSession {
                     track_unresolved: false,
                 };
                 let inlines = parse_inlines(&combined, &mut ctx);
-                write_open_tag(&mut html, "p", top_id, true, None, &self.html_opts);
+                write_open_tag(&mut html, "p", top_id, true, &self.html_opts);
                 let mut line_idx = 0usize;
-                if self.stream.engine.options.leading_whitespace {
+                if self.stream.engine.options.leading_whitespace && !lw_vec.is_empty() {
                     emit_leading_ws(&lw_vec, line_idx, &mut html);
                 }
                 render_inlines(
@@ -1463,7 +1513,7 @@ impl HtmlSession {
                         tmp_fn.as_mut(),
                         &mut html,
                     );
-                    if let Some(tb) = self.tracked.get_mut(&top_id) {
+                    if let Some(tb) = self.tracked_get_mut(top_id) {
                         tb.preview_dirty = true;
                     }
                     batch.push_op(
@@ -1505,7 +1555,6 @@ fn write_open_tag(
     tag: &str,
     id: BlockId,
     provisional: bool,
-    sourcepos: Option<(u32, u32)>,
     html_opts: &HtmlRenderOptions,
 ) {
     out.push('<');
@@ -1518,20 +1567,76 @@ fn write_open_tag(
             out.push_str(" data-fmd-provisional=\"true\"");
         }
     }
-    if let Some((s, e)) = sourcepos {
-        write_sourcepos_attr(out, s, e);
-    }
     out.push('>');
 }
 
-#[inline]
-fn emit_leading_ws(leading_spaces: &[u16], line_idx: usize, out: &mut String) {
-    if let Some(&count) = leading_spaces.get(line_idx) {
-        if count > 0 {
-            out.push_str("<span data-leading-whitespace=\"\">");
-            for _ in 0..count {
-                out.push(' ');
+/// Capture raw leading whitespace (preserving literal `\t` and spaces) after subtracting
+/// `baseline_cols` visual columns for partial-line previews.
+fn capture_leading_ws(line: &str, baseline_cols: usize) -> String {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut col = 0usize;
+    let mut rem_tab = 0usize;
+    let mut skip = baseline_cols;
+    while skip > 0 {
+        if rem_tab > 0 {
+            if skip >= rem_tab {
+                skip -= rem_tab;
+                col += rem_tab;
+                rem_tab = 0;
+                pos += 1;
+            } else {
+                rem_tab -= skip;
+                col += skip;
+                skip = 0;
             }
+        } else if pos < bytes.len() {
+            match bytes[pos] {
+                b' ' => {
+                    pos += 1;
+                    col += 1;
+                    skip -= 1;
+                }
+                b'\t' => {
+                    let tab_w = 4 - (col % 4);
+                    if skip >= tab_w {
+                        pos += 1;
+                        col += tab_w;
+                        skip -= tab_w;
+                    } else {
+                        col += skip;
+                        rem_tab = tab_w - skip;
+                        skip = 0;
+                    }
+                }
+                _ => return String::new(),
+            }
+        } else {
+            return String::new();
+        }
+    }
+    let start = if rem_tab > 0 { pos + 1 } else { pos };
+    let mut end = start;
+    while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+        end += 1;
+    }
+    if rem_tab == 0 && start == end {
+        return String::new();
+    }
+    let mut out = String::with_capacity(rem_tab + (end - start));
+    for _ in 0..rem_tab {
+        out.push(' ');
+    }
+    out.push_str(&line[start..end]);
+    out
+}
+
+#[inline]
+fn emit_leading_ws(leading_ws: &[String], line_idx: usize, out: &mut String) {
+    if let Some(ws) = leading_ws.get(line_idx) {
+        if !ws.is_empty() {
+            out.push_str("<span data-leading-whitespace=\"\">");
+            out.push_str(ws);
             out.push_str("</span>");
         }
     }
@@ -1593,18 +1698,24 @@ fn render_inline_text_fast(
     text: &str,
     options: &Options,
     refs: &mut RefIndex,
-    footnote_defs: &BTreeMap<String, usize>,
+    footnote_defs: &FootnoteDefs,
     block_id: BlockId,
     is_live_tail: bool,
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
     source_map: SourceMap<'_>,
-    leading_spaces: &[u16],
+    leading_ws: &[String],
     fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
-    if leading_spaces.is_empty() {
+    if leading_ws.is_empty() {
         if let Some(plain) = try_plain_inline_fast_path_with_options(text, options) {
+            escape_html_text(plain, out);
+            return;
+        }
+    } else if leading_ws.len() == 1 {
+        if let Some(plain) = try_plain_inline_fast_path_with_options(text, options) {
+            emit_leading_ws(leading_ws, 0, out);
             escape_html_text(plain, out);
             return;
         }
@@ -1619,15 +1730,15 @@ fn render_inline_text_fast(
     };
     let inlines = parse_inlines(text, &mut ctx);
     let mut line_idx = 0usize;
-    if options.leading_whitespace && !leading_spaces.is_empty() {
-        emit_leading_ws(leading_spaces, line_idx, out);
+    if options.leading_whitespace && !leading_ws.is_empty() {
+        emit_leading_ws(leading_ws, line_idx, out);
     }
     render_inlines(
         &inlines,
         options,
         html_opts,
         source_map,
-        leading_spaces,
+        leading_ws,
         &mut line_idx,
         fn_tracker,
         out,
@@ -1640,7 +1751,7 @@ fn render_block_ref(
     blocks: &[BlockNode],
     options: &Options,
     refs: &mut RefIndex,
-    footnote_defs: &BTreeMap<String, usize>,
+    footnote_defs: &FootnoteDefs,
     idx: usize,
     in_tight_list: bool,
     is_live_tail: bool,
@@ -1655,7 +1766,11 @@ fn render_block_ref(
     let is_top = blk.parent == 0;
     let emit_id = is_top && html_opts.emit_block_ids;
     let emit_sp = html_opts.source_positions || options.source_positions;
-    let block_sp = emit_sp.then_some((blk.source_start, blk.source_end));
+    let off = html_opts.source_offset;
+    let block_sp = emit_sp.then_some((
+        blk.source_start.saturating_add(off),
+        blk.source_end.saturating_add(off),
+    ));
 
     match &blk.data {
         BlockData::Document => {
@@ -1683,29 +1798,31 @@ fn render_block_ref(
                 push_u32(out, block_id.0);
                 out.push('"');
             }
-            if let Some((s, e)) = block_sp {
-                write_sourcepos_attr(out, s, e);
-            }
             out.push_str(" />\n");
         }
         BlockData::Paragraph {
             content,
-            line_leading_spaces,
+            line_leading_ws,
+            first_line_source_start,
             line_source_offsets,
         } => {
             if !in_tight_list {
-                if emit_id || block_sp.is_some() {
-                    let mut opts_for_tag = html_opts.clone();
-                    if !is_top {
-                        opts_for_tag.emit_block_ids = false;
-                    }
-                    write_open_tag(out, "p", block_id, is_live_tail, block_sp, &opts_for_tag);
+                if emit_id {
+                    write_open_tag(out, "p", block_id, is_live_tail, html_opts);
                 } else {
                     out.push_str("<p>");
                 }
             }
             let smap = if emit_sp {
-                SourceMap::Lines(line_source_offsets)
+                if line_source_offsets.is_empty() {
+                    SourceMap::Offset(first_line_source_start.saturating_add(off))
+                } else {
+                    SourceMap::Lines {
+                        first_doc_off: *first_line_source_start,
+                        rest: line_source_offsets,
+                        base_offset: off,
+                    }
+                }
             } else {
                 SourceMap::None
             };
@@ -1719,7 +1836,7 @@ fn render_block_ref(
                 track_unresolved,
                 html_opts,
                 smap,
-                line_leading_spaces,
+                line_leading_ws,
                 fn_tracker,
                 out,
             );
@@ -1742,7 +1859,7 @@ fn render_block_ref(
                 _ => "h6",
             };
             let smap = if emit_sp {
-                SourceMap::Offset(*content_source_start)
+                SourceMap::Offset(content_source_start.saturating_add(off))
             } else {
                 SourceMap::None
             };
@@ -1778,9 +1895,6 @@ fn render_block_ref(
                         out.push_str(" data-fmd-provisional=\"true\"");
                     }
                 }
-                if let Some((s, e)) = block_sp {
-                    write_sourcepos_attr(out, s, e);
-                }
                 out.push('>');
                 let mut line_idx = 0;
                 render_inlines(
@@ -1798,12 +1912,8 @@ fn render_block_ref(
                 out.push_str(">\n");
                 return;
             }
-            if emit_id || block_sp.is_some() {
-                let mut opts_for_tag = html_opts.clone();
-                if !is_top {
-                    opts_for_tag.emit_block_ids = false;
-                }
-                write_open_tag(out, tag, block_id, is_live_tail, block_sp, &opts_for_tag);
+            if emit_id {
+                write_open_tag(out, tag, block_id, is_live_tail, html_opts);
             } else {
                 out.push('<');
                 out.push_str(tag);
@@ -1947,19 +2057,8 @@ fn render_block_ref(
             write_raw_html_node(content, options, html_opts, out);
         }
         BlockData::BlockQuote => {
-            if emit_id || block_sp.is_some() {
-                let mut opts_for_tag = html_opts.clone();
-                if !is_top {
-                    opts_for_tag.emit_block_ids = false;
-                }
-                write_open_tag(
-                    out,
-                    "blockquote",
-                    block_id,
-                    is_live_tail,
-                    block_sp,
-                    &opts_for_tag,
-                );
+            if emit_id {
+                write_open_tag(out, "blockquote", block_id, is_live_tail, html_opts);
                 out.push('\n');
             } else {
                 out.push_str("<blockquote>\n");
@@ -2000,9 +2099,6 @@ fn render_block_ref(
                 push_u32(out, block_id.0);
                 out.push('"');
             }
-            if let Some((s, e)) = block_sp {
-                write_sourcepos_attr(out, s, e);
-            }
             out.push_str(">\n");
             for &c in &blk.children {
                 render_block_ref(
@@ -2027,12 +2123,8 @@ fn render_block_ref(
         } => {
             match *kind {
                 ListKind::Bullet => {
-                    if emit_id || block_sp.is_some() {
-                        let mut opts_for_tag = html_opts.clone();
-                        if !is_top {
-                            opts_for_tag.emit_block_ids = false;
-                        }
-                        write_open_tag(out, "ul", block_id, is_live_tail, block_sp, &opts_for_tag);
+                    if emit_id {
+                        write_open_tag(out, "ul", block_id, is_live_tail, html_opts);
                         out.push('\n');
                     } else {
                         out.push_str("<ul>\n");
@@ -2049,9 +2141,6 @@ fn render_block_ref(
                         out.push_str(" data-fmd-id=\"");
                         push_u32(out, block_id.0);
                         out.push('"');
-                    }
-                    if let Some((s, e)) = block_sp {
-                        write_sourcepos_attr(out, s, e);
                     }
                     out.push_str(">\n");
                 }
@@ -2098,19 +2187,8 @@ fn render_block_ref(
             header,
             rows,
         } => {
-            if emit_id || block_sp.is_some() {
-                let mut opts_for_tag = html_opts.clone();
-                if !is_top {
-                    opts_for_tag.emit_block_ids = false;
-                }
-                write_open_tag(
-                    out,
-                    "table",
-                    block_id,
-                    is_live_tail,
-                    block_sp,
-                    &opts_for_tag,
-                );
+            if emit_id {
+                write_open_tag(out, "table", block_id, is_live_tail, html_opts);
                 out.push('\n');
             } else {
                 out.push_str("<table>\n");
@@ -2203,9 +2281,6 @@ fn render_block_ref(
                 out.push_str(" data-fmd-id=\"");
                 push_u32(out, block_id.0);
                 out.push('"');
-            }
-            if let Some((s, e)) = block_sp {
-                write_sourcepos_attr(out, s, e);
             }
             out.push_str(">\n");
             if *raw_mode {
@@ -2302,7 +2377,7 @@ fn render_list_item_ref(
     blocks: &[BlockNode],
     options: &Options,
     refs: &mut RefIndex,
-    footnote_defs: &BTreeMap<String, usize>,
+    footnote_defs: &FootnoteDefs,
     item_idx: usize,
     tight: bool,
     is_live_tail: bool,
@@ -2313,7 +2388,11 @@ fn render_list_item_ref(
     out: &mut String,
 ) {
     let emit_sp = html_opts.source_positions || options.source_positions;
-    let item_sp = emit_sp.then_some((blocks[item_idx].source_start, blocks[item_idx].source_end));
+    let off = html_opts.source_offset;
+    let item_sp = emit_sp.then_some((
+        blocks[item_idx].source_start.saturating_add(off),
+        blocks[item_idx].source_end.saturating_add(off),
+    ));
     let (task_checked, task_extra_ws) = match &blocks[item_idx].data {
         BlockData::ListItem {
             task_checked,
@@ -2462,7 +2541,7 @@ fn render_table_row(
 fn render_table_row_ref(
     options: &Options,
     refs: &mut RefIndex,
-    footnote_defs: &BTreeMap<String, usize>,
+    footnote_defs: &FootnoteDefs,
     block_id: BlockId,
     alignments: &[Alignment],
     cells: &[String],
@@ -2512,7 +2591,7 @@ fn render_inlines(
     options: &Options,
     html_opts: &HtmlRenderOptions,
     source_map: SourceMap<'_>,
-    leading_spaces: &[u16],
+    leading_ws: &[String],
     line_idx: &mut usize,
     mut fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
@@ -2529,15 +2608,15 @@ fn render_inlines(
                     out.push('\n');
                 }
                 *line_idx += 1;
-                if options.leading_whitespace && !leading_spaces.is_empty() {
-                    emit_leading_ws(leading_spaces, *line_idx, out);
+                if options.leading_whitespace && !leading_ws.is_empty() {
+                    emit_leading_ws(leading_ws, *line_idx, out);
                 }
             }
             Inline::HardBreak => {
                 out.push_str("<br />\n");
                 *line_idx += 1;
-                if options.leading_whitespace && !leading_spaces.is_empty() {
-                    emit_leading_ws(leading_spaces, *line_idx, out);
+                if options.leading_whitespace && !leading_ws.is_empty() {
+                    emit_leading_ws(leading_ws, *line_idx, out);
                 }
             }
             Inline::CodeSpan { code, provisional } => {
@@ -2563,7 +2642,7 @@ fn render_inlines(
                     options,
                     html_opts,
                     source_map,
-                    leading_spaces,
+                    leading_ws,
                     line_idx,
                     fn_tracker.as_deref_mut(),
                     out,
@@ -2584,7 +2663,7 @@ fn render_inlines(
                     options,
                     html_opts,
                     source_map,
-                    leading_spaces,
+                    leading_ws,
                     line_idx,
                     fn_tracker.as_deref_mut(),
                     out,
@@ -2605,7 +2684,7 @@ fn render_inlines(
                     options,
                     html_opts,
                     source_map,
-                    leading_spaces,
+                    leading_ws,
                     line_idx,
                     fn_tracker.as_deref_mut(),
                     out,
@@ -2626,7 +2705,7 @@ fn render_inlines(
                         options,
                         html_opts,
                         source_map,
-                        leading_spaces,
+                        leading_ws,
                         line_idx,
                         fn_tracker.as_deref_mut(),
                         out,
@@ -2664,7 +2743,7 @@ fn render_inlines(
                     options,
                     html_opts,
                     source_map,
-                    leading_spaces,
+                    leading_ws,
                     line_idx,
                     fn_tracker.as_deref_mut(),
                     out,
@@ -2844,7 +2923,7 @@ fn render_inlines(
                     options,
                     html_opts,
                     source_map,
-                    leading_spaces,
+                    leading_ws,
                     line_idx,
                     fn_tracker.as_deref_mut(),
                     out,

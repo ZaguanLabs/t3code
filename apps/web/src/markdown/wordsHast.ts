@@ -808,7 +808,7 @@ const MATH_PROPERTIES = new Set([
   "notation",
   "encoding",
 ]);
-const MATH_STYLE = /^(?:display|vertical-align|overflow|margin|white-space)$/;
+const MATH_STYLE = /^(?:display|vertical-align|overflow|margin|white-space|border|padding)$/;
 
 function sanitizeMath(node: Element): Element | null {
   if (!MATH_ELEMENTS.has(node.tagName)) return null;

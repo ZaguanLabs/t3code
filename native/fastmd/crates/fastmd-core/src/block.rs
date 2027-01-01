@@ -5,7 +5,7 @@
 
 use crate::config::{Extensions, Options, SemanticTagMode};
 use crate::ir::{AlertKind, Alignment, BlockId, FenceKind, ListKind};
-use crate::refdef::{RefIndex, parse_link_ref_def_with_options};
+use crate::refdef::{FootnoteDefs, RefIndex, parse_link_ref_def_with_options};
 use crate::util::{
     is_html_block_type6_tag, normalize_label, parse_directive_attrs, scan_html_closing_tag,
     scan_html_open_tag, starts_with_ignore_ascii_case, unescape_string,
@@ -61,9 +61,11 @@ pub enum BlockData {
     },
     Paragraph {
         content: String,
-        /// Per-line leading space counts (only populated when `Options::leading_whitespace` is true).
-        line_leading_spaces: Vec<u16>,
-        /// Per-line `(content_byte_offset, doc_byte_offset)` mapping (only when `Options::source_positions` is true).
+        /// Per-line raw leading whitespace (preserving spaces and literal `\t`; lazily populated only when a line has non-empty leading whitespace).
+        line_leading_ws: Vec<String>,
+        /// Document UTF-8 byte offset of line 0 of `content` (valid when `Options::source_positions` is true).
+        first_line_source_start: u32,
+        /// Per-line `(content_byte_offset, doc_byte_offset)` mapping for continuation lines `1..N` (empty for 1-line paragraphs).
         line_source_offsets: Vec<(u32, u32)>,
     },
     Heading {
@@ -268,6 +270,17 @@ impl<'a> LineCursor<'a> {
     }
 
     /// Append the remaining line text (converting any partially-consumed tab remnant to spaces).
+    #[inline]
+    fn rest_byte_len(&self) -> usize {
+        let start = if self.remaining_tab_spaces > 0 {
+            self.pos + 1
+        } else {
+            self.pos
+        };
+        self.remaining_tab_spaces + self.line.len().saturating_sub(start)
+    }
+
+    /// Append the remaining line text (converting any partially-consumed tab remnant to spaces).
     fn push_rest_to(&self, out: &mut String) {
         for _ in 0..self.remaining_tab_spaces {
             out.push(' ');
@@ -285,6 +298,33 @@ impl<'a> LineCursor<'a> {
     fn rest_str_after_non_space(&self) -> &'a str {
         let (_, pos, _, _) = self.peek_indent();
         &self.line[pos..]
+    }
+
+    /// Capture raw leading whitespace (preserving literal `\t` and spaces) after subtracting
+    /// `baseline_cols` visual columns (for `Options::leading_whitespace` + `leading_whitespace_indent`).
+    fn leading_ws_after_baseline(&self, baseline_cols: usize) -> String {
+        let (indent, next_pos, _, _) = self.peek_indent();
+        if indent <= baseline_cols {
+            return String::new();
+        }
+        if baseline_cols == 0 && self.remaining_tab_spaces == 0 {
+            return String::from(&self.line[self.pos..next_pos]);
+        }
+        let mut c = self.clone();
+        c.advance_cols(baseline_cols);
+        let mut out = String::new();
+        for _ in 0..c.remaining_tab_spaces {
+            out.push(' ');
+        }
+        let start = if c.remaining_tab_spaces > 0 {
+            c.pos + 1
+        } else {
+            c.pos
+        };
+        if start < next_pos {
+            out.push_str(&self.line[start..next_pos]);
+        }
+        out
     }
 }
 
@@ -316,7 +356,7 @@ pub struct BlockEngine {
     /// Indices of currently open blocks from root (`0`) down to active tip.
     pub open_stack: Vec<usize>,
     pub refs: RefIndex,
-    pub footnote_defs: alloc::collections::BTreeMap<String, usize>,
+    pub footnote_defs: FootnoteDefs,
     pub deltas: Vec<BlockDelta>,
     pub emit_deltas: bool,
     next_stable_id: u32,
@@ -350,7 +390,7 @@ impl BlockEngine {
             blocks,
             open_stack: vec![0],
             refs: RefIndex::new(),
-            footnote_defs: alloc::collections::BTreeMap::new(),
+            footnote_defs: FootnoteDefs::new(),
             deltas: Vec::new(),
             emit_deltas,
             next_stable_id: 1,
@@ -954,19 +994,14 @@ impl BlockEngine {
                     let remaining_non_empty = self.extract_paragraph_refdefs(old_tip);
                     if remaining_non_empty {
                         // Convert Paragraph into Heading!
-                        let fallback_start = self.blocks[old_tip].source_start;
                         let (content, content_source_start) = match &self.blocks[old_tip].data {
                             BlockData::Paragraph {
                                 content,
-                                line_source_offsets,
+                                first_line_source_start,
                                 ..
                             } => {
                                 let trimmed = content.trim_end_matches('\n');
-                                let cstart = line_source_offsets
-                                    .first()
-                                    .map(|&(_, d)| d)
-                                    .unwrap_or(fallback_start);
-                                (String::from(trimmed), cstart)
+                                (String::from(trimmed), *first_line_source_start)
                             }
                             _ => unreachable!(),
                         };
@@ -1051,7 +1086,7 @@ impl BlockEngine {
                     for bid in invalidated {
                         self.push_delta(BlockDelta::InvalidatedByRef(bid));
                     }
-                    self.footnote_defs.entry(norm_label).or_insert(blk);
+                    self.footnote_defs.insert_if_absent(norm_label, blk);
                     self.open_stack.push(blk);
                     container_idx = blk;
                     continue;
@@ -1246,16 +1281,20 @@ impl BlockEngine {
         // Non-blank line!
         // Check for lazy paragraph continuation (CommonMark §5.1 / §5.2):
         if !closed_unmatched && !all_matched && old_tip_is_paragraph {
-            let (lead_indent, _, _, _) = cur.peek_indent();
+            let record_lw = self.options.leading_whitespace;
+            let lw_str = if record_lw {
+                cur.leading_ws_after_baseline(self.options.leading_whitespace_indent)
+            } else {
+                String::new()
+            };
             cur.advance_to_non_space();
             let doc_off = self.cur_line_start.saturating_add(cur.pos as u32);
-            let record_lw = self.options.leading_whitespace;
-            let lw_base = self.options.leading_whitespace_indent;
             let record_sp = self.options.source_positions;
             if let BlockData::Paragraph {
                 content,
-                line_leading_spaces,
+                line_leading_ws,
                 line_source_offsets,
+                ..
             } = &mut self.blocks[old_tip].data
             {
                 if !content.is_empty() {
@@ -1263,9 +1302,15 @@ impl BlockEngine {
                 }
                 let content_off = content.len() as u32;
                 cur.push_rest_to(content);
-                if record_lw {
-                    line_leading_spaces
-                        .push(lead_indent.saturating_sub(lw_base).min(u16::MAX as usize) as u16);
+                if record_lw && !lw_str.is_empty() {
+                    let line_idx = content[..content_off as usize]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count();
+                    if line_leading_ws.len() < line_idx {
+                        line_leading_ws.resize_with(line_idx, String::new);
+                    }
+                    line_leading_ws.push(lw_str);
                 }
                 if record_sp {
                     line_source_offsets.push((content_off, doc_off));
@@ -1306,10 +1351,15 @@ impl BlockEngine {
         match &mut self.blocks[container_idx].data {
             BlockData::Paragraph {
                 content,
-                line_leading_spaces,
+                line_leading_ws,
                 line_source_offsets,
+                ..
             } => {
-                let (lead_indent, _, _, _) = cur.peek_indent();
+                let lw_str = if record_lw {
+                    cur.leading_ws_after_baseline(lw_base)
+                } else {
+                    String::new()
+                };
                 cur.advance_to_non_space();
                 let doc_off = cur_line_start.saturating_add(cur.pos as u32);
                 if !content.is_empty() {
@@ -1317,9 +1367,15 @@ impl BlockEngine {
                 }
                 let content_off = content.len() as u32;
                 cur.push_rest_to(content);
-                if record_lw {
-                    line_leading_spaces
-                        .push(lead_indent.saturating_sub(lw_base).min(u16::MAX as usize) as u16);
+                if record_lw && !lw_str.is_empty() {
+                    let line_idx = content[..content_off as usize]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count();
+                    if line_leading_ws.len() < line_idx {
+                        line_leading_ws.resize_with(line_idx, String::new);
+                    }
+                    line_leading_ws.push(lw_str);
                 }
                 if record_sp {
                     line_source_offsets.push((content_off, doc_off));
@@ -1418,10 +1474,14 @@ impl BlockEngine {
             }
             _ => {
                 // Container accepts a new Paragraph
-                let (lead_indent, _, _, _) = cur.peek_indent();
+                let lw_str = if record_lw {
+                    cur.leading_ws_after_baseline(lw_base)
+                } else {
+                    String::new()
+                };
                 cur.advance_to_non_space();
                 let mut doc_off = cur_line_start.saturating_add(cur.pos as u32);
-                let mut para_text = String::new();
+                let mut para_text = String::with_capacity(cur.rest_byte_len());
                 cur.push_rest_to(&mut para_text);
                 let mut is_task_para = false;
 
@@ -1463,18 +1523,8 @@ impl BlockEngine {
                 } else {
                     cur_line_start.saturating_add(cur.pos as u32)
                 };
-                let line_leading_spaces = if record_lw {
-                    let count = if is_task_para {
-                        0
-                    } else {
-                        lead_indent.saturating_sub(lw_base).min(u16::MAX as usize) as u16
-                    };
-                    vec![count]
-                } else {
-                    Vec::new()
-                };
-                let line_source_offsets = if record_sp {
-                    vec![(0u32, doc_off)]
+                let line_leading_ws = if record_lw && !is_task_para && !lw_str.is_empty() {
+                    vec![lw_str]
                 } else {
                     Vec::new()
                 };
@@ -1483,8 +1533,9 @@ impl BlockEngine {
                     container_idx,
                     BlockData::Paragraph {
                         content: para_text,
-                        line_leading_spaces,
-                        line_source_offsets,
+                        line_leading_ws,
+                        first_line_source_start: if record_sp { doc_off } else { para_start },
+                        line_source_offsets: Vec::new(),
                     },
                     para_start,
                 );
@@ -1556,15 +1607,11 @@ impl BlockEngine {
                         }
                         para.push_str(rest_body);
                     }
-                    let line_source_offsets = if self.options.source_positions {
-                        vec![(0, self.blocks[idx].source_start)]
-                    } else {
-                        Vec::new()
-                    };
                     self.blocks[idx].data = BlockData::Paragraph {
                         content: para,
-                        line_leading_spaces: Vec::new(),
-                        line_source_offsets,
+                        line_leading_ws: Vec::new(),
+                        first_line_source_start: self.blocks[idx].source_start,
+                        line_source_offsets: Vec::new(),
                     };
                     self.mark_top_modified(idx);
                 }
@@ -1628,18 +1675,19 @@ impl BlockEngine {
             let mut new_source_start = None;
             if let BlockData::Paragraph {
                 content,
-                line_leading_spaces,
+                line_leading_ws,
+                first_line_source_start,
                 line_source_offsets,
             } = &mut self.blocks[para_idx].data
             {
                 let consumed_lines = content[..consumed].bytes().filter(|&b| b == b'\n').count();
                 content.drain(..consumed);
-                if !line_leading_spaces.is_empty() {
-                    let drop_n = consumed_lines.min(line_leading_spaces.len());
-                    line_leading_spaces.drain(..drop_n);
+                if !line_leading_ws.is_empty() {
+                    let drop_n = consumed_lines.min(line_leading_ws.len());
+                    line_leading_ws.drain(..drop_n);
                 }
+                let c32 = consumed as u32;
                 if !line_source_offsets.is_empty() {
-                    let c32 = consumed as u32;
                     line_source_offsets.retain_mut(|(coff, _)| {
                         if *coff >= c32 {
                             *coff -= c32;
@@ -1648,9 +1696,16 @@ impl BlockEngine {
                             false
                         }
                     });
-                    if let Some(&(_, dstart)) = line_source_offsets.first() {
+                    if line_source_offsets.first().is_some_and(|&(coff, _)| coff == 0) {
+                        let (_, dstart) = line_source_offsets.remove(0);
+                        *first_line_source_start = dstart;
                         new_source_start = Some(dstart);
+                    } else {
+                        *first_line_source_start = first_line_source_start.saturating_add(c32);
+                        new_source_start = Some(*first_line_source_start);
                     }
+                } else {
+                    *first_line_source_start = first_line_source_start.saturating_add(c32);
                 }
                 let remaining = !content.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n'));
                 if let Some(s) = new_source_start {
@@ -1723,13 +1778,15 @@ impl BlockEngine {
             let parent = self.blocks[para_idx].parent;
             if let BlockData::Paragraph {
                 content,
-                line_leading_spaces,
+                line_leading_ws,
                 line_source_offsets,
+                ..
             } = &mut self.blocks[para_idx].data
             {
                 *content = prior;
-                if !line_leading_spaces.is_empty() {
-                    line_leading_spaces.pop();
+                let rem_lines = content.bytes().filter(|&b| b == b'\n').count() + 1;
+                if line_leading_ws.len() > rem_lines {
+                    line_leading_ws.truncate(rem_lines);
                 }
                 if !line_source_offsets.is_empty() {
                     line_source_offsets.pop();
@@ -1931,6 +1988,8 @@ struct ParsedFenceMeta {
     kind: FenceKind,
 }
 
+#[cold]
+#[inline(never)]
 fn parse_fence_meta(
     raw_info: &str,
     parse_metadata: bool,
@@ -2061,6 +2120,8 @@ fn parse_list_marker(s: &str, interrupting_para: bool) -> Option<ListMarker> {
     })
 }
 
+#[cold]
+#[inline(never)]
 fn detect_html_block_start(s: &str, interrupting_para: bool) -> Option<u8> {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'<' {
@@ -2480,6 +2541,8 @@ fn find_table_single_dollar(bytes: &[u8], start: usize) -> TableDollarResult {
     TableDollarResult::Eof
 }
 
+#[cold]
+#[inline(never)]
 fn parse_table_delimiter_row(line: &str, max_cols: usize) -> Option<Vec<Alignment>> {
     let trimmed = line.trim_matches(|c| c == ' ' || c == '\t');
     if trimmed.is_empty() {
@@ -2568,6 +2631,8 @@ fn parse_github_alert_marker(s: &str) -> Option<AlertKind> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn parse_opening_math_block<'a>(
     s: &'a str,
     exts: &Extensions,
@@ -2600,6 +2665,8 @@ fn parse_opening_math_block<'a>(
 }
 
 /// Parse an allowlisted remark-style leaf directive: `::name[label]{attrs}` (Issue #9.7).
+#[cold]
+#[inline(never)]
 fn parse_leaf_directive(
     s: &str,
     allowlist: &[String],
@@ -2696,6 +2763,8 @@ fn is_closing_math_fence(s: &str, delim: MathBlockDelim) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn parse_opening_semantic_tag<'a>(
     s: &'a str,
     configs: &[crate::config::SemanticTagConfig],

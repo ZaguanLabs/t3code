@@ -1,13 +1,12 @@
 # Upstream FastMD
 
 - Repository: https://github.com/ZaguanLabs/fastmd
-- Commit: `2ef41f64601c91cf15c5e60ae32a6c6ae5537a26`
+- Commit: `bd0799d21567f42fcc43132e8545b876a5e306b7`
 - License: MIT (`LICENSE`)
 
 ## Notes
 
 All Rust crates (`crates/*`), spec fixtures (`spec/*`), `Cargo.toml`, and `Cargo.lock`
 are vendored **100% unmodified** from upstream commit
-`2ef41f64601c91cf15c5e60ae32a6c6ae5537a26` (all GitHub issues `#1`–`#14` resolved
-upstream; zero local patches carried). Unused non-Rust language bindings (`bindings/`)
-are omitted.
+`bd0799d21567f42fcc43132e8545b876a5e306b7` (zero local patches carried). Unused
+non-Rust language bindings (`bindings/`) are omitted.

@@ -11,9 +11,9 @@
 //!   OSC-8 hyperlinks, and Unicode math rendering.
 
 use fastmd_core::{
-    AlertKind, Alignment, BlockData, BlockDelta, BlockEngine, BlockId, BlockNode, Inline,
-    InlineContext, ListKind, Options, RefIndex, StreamSession, extract_plain_text, parse_document,
-    parse_inlines,
+    AlertKind, Alignment, BlockData, BlockDelta, BlockEngine, BlockId, BlockNode, FootnoteDefs,
+    Inline, InlineContext, ListKind, Options, RefIndex, StreamSession, extract_plain_text,
+    parse_document, parse_inlines,
 };
 use std::collections::BTreeMap;
 
@@ -682,7 +682,7 @@ fn render_block_inner(
     blocks: &[BlockNode],
     options: &Options,
     refs: &mut RefIndex,
-    footnote_defs: &BTreeMap<String, usize>,
+    footnote_defs: &FootnoteDefs,
     idx: usize,
     width: usize,
     theme: &TermTheme,
@@ -1072,7 +1072,7 @@ fn render_block_inner(
 fn render_term_table(
     options: &Options,
     refs: &mut RefIndex,
-    footnote_defs: &BTreeMap<String, usize>,
+    footnote_defs: &FootnoteDefs,
     block_id: BlockId,
     alignments: &[Alignment],
     header: &[String],
