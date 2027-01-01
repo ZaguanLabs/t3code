@@ -368,10 +368,48 @@ const fn utf8_char_width(lead: u8) -> usize {
 }
 
 /// Static one-shot parse using the exact same incremental engine (with delta emission disabled).
+/// Feeds already-valid `&str` lines directly to `BlockEngine` without redundant UTF-8 validation
+/// or `StreamSession` scratch overhead.
 pub fn parse_document(input: &str, options: Options) -> BlockEngine {
-    let est_blocks = (input.len() / 48).clamp(16, 65_536);
+    let max_bytes = options.limits.max_input_bytes as usize;
+    let slice = if input.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        &input[..end]
+    } else {
+        input
+    };
+
+    let est_blocks = (slice.len() / 64).clamp(4, 8_192);
+    let mut engine = BlockEngine::with_capacity(options, est_blocks, false);
+    if slice.is_empty() {
+        engine.finish();
+        return engine;
+    }
+
+    let bytes = slice.as_bytes();
+    // Fast path: no `\r` and no `\0` (99.9% of inputs) -> zero-copy direct line feed!
+    if find_byte(bytes, b'\r').is_none() && find_byte(bytes, 0).is_none() {
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if let Some(rel) = find_byte(&bytes[pos..], b'\n') {
+                let nl = pos + rel;
+                engine.feed_line_with_span(&slice[pos..nl], pos as u32, nl as u32);
+                pos = nl + 1;
+            } else {
+                engine.feed_line_with_span(&slice[pos..], pos as u32, bytes.len() as u32);
+                break;
+            }
+        }
+        engine.finish();
+        return engine;
+    }
+
+    // General path: `\r\n`, bare `\r`, or NUL bytes
     let mut session = StreamSession {
-        engine: BlockEngine::with_capacity(options, est_blocks, false),
+        engine,
         utf8_tail: [0; 4],
         utf8_tail_len: 0,
         pending_cr: false,
@@ -381,7 +419,7 @@ pub fn parse_document(input: &str, options: Options) -> BlockEngine {
         partial_line_start: 0,
         partial_line_raw_len: 0,
     };
-    session.push_str(input);
+    session.ingest_str(slice);
     session.finish();
     session.engine
 }

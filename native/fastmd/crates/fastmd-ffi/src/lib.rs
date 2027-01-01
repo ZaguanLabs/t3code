@@ -102,6 +102,7 @@ fn build_options(preset: u8, security: u8, flags: u32) -> (Options, HtmlRenderOp
         math_fences: (flags & FMD_FLAG_MATH_FENCES) != 0,
         mathml_aria_label: (flags & FMD_FLAG_MATHML_ARIA_LABEL) != 0,
         source_positions: (flags & FMD_FLAG_SOURCE_POSITIONS) != 0,
+        source_offset: 0,
         code_meta: (flags & FMD_FLAG_CODE_META) != 0,
         escape_html: (flags & FMD_FLAG_ESCAPE_HTML) != 0,
         skip_html: (flags & FMD_FLAG_SKIP_HTML) != 0,

@@ -25,6 +25,6 @@ pub use ir::{
     Document, FenceKind, FenceMeta, LinkMeta, ListKind, Node, NodeFlags, NodeKind, SemanticMeta,
     Span, TableMeta,
 };
-pub use refdef::{RefDef, RefIndex};
+pub use refdef::{FootnoteDefs, RefDef, RefIndex};
 pub use security::{ImageDecision, escape_html_text, evaluate_image_url, is_safe_url};
 pub use stream::{StreamSession, parse_document};

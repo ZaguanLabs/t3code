@@ -3,15 +3,14 @@
 
 use crate::config::{Extensions, Options, ProvisionalMode};
 use crate::ir::BlockId;
-use crate::refdef::{RefIndex, parse_link_destination, parse_link_title};
-use crate::simd::find_any_lut;
+use crate::refdef::{FootnoteDefs, RefIndex, parse_link_destination, parse_link_title};
+use crate::simd::find_any_lut_mask;
 use crate::util::{
     decode_entities_only, decode_entity, is_ascii_punctuation, is_cjk_char, is_cm_punctuation,
     is_cm_whitespace, is_script_autolink_boundary, is_windows_path_str, normalize_label,
     parse_directive_attrs, scan_html_closing_tag, scan_html_open_tag, unescape_string,
 };
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -80,7 +79,7 @@ pub enum Inline<'a> {
 pub struct InlineContext<'a> {
     pub options: &'a Options,
     pub refs: &'a mut RefIndex,
-    pub footnote_defs: &'a BTreeMap<String, usize>,
+    pub footnote_defs: &'a FootnoteDefs,
     pub block_id: BlockId,
     /// True when parsing an unsealed streaming frontier tail (enables `SmartHeal`).
     pub is_live_tail: bool,
@@ -116,54 +115,92 @@ struct Bracket {
     delim_bottom: Option<usize>,
 }
 
-const fn make_trigger_lut(strikethrough: bool, math_dollar: bool) -> [u8; 256] {
+const TRIG_BASE: u8 = 1 << 0;
+const TRIG_TILDE: u8 = 1 << 1;
+const TRIG_DOLLAR: u8 = 1 << 2;
+const TRIG_AT: u8 = 1 << 3;
+const TRIG_COLON: u8 = 1 << 4;
+const TRIG_W: u8 = 1 << 5;
+
+const fn make_inline_lut() -> [u8; 256] {
     let mut lut = [0u8; 256];
     let base = b"\\`*_[]!<\n&\r";
     let mut i = 0;
     while i < base.len() {
-        lut[base[i] as usize] = 1;
+        lut[base[i] as usize] |= TRIG_BASE;
         i += 1;
     }
-    if strikethrough {
-        lut[b'~' as usize] = 1;
-    }
-    if math_dollar {
-        lut[b'$' as usize] = 1;
-    }
+    lut[b'~' as usize] |= TRIG_TILDE;
+    lut[b'$' as usize] |= TRIG_DOLLAR;
+    lut[b'@' as usize] |= TRIG_AT;
+    lut[b':' as usize] |= TRIG_COLON;
+    lut[b'w' as usize] |= TRIG_W;
     lut
 }
 
-static LUT_BASE: [u8; 256] = make_trigger_lut(false, false);
-static LUT_STRIKE: [u8; 256] = make_trigger_lut(true, false);
-static LUT_MATH: [u8; 256] = make_trigger_lut(false, true);
-static LUT_BOTH: [u8; 256] = make_trigger_lut(true, true);
+static INLINE_LUT: [u8; 256] = make_inline_lut();
 
 #[inline]
-pub fn trigger_lut_for(exts: Extensions) -> &'static [u8; 256] {
-    match (
-        exts.contains(Extensions::STRIKETHROUGH),
-        exts.contains(Extensions::MATH_DOLLAR),
-    ) {
-        (false, false) => &LUT_BASE,
-        (true, false) => &LUT_STRIKE,
-        (false, true) => &LUT_MATH,
-        (true, true) => &LUT_BOTH,
+fn trigger_mask_for(exts: Extensions) -> u8 {
+    let mut m = TRIG_BASE;
+    if exts.contains(Extensions::STRIKETHROUGH) {
+        m |= TRIG_TILDE;
     }
+    if exts.contains(Extensions::MATH_DOLLAR) {
+        m |= TRIG_DOLLAR;
+    }
+    m
+}
+
+/// Fast single-pass check: returns `Some(trimmed)` if `input` is pure plain text containing
+/// zero Markdown inline triggers, zero GFM autolink starters, and zero active directives.
+#[inline]
+fn scan_plain_inline<'a>(input: &'a str, exts: Extensions, has_directives: bool) -> Option<&'a str> {
+    let trimmed = input.trim_matches(|c| c == ' ' || c == '\t');
+    let bytes = trimmed.as_bytes();
+    let autolinks = exts.contains(Extensions::AUTOLINKS);
+    let mut mask = trigger_mask_for(exts);
+    if autolinks {
+        mask |= TRIG_AT | TRIG_COLON | TRIG_W;
+    } else if has_directives {
+        mask |= TRIG_COLON;
+    }
+    let hard_stop = trigger_mask_for(exts) | if autolinks { TRIG_AT } else { 0 };
+
+    let mut pos = 0usize;
+    let len = bytes.len();
+    while pos < len {
+        let Some(rel) = find_any_lut_mask(&bytes[pos..], &INLINE_LUT, mask) else {
+            return Some(trimmed);
+        };
+        let i = pos + rel;
+        let f = INLINE_LUT[bytes[i] as usize] & mask;
+        if (f & hard_stop) != 0 {
+            return None;
+        }
+        if (f & TRIG_COLON) != 0 {
+            if has_directives || (i + 2 < len && bytes[i + 1] == b'/' && bytes[i + 2] == b'/') {
+                return None;
+            }
+        }
+        if (f & TRIG_W) != 0
+            && i + 3 < len
+            && bytes[i + 1] == b'w'
+            && bytes[i + 2] == b'w'
+            && bytes[i + 3] == b'.'
+        {
+            return None;
+        }
+        pos = i + 1;
+    }
+    Some(trimmed)
 }
 
 /// Fast check: returns `Some(trimmed)` if `input` is pure plain text containing zero
 /// Markdown inline triggers and zero GFM autolink starters (`://`, `www.`, `@`).
 #[inline]
 pub fn try_plain_inline_fast_path(input: &str, exts: Extensions) -> Option<&str> {
-    let trimmed = input.trim_matches(|c| c == ' ' || c == '\t');
-    let bytes = trimmed.as_bytes();
-    if find_any_lut(bytes, trigger_lut_for(exts)).is_some() {
-        return None;
-    }
-    if exts.contains(Extensions::AUTOLINKS) && may_contain_gfm_autolink(bytes) {
-        return None;
-    }
-    Some(trimmed)
+    scan_plain_inline(input, exts, false)
 }
 
 /// Option-aware plain-text inline fast path (also skips fast path when directives are active).
@@ -172,28 +209,32 @@ pub fn try_plain_inline_fast_path_with_options<'a>(
     input: &'a str,
     options: &Options,
 ) -> Option<&'a str> {
-    let trimmed = try_plain_inline_fast_path(input, options.extensions)?;
-    if !options.directives.is_empty() && crate::simd::find_byte(trimmed.as_bytes(), b':').is_some()
-    {
-        return None;
-    }
-    Some(trimmed)
+    scan_plain_inline(input, options.extensions, !options.directives.is_empty())
 }
 
 #[inline]
 fn may_contain_gfm_url_autolink(bytes: &[u8]) -> bool {
-    if let Some(pos) = crate::simd::find_byte(bytes, b':') {
+    // SIMD-accelerated scan for `://`
+    let mut off = 0;
+    while let Some(rel) = crate::simd::find_byte(&bytes[off..], b':') {
+        let pos = off + rel;
         if pos + 2 < bytes.len() && bytes[pos + 1] == b'/' && bytes[pos + 2] == b'/' {
             return true;
         }
-        if bytes[pos + 1..].windows(3).any(|w| w == b"://") {
-            return true;
-        }
+        off = pos + 1;
     }
-    if let Some(pos) = crate::simd::find_byte(bytes, b'w') {
-        if bytes[pos..].windows(4).any(|w| w == b"www.") {
+    // SIMD-accelerated scan for `www.`
+    let mut off = 0;
+    while let Some(rel) = crate::simd::find_byte(&bytes[off..], b'w') {
+        let pos = off + rel;
+        if pos + 3 < bytes.len()
+            && bytes[pos + 1] == b'w'
+            && bytes[pos + 2] == b'w'
+            && bytes[pos + 3] == b'.'
+        {
             return true;
         }
+        off = pos + 1;
     }
     false
 }
@@ -215,10 +256,10 @@ pub fn parse_inlines<'a>(input: &'a str, ctx: &mut InlineContext<'_>) -> Vec<Inl
         return Vec::new();
     }
 
-    let lut = trigger_lut_for(ctx.options.extensions);
+    let trig_mask = trigger_mask_for(ctx.options.extensions);
     let has_directives = !ctx.options.directives.is_empty()
         && crate::simd::find_byte(trimmed.as_bytes(), b':').is_some();
-    if !has_directives && find_any_lut(trimmed.as_bytes(), lut).is_none() {
+    if !has_directives && find_any_lut_mask(trimmed.as_bytes(), &INLINE_LUT, trig_mask).is_none() {
         let mut out = alloc::vec![Inline::Text(Cow::Borrowed(trimmed))];
         if ctx.options.extensions.contains(Extensions::AUTOLINKS)
             && may_contain_gfm_autolink(trimmed.as_bytes())
@@ -233,16 +274,18 @@ pub fn parse_inlines<'a>(input: &'a str, ctx: &mut InlineContext<'_>) -> Vec<Inl
         return out;
     }
 
-    let check_inline_url_autolinks = ctx.options.extensions.contains(Extensions::AUTOLINKS)
-        && may_contain_gfm_url_autolink(trimmed.as_bytes());
+    let autolinks_enabled = ctx.options.extensions.contains(Extensions::AUTOLINKS);
+    let check_inline_url_autolinks =
+        autolinks_enabled && may_contain_gfm_url_autolink(trimmed.as_bytes());
 
+    let est_nodes = (trimmed.len() / 16).clamp(4, 32);
     let mut parser = InlineParser {
         src: trimmed,
         bytes: trimmed.as_bytes(),
         pos: 0,
         trim_lead,
-        lut,
-        nodes: Vec::with_capacity(16),
+        trig_mask,
+        nodes: Vec::with_capacity(est_nodes),
         head: None,
         tail: None,
         delims: Vec::new(),
@@ -263,8 +306,9 @@ pub fn parse_inlines<'a>(input: &'a str, ctx: &mut InlineContext<'_>) -> Vec<Inl
     parser.run();
     let mut out = parser.collect_list(parser.head, None);
 
-    if parser.ctx.options.extensions.contains(Extensions::AUTOLINKS)
-        && may_contain_gfm_autolink(trimmed.as_bytes())
+    if autolinks_enabled
+        && (check_inline_url_autolinks
+            || crate::simd::find_byte(trimmed.as_bytes(), b'@').is_some())
     {
         apply_gfm_autolinks(
             &mut out,
@@ -282,7 +326,7 @@ struct InlineParser<'a, 'b, 'c> {
     bytes: &'a [u8],
     pos: usize,
     trim_lead: u32,
-    lut: &'static [u8; 256],
+    trig_mask: u8,
     nodes: Vec<RawNode<'a>>,
     head: Option<usize>,
     tail: Option<usize>,
@@ -454,9 +498,11 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
     fn run(&mut self) {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            if self.lut[b as usize] == 0 {
+            if (INLINE_LUT[b as usize] & self.trig_mask) == 0 {
                 let start = self.pos;
-                let run_end = if let Some(rel) = find_any_lut(&self.bytes[start..], self.lut) {
+                let run_end = if let Some(rel) =
+                    find_any_lut_mask(&self.bytes[start..], &INLINE_LUT, self.trig_mask)
+                {
                     start + rel
                 } else {
                     self.bytes.len()
@@ -1986,6 +2032,8 @@ fn find_next_inline_directive<'a>(
     None
 }
 
+#[cold]
+#[inline(never)]
 fn try_parse_inline_directive<'a>(
     src: &'a str,
     pos: usize,
@@ -2128,6 +2176,8 @@ fn is_url_start_boundary(src: &str, pos: usize, autolink_boundaries: bool) -> bo
 // GFM §6.9 Extended Autolinks (handles contiguous adjacent Text nodes cleanly)
 // ============================================================================
 
+#[cold]
+#[inline(never)]
 fn apply_gfm_autolinks<'a>(
     nodes: &mut Vec<Inline<'a>>,
     in_link: bool,

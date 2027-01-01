@@ -8,8 +8,8 @@ OUT_DIR="$PKG_DIR/src/wasm"
 
 mkdir -p "$OUT_DIR"
 
-# Compile fastmd-wasm to wasm32-unknown-unknown.
-# Uses preinstalled wasm32 target if available, else falls back to RUSTC_BOOTSTRAP -Z build-std.
+# Compile slim #![no_std] fastmd-wasm (with math, without highlight) to wasm32-unknown-unknown.
+# Uses preinstalled wasm32 target if available, else falls back to RUSTC_BOOTSTRAP -Z build-std=core,alloc.
 cd "$FASTMD_DIR"
 
 RUSTFLAGS="${RUSTFLAGS:-} -C strip=symbols -Zunstable-options -Cpanic=immediate-abort"
@@ -17,14 +17,19 @@ export RUSTFLAGS
 
 if rustc --print target-libdir --target wasm32-unknown-unknown >/dev/null 2>&1 && \
    ls "$(rustc --print target-libdir --target wasm32-unknown-unknown)"/libcore*.rlib >/dev/null 2>&1; then
-  cargo build --release -p fastmd-wasm --no-default-features --features math --target wasm32-unknown-unknown
+  cargo build --target wasm32-unknown-unknown --profile wasm-release -p fastmd-wasm --no-default-features --features math
 else
-  RUSTC_BOOTSTRAP=1 cargo build --release -p fastmd-wasm --no-default-features --features math --target wasm32-unknown-unknown \
-    -Z build-std=std,panic_abort
+  RUSTC_BOOTSTRAP=1 cargo build --target wasm32-unknown-unknown --profile wasm-release -p fastmd-wasm --no-default-features --features math \
+    -Z build-std=core,alloc
 fi
 
-WASM_SRC="$FASTMD_DIR/target/wasm32-unknown-unknown/release/fastmd_wasm.wasm"
+WASM_SRC="$FASTMD_DIR/target/wasm32-unknown-unknown/wasm-release/fastmd_wasm.wasm"
 cp "$WASM_SRC" "$OUT_DIR/fastmd.wasm"
+
+# Optional wasm-opt pass if binaryen is installed on the host.
+if command -v wasm-opt >/dev/null 2>&1; then
+  wasm-opt -Os "$OUT_DIR/fastmd.wasm" -o "$OUT_DIR/fastmd.wasm"
+fi
 
 # Generate synchronous base64 module (matches browser, Electron, Node.js, and Vitest without fetch).
 node --input-type=module -e '

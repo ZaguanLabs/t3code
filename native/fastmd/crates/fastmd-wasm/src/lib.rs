@@ -1,11 +1,27 @@
 //! Ultra-lean `extern "C"` WebAssembly ABI for `fastmd` (`slim` and `full` variants).
 //!
-//! Avoids heavy JS glue generators by returning bit-packed `(ptr | (len << 32))` handles
-//! pointing directly into WASM linear memory containing zero-copy `FMD1` binary patches.
+//! Compiles `#![no_std]` on `wasm32` with a built-in zero-dependency coalescing free-list
+//! allocator (`alloc_wasm`) and returns bit-packed `(ptr | (len << 32))` handles pointing
+//! directly into WASM linear memory containing zero-copy `FMD1` binary patches.
 
-use std::alloc::{Layout, alloc, dealloc};
-use std::cell::{Cell, RefCell};
-use std::slice;
+#![cfg_attr(all(target_arch = "wasm32", not(test)), no_std)]
+
+extern crate alloc;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod alloc_wasm;
+
+#[cfg(all(target_arch = "wasm32", not(test)))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
+
+use alloc::alloc::{Layout, alloc, dealloc};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::slice;
 
 use fastmd_core::{Extensions, ImagePolicy, Options, Preset, SecurityProfile};
 use fastmd_html::{HtmlRenderOptions, HtmlSession, render_to_html_into};
@@ -35,13 +51,104 @@ pub const FMD_FLAG_SKIP_HTML: u32 = 1 << 19;
 pub const FMD_FLAG_TEX_DELIMS: u32 = 1 << 20;
 pub const FMD_FLAG_DISABLE_GFM_TAGFILTER: u32 = 1 << 21;
 
-thread_local! {
-    /// Reusable static HTML output buffer for `fmd_wasm_render_html_reuse` (Issue #6.2).
-    static STATIC_HTML_BUF: RefCell<String> = RefCell::new(String::with_capacity(4096));
-    /// Optional static directive allowlist configured via `fmd_wasm_set_static_directives`.
-    static STATIC_DIRECTIVES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// Optional static baseline indent offset configured via `fmd_wasm_set_static_leading_whitespace_indent`.
-    static STATIC_LEADING_WHITESPACE_INDENT: Cell<usize> = const { Cell::new(0) };
+#[cfg(target_arch = "wasm32")]
+mod state {
+    use super::*;
+    use core::cell::UnsafeCell;
+
+    struct SingleThreadCell<T>(UnsafeCell<T>);
+    // SAFETY: `wasm32` without atomics is single-threaded and exported calls never re-enter.
+    unsafe impl<T> Sync for SingleThreadCell<T> {}
+
+    static STATIC_HTML_BUF: SingleThreadCell<String> = SingleThreadCell(UnsafeCell::new(String::new()));
+    static STATIC_DIRECTIVES: SingleThreadCell<Vec<String>> =
+        SingleThreadCell(UnsafeCell::new(Vec::new()));
+    static STATIC_LEADING_WHITESPACE_INDENT: SingleThreadCell<usize> =
+        SingleThreadCell(UnsafeCell::new(0));
+    static STATIC_SOURCE_OFFSET: SingleThreadCell<u32> = SingleThreadCell(UnsafeCell::new(0));
+
+    #[inline]
+    pub fn with_html_buf<R>(f: impl FnOnce(&mut String) -> R) -> R {
+        f(unsafe { &mut *STATIC_HTML_BUF.0.get() })
+    }
+
+    #[inline]
+    pub fn set_directives(dirs: Vec<String>) {
+        unsafe { *STATIC_DIRECTIVES.0.get() = dirs };
+    }
+
+    #[inline]
+    pub fn apply_static_config(opts: &mut Options, html_opts: &mut HtmlRenderOptions) {
+        let dirs = unsafe { &*STATIC_DIRECTIVES.0.get() };
+        if !dirs.is_empty() {
+            opts.directives = dirs.clone();
+        }
+        opts.leading_whitespace_indent = unsafe { *STATIC_LEADING_WHITESPACE_INDENT.0.get() };
+        html_opts.source_offset = unsafe { *STATIC_SOURCE_OFFSET.0.get() };
+    }
+
+    #[inline]
+    pub fn set_lw_indent(indent: usize) {
+        unsafe { *STATIC_LEADING_WHITESPACE_INDENT.0.get() = indent };
+    }
+
+    #[inline]
+    pub fn set_source_offset(offset: u32) {
+        unsafe { *STATIC_SOURCE_OFFSET.0.get() = offset };
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod state {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Reusable static HTML output buffer for `fmd_wasm_render_html_reuse` (Issue #6.2).
+        pub(super) static STATIC_HTML_BUF: RefCell<String> = RefCell::new(String::with_capacity(4096));
+        /// Optional static directive allowlist configured via `fmd_wasm_set_static_directives`.
+        static STATIC_DIRECTIVES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// Optional static baseline indent offset configured via `fmd_wasm_set_static_leading_whitespace_indent`.
+        static STATIC_LEADING_WHITESPACE_INDENT: Cell<usize> = const { Cell::new(0) };
+        /// Optional static base UTF-8 byte offset added to emitted `data-sourcepos` ranges.
+        static STATIC_SOURCE_OFFSET: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    pub fn with_html_buf<R>(f: impl FnOnce(&mut String) -> R) -> R {
+        STATIC_HTML_BUF.with(|b| f(&mut b.borrow_mut()))
+    }
+
+    #[inline]
+    pub fn set_directives(dirs: Vec<String>) {
+        STATIC_DIRECTIVES.with(|d| *d.borrow_mut() = dirs);
+    }
+
+    #[inline]
+    pub fn apply_static_config(opts: &mut Options, html_opts: &mut HtmlRenderOptions) {
+        STATIC_DIRECTIVES.with(|d| {
+            let dir = d.borrow();
+            if !dir.is_empty() {
+                opts.directives = dir.clone();
+            }
+        });
+        STATIC_LEADING_WHITESPACE_INDENT.with(|c| {
+            opts.leading_whitespace_indent = c.get();
+        });
+        STATIC_SOURCE_OFFSET.with(|c| {
+            html_opts.source_offset = c.get();
+        });
+    }
+
+    #[inline]
+    pub fn set_lw_indent(indent: usize) {
+        STATIC_LEADING_WHITESPACE_INDENT.with(|c| c.set(indent));
+    }
+
+    #[inline]
+    pub fn set_source_offset(offset: u32) {
+        STATIC_SOURCE_OFFSET.with(|c| c.set(offset));
+    }
 }
 
 #[inline]
@@ -96,6 +203,7 @@ fn make_options(preset: u8, security: u8, flags: u32) -> (Options, HtmlRenderOpt
         math_fences: (flags & FMD_FLAG_MATH_FENCES) != 0,
         mathml_aria_label: (flags & FMD_FLAG_MATHML_ARIA_LABEL) != 0,
         source_positions: (flags & FMD_FLAG_SOURCE_POSITIONS) != 0,
+        source_offset: 0,
         code_meta: (flags & FMD_FLAG_CODE_META) != 0,
         escape_html: (flags & FMD_FLAG_ESCAPE_HTML) != 0,
         skip_html: (flags & FMD_FLAG_SKIP_HTML) != 0,
@@ -298,15 +406,19 @@ pub unsafe extern "C" fn fmd_wasm_set_static_directives(ptr: *const u8, len: usi
     } else {
         core::str::from_utf8(unsafe { slice::from_raw_parts(ptr, len) }).unwrap_or("")
     };
-    STATIC_DIRECTIVES.with(|d| {
-        *d.borrow_mut() = parse_csv_directives(csv);
-    });
+    state::set_directives(parse_csv_directives(csv));
 }
 
 /// Configure baseline `leading_whitespace_indent` for static `fmd_wasm_render_html_*` calls (Issue #11).
 #[unsafe(no_mangle)]
 pub extern "C" fn fmd_wasm_set_static_leading_whitespace_indent(indent: u32) {
-    STATIC_LEADING_WHITESPACE_INDENT.with(|c| c.set(indent as usize));
+    state::set_lw_indent(indent as usize);
+}
+
+/// Configure base UTF-8 byte `source_offset` added to `data-sourcepos` ranges for static `fmd_wasm_render_html_*` calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn fmd_wasm_set_static_source_offset(offset: u32) {
+    state::set_source_offset(offset);
 }
 
 /// One-shot static Markdown -> HTML render (ABI v1 compatible).
@@ -351,21 +463,12 @@ pub unsafe extern "C" fn fmd_wasm_render_html_ex(
         core::str::from_utf8(bytes).unwrap_or("")
     };
     let (mut opts, mut html_opts) = make_options(preset, security, flags);
-    STATIC_DIRECTIVES.with(|d| {
-        let dir = d.borrow();
-        if !dir.is_empty() {
-            opts.directives = dir.clone();
-        }
-    });
-    STATIC_LEADING_WHITESPACE_INDENT.with(|c| {
-        opts.leading_whitespace_indent = c.get();
-    });
+    state::apply_static_config(&mut opts, &mut html_opts);
     // Static renders omit data-fmd-id unless explicitly requested
     html_opts.emit_block_ids = false;
 
-    STATIC_HTML_BUF.with(|buf| {
-        let mut out = buf.borrow_mut();
-        render_to_html_into(input, &opts, &html_opts, &mut out);
+    state::with_html_buf(|out| {
+        render_to_html_into(input, &opts, &html_opts, out);
         let bytes = out.as_bytes();
         let out_ptr = fmd_alloc(bytes.len());
         if out_ptr.is_null() {
@@ -401,20 +504,11 @@ pub unsafe extern "C" fn fmd_wasm_render_html_reuse(
         core::str::from_utf8(bytes).unwrap_or("")
     };
     let (mut opts, mut html_opts) = make_options(preset, security, flags);
-    STATIC_DIRECTIVES.with(|d| {
-        let dir = d.borrow();
-        if !dir.is_empty() {
-            opts.directives = dir.clone();
-        }
-    });
-    STATIC_LEADING_WHITESPACE_INDENT.with(|c| {
-        opts.leading_whitespace_indent = c.get();
-    });
+    state::apply_static_config(&mut opts, &mut html_opts);
     html_opts.emit_block_ids = false;
 
-    STATIC_HTML_BUF.with(|buf| {
-        let mut out = buf.borrow_mut();
-        render_to_html_into(input, &opts, &html_opts, &mut out);
+    state::with_html_buf(|out| {
+        render_to_html_into(input, &opts, &html_opts, out);
         pack_ptr_len(out.as_ptr(), out.len())
     })
 }
@@ -471,7 +565,7 @@ mod tests {
             assert!(len > 0);
             // Note: `pack_ptr_len` packs 32-bit WASM linear-memory addresses, so on 64-bit host tests
             // we read the exact rendered bytes from `STATIC_HTML_BUF` and assert length parity.
-            let out = STATIC_HTML_BUF.with(|b| b.borrow().clone());
+            let out = state::STATIC_HTML_BUF.with(|b| b.borrow().clone());
             assert_eq!(out.len(), len);
             out
         };
@@ -536,6 +630,38 @@ mod tests {
         assert_eq!(
             lw_html,
             "<p>wide\n<span data-leading-whitespace=\"\">  </span>continued</p>\n"
+        );
+
+        // 6. Static `fmd_wasm_set_static_source_offset` shifts `data-sourcepos` on both fast path & multi-block
+        fmd_wasm_set_static_source_offset(100);
+        let sp_single = render_reuse(
+            "See [a](https://x.dev).\n",
+            1,
+            2,
+            FMD_FLAG_NO_BLOCK_IDS | FMD_FLAG_SOURCE_POSITIONS | FMD_FLAG_GFM_FOOTNOTES | FMD_FLAG_LEADING_WHITESPACE,
+        );
+        assert!(
+            sp_single.contains("<a href=\"https://x.dev\" data-sourcepos=\"104-122\">a</a>"),
+            "expected shifted single-paragraph link sourcepos: {sp_single}"
+        );
+        assert!(
+            !sp_single.contains("<p data-sourcepos"),
+            "scoped sourcepos must omit <p>: {sp_single}"
+        );
+        let sp_multi = render_reuse(
+            "- item\n\n```rs\nfn f(){}\n```\n",
+            1,
+            2,
+            FMD_FLAG_NO_BLOCK_IDS | FMD_FLAG_SOURCE_POSITIONS,
+        );
+        fmd_wasm_set_static_source_offset(0);
+        assert!(
+            sp_multi.contains("<li data-sourcepos=\"100-106\">"),
+            "expected shifted li sourcepos: {sp_multi}"
+        );
+        assert!(
+            sp_multi.contains("<pre data-sourcepos=\"108-126\">"),
+            "expected shifted pre sourcepos: {sp_multi}"
         );
     }
 }

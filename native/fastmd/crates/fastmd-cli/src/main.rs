@@ -111,6 +111,7 @@ fn run_render(args: &[String]) {
     let mut mathml_aria_label = false;
     let mut require_closed_math = false;
     let mut source_positions = false;
+    let mut source_offset = 0u32;
     let mut cjk_friendly = false;
     let mut single_tilde_strikethrough = true;
     let mut windows_paths = false;
@@ -140,6 +141,10 @@ fn run_render(args: &[String]) {
             "--mathml-aria" => mathml_aria_label = true,
             "--require-closed-math" => require_closed_math = true,
             "--sourcepos" => source_positions = true,
+            "--source-offset" if i + 1 < args.len() => {
+                i += 1;
+                source_offset = args[i].parse().unwrap_or(0);
+            }
             "--cjk-friendly" => cjk_friendly = true,
             "--no-single-tilde" => single_tilde_strikethrough = false,
             "--windows-paths" => windows_paths = true,
@@ -218,6 +223,7 @@ fn run_render(args: &[String]) {
         h.math_fences = math_fences;
         h.mathml_aria_label = mathml_aria_label;
         h.source_positions = source_positions;
+        h.source_offset = source_offset;
         h.code_meta = code_meta;
         h.escape_html = escape_html;
         h.skip_html = skip_html;

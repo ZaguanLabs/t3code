@@ -374,6 +374,8 @@ pub fn is_script_autolink_boundary(c: char) -> bool {
 
 /// Parse remark-style directive attributes inside `{...}` into key-value pairs.
 /// Supports `#id`, `.class` (merged space-separated), `key="val"`, `key='val'`, `key=val`, and bare `key`.
+#[cold]
+#[inline(never)]
 pub fn parse_directive_attrs(input: &str) -> alloc::vec::Vec<(String, String)> {
     let mut attrs: alloc::vec::Vec<(String, String)> = alloc::vec::Vec::new();
     let bytes = input.as_bytes();

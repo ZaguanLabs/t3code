@@ -1,14 +1,83 @@
-//! CommonMark §4.7 Link Reference Definition parser & `RefIndex` with
-//! `StrictEventual` reverse-dependency tracking.
+//! CommonMark §4.7 Link Reference Definition parser, zero-BTreeMap `RefIndex` with
+//! `StrictEventual` reverse-dependency tracking, and compact `FootnoteDefs`.
 
 use crate::ir::BlockId;
 use crate::util::{
     decode_entities_only, is_ascii_punctuation, is_windows_path_str, normalize_label,
     unescape_string,
 };
-use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Compact sorted footnote definition map (`norm_label -> block_idx`).
+/// Zero heap allocation when empty and eliminates `BTreeMap<String, usize>` monomorphization.
+#[derive(Clone, Debug, Default)]
+pub struct FootnoteDefs {
+    entries: Vec<(String, usize)>,
+}
+
+impl FootnoteDefs {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, norm_label: &str) -> bool {
+        self.get(norm_label).is_some()
+    }
+
+    #[inline]
+    pub fn get(&self, norm_label: &str) -> Option<&usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.entries.len() <= 8 {
+            return self
+                .entries
+                .iter()
+                .find(|(k, _)| k.as_str() == norm_label)
+                .map(|(_, v)| v);
+        }
+        self.entries
+            .binary_search_by(|(k, _)| k.as_str().cmp(norm_label))
+            .ok()
+            .map(|i| &self.entries[i].1)
+    }
+
+    pub fn insert_if_absent(&mut self, norm_label: String, blk_idx: usize) {
+        match self
+            .entries
+            .binary_search_by(|(k, _)| k.as_str().cmp(norm_label.as_str()))
+        {
+            Ok(_) => {}
+            Err(pos) => self.entries.insert(pos, (norm_label, blk_idx)),
+        }
+    }
+}
 
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct RefDef {
@@ -16,73 +85,195 @@ pub struct RefDef {
     pub title: Option<String>,
 }
 
+const EMPTY_BUCKET: u32 = u32::MAX;
+
 /// Stores link reference definitions and tracks unresolved block IDs so
 /// `StreamingPolicy::StrictEventual` can emit surgical `ReplaceBlock` patches
 /// when a late reference definition arrives.
+///
+/// Uses a zero-BTreeMap hybrid linear/open-addressed FNV-1a index: zero allocation when empty,
+/// fast linear scan for <= 8 defs, and O(1) hash lookup for large documents.
 #[derive(Clone, Debug, Default)]
 pub struct RefIndex {
-    defs: BTreeMap<String, RefDef>,
-    unresolved: BTreeMap<String, Vec<BlockId>>,
-    unresolved_footnotes: BTreeMap<String, Vec<BlockId>>,
+    defs: Vec<(u64, String, RefDef)>,
+    /// Open-addressed hash buckets (stores `index_in_defs` or `EMPTY_BUCKET`); lazily built when `defs.len() > 8`.
+    buckets: Vec<u32>,
+    unresolved: Vec<(u64, String, Vec<BlockId>)>,
+    unresolved_footnotes: Vec<(u64, String, Vec<BlockId>)>,
     pending_count: u32,
 }
 
 impl RefIndex {
-    pub fn new() -> Self {
-        Self::default()
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            defs: Vec::new(),
+            buckets: Vec::new(),
+            unresolved: Vec::new(),
+            unresolved_footnotes: Vec::new(),
+            pending_count: 0,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_buckets(&mut self, min_cap: usize) {
+        let cap = min_cap.next_power_of_two().max(32);
+        self.buckets.clear();
+        self.buckets.resize(cap, EMPTY_BUCKET);
+        let mask = cap - 1;
+        for (idx, &(h, _, _)) in self.defs.iter().enumerate() {
+            let mut slot = (h as usize) & mask;
+            while self.buckets[slot] != EMPTY_BUCKET {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = idx as u32;
+        }
+    }
+
+    #[inline]
+    fn find_def_idx(&self, hash: u64, norm_label: &str) -> Option<usize> {
+        if self.defs.is_empty() {
+            return None;
+        }
+        if self.buckets.is_empty() {
+            for (idx, (h, k, _)) in self.defs.iter().enumerate() {
+                if *h == hash && k.as_str() == norm_label {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == EMPTY_BUCKET {
+                return None;
+            }
+            let idx = entry as usize;
+            let (h, ref k, _) = self.defs[idx];
+            if h == hash && k.as_str() == norm_label {
+                return Some(idx);
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     /// Insert a definition if not already present (CommonMark: first definition wins).
     /// Returns any `BlockId`s that previously referenced this label unresolved.
+    #[cold]
+    #[inline(never)]
     pub fn insert(&mut self, norm_label: String, def: RefDef, max_defs: u32) -> Vec<BlockId> {
-        if self.defs.contains_key(&norm_label) || self.defs.len() as u32 >= max_defs {
+        if self.defs.len() as u32 >= max_defs {
             return Vec::new();
         }
-        let invalidated = self.unresolved.remove(&norm_label).unwrap_or_default();
+        let hash = fnv1a_64(norm_label.as_bytes());
+        if self.find_def_idx(hash, &norm_label).is_some() {
+            return Vec::new();
+        }
+        let invalidated = take_unresolved_from(&mut self.unresolved, hash, &norm_label);
         self.pending_count = self.pending_count.saturating_sub(invalidated.len() as u32);
-        self.defs.insert(norm_label, def);
+
+        let new_idx = self.defs.len();
+        self.defs.push((hash, norm_label, def));
+        if self.defs.len() > 8 {
+            if self.buckets.is_empty() || self.defs.len() * 2 >= self.buckets.len() {
+                self.rebuild_buckets(self.defs.len() * 3);
+            } else {
+                let mask = self.buckets.len() - 1;
+                let mut slot = (hash as usize) & mask;
+                while self.buckets[slot] != EMPTY_BUCKET {
+                    slot = (slot + 1) & mask;
+                }
+                self.buckets[slot] = new_idx as u32;
+            }
+        }
         invalidated
     }
 
     #[inline]
     pub fn get(&self, norm_label: &str) -> Option<&RefDef> {
-        self.defs.get(norm_label)
+        if self.defs.is_empty() {
+            return None;
+        }
+        let hash = fnv1a_64(norm_label.as_bytes());
+        self.find_def_idx(hash, norm_label).map(|i| &self.defs[i].2)
     }
 
     /// Register that `block_id` had an unresolved reference to `norm_label`.
+    #[cold]
+    #[inline(never)]
     pub fn record_unresolved(&mut self, norm_label: String, block_id: BlockId, max_pending: u32) {
         if self.pending_count >= max_pending {
             return;
         }
-        let entry = self.unresolved.entry(norm_label).or_default();
-        if !entry.contains(&block_id) {
-            entry.push(block_id);
+        if record_unresolved_in(&mut self.unresolved, norm_label, block_id) {
             self.pending_count += 1;
         }
     }
 
     /// Register that `block_id` had an unresolved footnote reference `[^label]`.
+    #[cold]
+    #[inline(never)]
     pub fn record_unresolved_footnote(&mut self, label: String, block_id: BlockId, max_pending: u32) {
         if self.pending_count >= max_pending {
             return;
         }
-        let entry = self.unresolved_footnotes.entry(label).or_default();
-        if !entry.contains(&block_id) {
-            entry.push(block_id);
+        if record_unresolved_in(&mut self.unresolved_footnotes, label, block_id) {
             self.pending_count += 1;
         }
     }
 
     /// Resolve any blocks waiting on footnote definition `label`.
+    #[cold]
+    #[inline(never)]
     pub fn resolve_footnote(&mut self, label: &str) -> Vec<BlockId> {
-        let invalidated = self.unresolved_footnotes.remove(label).unwrap_or_default();
+        if self.unresolved_footnotes.is_empty() {
+            return Vec::new();
+        }
+        let hash = fnv1a_64(label.as_bytes());
+        let invalidated = take_unresolved_from(&mut self.unresolved_footnotes, hash, label);
         self.pending_count = self.pending_count.saturating_sub(invalidated.len() as u32);
         invalidated
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.defs.is_empty()
     }
+}
+
+fn record_unresolved_in(
+    list: &mut Vec<(u64, String, Vec<BlockId>)>,
+    label: String,
+    block_id: BlockId,
+) -> bool {
+    let hash = fnv1a_64(label.as_bytes());
+    for (h, k, ids) in list.iter_mut() {
+        if *h == hash && k.as_str() == label.as_str() {
+            if !ids.contains(&block_id) {
+                ids.push(block_id);
+                return true;
+            }
+            return false;
+        }
+    }
+    list.push((hash, label, vec![block_id]));
+    true
+}
+
+fn take_unresolved_from(
+    list: &mut Vec<(u64, String, Vec<BlockId>)>,
+    hash: u64,
+    label: &str,
+) -> Vec<BlockId> {
+    for i in 0..list.len() {
+        if list[i].0 == hash && list[i].1.as_str() == label {
+            return list.swap_remove(i).2;
+        }
+    }
+    Vec::new()
 }
 
 /// Parse a link destination per CommonMark §6.3 starting at `bytes[0]`.

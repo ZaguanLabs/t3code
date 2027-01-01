@@ -78,19 +78,25 @@ mod imp {
             }
         }
 
-        find_html_escape_scalar(haystack)
+        find_html_escape_swar(haystack)
     }
 
     /// Fast 4x unrolled lookup-table scanner for inline Markdown triggers.
     #[inline]
     pub fn find_any_lut(haystack: &[u8], lut: &[u8; 256]) -> Option<usize> {
+        find_any_lut_mask(haystack, lut, 0xFF)
+    }
+
+    /// Fast 4x unrolled bitmask lookup-table scanner (`(lut[b] & mask) != 0`).
+    #[inline]
+    pub fn find_any_lut_mask(haystack: &[u8], lut: &[u8; 256], mask: u8) -> Option<usize> {
         let len = haystack.len();
         let mut i = 0;
         while i + 4 <= len {
-            let b0 = lut[haystack[i] as usize];
-            let b1 = lut[haystack[i + 1] as usize];
-            let b2 = lut[haystack[i + 2] as usize];
-            let b3 = lut[haystack[i + 3] as usize];
+            let b0 = lut[haystack[i] as usize] & mask;
+            let b1 = lut[haystack[i + 1] as usize] & mask;
+            let b2 = lut[haystack[i + 2] as usize] & mask;
+            let b3 = lut[haystack[i + 3] as usize] & mask;
             if (b0 | b1 | b2 | b3) != 0 {
                 if b0 != 0 {
                     return Some(i);
@@ -106,7 +112,7 @@ mod imp {
             i += 4;
         }
         while i < len {
-            if lut[haystack[i] as usize] != 0 {
+            if (lut[haystack[i] as usize] & mask) != 0 {
                 return Some(i);
             }
             i += 1;
@@ -153,6 +159,51 @@ mod imp {
             i += 1;
         }
         None
+    }
+
+    /// Portable 64-bit SWAR scanner for HTML escape characters (`&`, `<`, `>`, `"`).
+    /// Scans 8 bytes per iteration on targets without SIMD (including baseline `wasm32`).
+    #[inline]
+    pub fn find_html_escape_swar(haystack: &[u8]) -> Option<usize> {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const V_AMP: u64 = u64::from_ne_bytes([b'&'; 8]);
+        const V_LT: u64 = u64::from_ne_bytes([b'<'; 8]);
+        const V_GT: u64 = u64::from_ne_bytes([b'>'; 8]);
+        const V_QUOT: u64 = u64::from_ne_bytes([b'"'; 8]);
+
+        let len = haystack.len();
+        let mut i = 0;
+        while i + 8 <= len {
+            let chunk = u64::from_ne_bytes([
+                haystack[i],
+                haystack[i + 1],
+                haystack[i + 2],
+                haystack[i + 3],
+                haystack[i + 4],
+                haystack[i + 5],
+                haystack[i + 6],
+                haystack[i + 7],
+            ]);
+            let x1 = chunk ^ V_AMP;
+            let x2 = chunk ^ V_LT;
+            let x3 = chunk ^ V_GT;
+            let x4 = chunk ^ V_QUOT;
+            let has_zero = ((x1.wrapping_sub(LO) & !x1)
+                | (x2.wrapping_sub(LO) & !x2)
+                | (x3.wrapping_sub(LO) & !x3)
+                | (x4.wrapping_sub(LO) & !x4))
+                & HI;
+            if has_zero != 0 {
+                #[cfg(target_endian = "little")]
+                let offset = (has_zero.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                let offset = (has_zero.leading_zeros() >> 3) as usize;
+                return Some(i + offset);
+            }
+            i += 8;
+        }
+        find_html_escape_scalar(&haystack[i..]).map(|off| i + off)
     }
 
     #[inline]
@@ -392,11 +443,11 @@ mod imp {
     }
 }
 
-pub use imp::{find_any_lut, find_byte, find_html_escape};
+pub use imp::{find_any_lut, find_any_lut_mask, find_byte, find_html_escape};
 
 #[cfg(test)]
 mod tests {
-    use super::imp::{find_byte_swar, find_html_escape_scalar};
+    use super::imp::{find_byte_swar, find_html_escape_scalar, find_html_escape_swar};
     use super::*;
     use alloc::vec;
 
@@ -424,6 +475,7 @@ mod tests {
                 for pos in 0..len {
                     buf[pos] = needle;
                     assert_eq!(find_html_escape(&buf), find_html_escape_scalar(&buf));
+                    assert_eq!(find_html_escape_swar(&buf), Some(pos));
                     assert_eq!(find_html_escape(&buf), Some(pos));
                     buf[pos] = b'x';
                 }
