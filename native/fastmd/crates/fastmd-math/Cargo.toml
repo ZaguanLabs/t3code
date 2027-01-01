@@ -1,0 +1,15 @@
+[package]
+name = "fastmd-math"
+description = "Lightweight TeX-to-MathML and TeX-to-Unicode renderer for fastmd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

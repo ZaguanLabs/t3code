@@ -91,6 +91,7 @@ export function htmlBlocks(
   const tag = new RegExp(TAG.source, "y");
   const open: string[] = [];
   let svgDepth = 0;
+  let mathDepth = 0;
   let start = 0;
   let blockTag = "";
   let size = 0;
@@ -98,7 +99,7 @@ export function htmlBlocks(
   for (let at = html.indexOf("<"); at >= 0; at = html.indexOf("<", last)) {
     const parent = open.at(-1);
     size += at - last;
-    // Most tags are Words' own, `<p>` or `</p>`, which need no pattern to read.
+    // Most tags are FastMD's own, `<p>` or `</p>`, which need no pattern to read.
     if (
       parent !== undefined &&
       html.charCodeAt(at + 1) === 47 &&
@@ -108,6 +109,7 @@ export function htmlBlocks(
       last = at + 3 + parent.length;
       open.pop();
       if (parent === "svg") svgDepth--;
+      if (parent === "math") mathDepth--;
     } else {
       tag.lastIndex = at;
       const match = tag.exec(html);
@@ -129,10 +131,13 @@ export function htmlBlocks(
         implied ||= tagName === "p" && closed.some((name) => PARAGRAPH_SCOPE.includes(name));
         if (!implied) {
           svgDepth -= closed.filter((name) => name === "svg").length;
+          mathDepth -= closed.filter((name) => name === "math").length;
           open.length = opened;
         }
       } else {
         const inSvg = svgDepth > 0 || tagName === "svg";
+        const inMath = mathDepth > 0 || tagName === "math";
+        const inForeign = inSvg || inMath;
         if (open.length === 0) {
           // An HTML parser ignores table parts outside a table.
           if (TABLE_PARENTS.has(tagName)) continue;
@@ -143,17 +148,19 @@ export function htmlBlocks(
         // An `<a>` without attributes is text unless it closes, and SVG tags keep their case.
         implied =
           (tagName === "a" && !match[3]?.trim()) ||
-          (inSvg ? tagName !== match[2] : mayImplyEndTag(tagName, open));
+          (inSvg ? tagName !== match[2] : inMath ? false : mayImplyEndTag(tagName, open));
         size += ELEMENT_SIZE;
-        if (!implied && !VOID.has(tagName) && (!match[4] || !inSvg)) {
+        if (!implied && !VOID.has(tagName) && (!match[4] || !inForeign)) {
           open.push(tagName);
           if (tagName === "svg") svgDepth++;
+          if (tagName === "math") mathDepth++;
         }
       }
       if (implied) {
         ({ end: last, size } = readBlock(start));
         open.length = 0;
         svgDepth = 0;
+        mathDepth = 0;
       }
     }
     if (open.length === 0) blocks.push({ tagName: blockTag, start, end: last, size });

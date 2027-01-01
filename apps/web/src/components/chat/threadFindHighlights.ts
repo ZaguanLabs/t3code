@@ -98,7 +98,7 @@ export function collectFindRuns(
       if (standaloneDisplay) flush();
       const value = math
         ? (element.getAttribute("data-thread-find-math") ??
-          element.querySelector("svg")?.getAttribute("aria-label") ??
+          element.querySelector("math, svg")?.getAttribute("aria-label") ??
           "")
         : (node.nodeValue ?? "");
       const parts = math && value.includes("\u001e") ? value.split("\u001e") : [value];
@@ -125,7 +125,7 @@ export function collectFindRuns(
       if (standaloneDisplay) flush();
       return;
     }
-    if (element?.matches("svg")) return;
+    if (element?.matches("svg, math")) return;
     if (element?.matches(`${THREAD_FIND_IGNORE_SELECTOR}, [role="toolbar"], .sr-only`)) {
       flush();
       return;

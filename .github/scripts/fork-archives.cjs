@@ -13,7 +13,6 @@ const FORKS = {
     repo: "pingdotgg/enriched-markdown",
     branch: "t3/mobile-tarball-compact",
   },
-  "@pierre/words": { repo: "pingdotgg/pierre", branch: "fork/t3-words" },
 };
 
 const run = (command, args) =>

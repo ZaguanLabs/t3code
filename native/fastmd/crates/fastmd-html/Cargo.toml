@@ -1,0 +1,20 @@
+[package]
+name = "fastmd-html"
+description = "SIMD-escaped HTML renderer and fine-grained streaming patch protocol for fastmd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["std", "highlight"]
+std = ["fastmd-core/std", "fastmd-highlight?/std", "fastmd-math?/std"]
+highlight = ["dep:fastmd-highlight"]
+math = ["dep:fastmd-math"]
+
+[dependencies]
+fastmd-core = { workspace = true }
+fastmd-highlight = { workspace = true, optional = true, features = ["langs-all"] }
+fastmd-math = { workspace = true, optional = true }

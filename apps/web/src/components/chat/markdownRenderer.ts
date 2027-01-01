@@ -5,7 +5,12 @@ import { urlAttributes } from "html-url-attributes";
 import type { ReactElement } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 
-import { wordsHast, type WordsHastOptions } from "../../markdown/wordsHast";
+import {
+  createFastMdStreamHast,
+  wordsHast,
+  type FastMdStreamHast,
+  type WordsHastOptions,
+} from "../../markdown/wordsHast";
 import { rehypeSpeechOffsets } from "../../speech/rehypeSpeechOffsets";
 
 export type MarkdownUrlTransform = (url: string, key: string, node: Element) => string;
@@ -160,10 +165,22 @@ export function createMarkdownRenderer({
 }: MarkdownRendererOptions) {
   const keyPrefix = `${nextRendererId++}\u0000`;
   // The last committed streamed parse. Some syntax spans blocks, so a reply that has it is parsed
-  // whole on each streamed update; nodes that keep their identity let React skip everything already on screen.
+  // whole on each streamed update; FastMD's incremental session patches only changed blocks when
+  // possible, and `reuseNodes` preserves identity on fallback parses.
   let last:
     | { readonly text: string; readonly offset: number; readonly entry: Rendered }
     | undefined;
+  let stream: { readonly offset: number; readonly hast: FastMdStreamHast } | undefined;
+
+  const closeStream = () => {
+    stream?.hast.free();
+    stream = undefined;
+  };
+
+  const finalizeBlock = (offset: number) => (blockRoot: Root, fullText: string) => {
+    if (markdown.speechOffsets) addSpeechOffsets(blockRoot, offset);
+    transformMarkdownUrls(blockRoot, urlTransform, fullText);
+  };
 
   const parse = (text: string, offset = 0): Rendered => {
     // Read Aloud addresses the entire reply, even when this tree covers just one block.
@@ -178,12 +195,38 @@ export function createMarkdownRenderer({
     if (last !== undefined && last.offset === offset && last.text === text) {
       return last.entry;
     }
+    const isStreamAppend =
+      last !== undefined &&
+      last.offset === offset &&
+      text.length > last.text.length &&
+      text.startsWith(last.text);
+    if (isStreamAppend) {
+      if (stream === undefined || stream.offset !== offset) {
+        closeStream();
+        const hast = createFastMdStreamHast(markdown, finalizeBlock(offset));
+        if (hast) {
+          stream = { offset, hast };
+          // Seed with the prior prefix so only the newly-appended delta needs re-rendering on next chunks.
+          if (hast.push(last!.text) === null) closeStream();
+        }
+      }
+      if (stream !== undefined) {
+        const streamedTree = stream.hast.push(text);
+        if (streamedTree !== null) {
+          recordedLinkTrees.set(streamedTree, { text, revision: 0 });
+          return { key, tree: streamedTree };
+        }
+        closeStream();
+      }
+    } else if (stream !== undefined) {
+      closeStream();
+    }
     const tree = wordsHast(text, markdown);
     if (markdown.speechOffsets) addSpeechOffsets(tree, offset);
     transformMarkdownUrls(tree, urlTransform, text);
     recordedLinkTrees.set(tree, { text, revision: 0 });
-    if (last !== undefined && last.offset === offset && text.startsWith(last.text)) {
-      reuseNodes(last.entry.tree, tree);
+    if (isStreamAppend) {
+      reuseNodes(last!.entry.tree, tree);
     }
     return { key, tree };
   };
@@ -208,7 +251,10 @@ export function createMarkdownRenderer({
       last = { text, offset, entry };
     },
     release(entry: Rendered) {
-      if (last?.entry === entry) last = undefined;
+      if (last?.entry === entry) {
+        last = undefined;
+        closeStream();
+      }
     },
   };
 }

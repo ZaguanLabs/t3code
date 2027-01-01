@@ -1,0 +1,24 @@
+[package]
+name = "fastmd-wasm"
+description = "Zero-copy FMD1 linear-memory WebAssembly core for fastmd (slim and full variants)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Default is full (highlight + math); build with `--no-default-features` for slim bundle!
+default = ["highlight", "math"]
+highlight = ["fastmd-html/highlight", "dep:fastmd-highlight"]
+math = ["fastmd-html/math"]
+
+[dependencies]
+fastmd-core = { workspace = true }
+fastmd-html = { workspace = true }
+fastmd-wire = { workspace = true }
+fastmd-highlight = { workspace = true, optional = true, features = ["langs-all"] }

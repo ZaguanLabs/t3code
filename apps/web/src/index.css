@@ -553,19 +553,27 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   );
 }
 
-/* Formulas take the find tint whole; a text highlight through their SVG hides glyphs. */
+/* Formulas take the find tint whole; a text highlight through their SVG/MathML hides glyphs. */
 [data-thread-find-highlights] [data-markdown-math="inline"][data-thread-find-match="match"],
-[data-thread-find-highlights] [data-markdown-math="display"][data-thread-find-match="match"] > svg,
+[data-thread-find-highlights]
+  [data-markdown-math="display"][data-thread-find-match="match"]
+  > :is(svg, math),
 [data-file-find-highlights] [data-markdown-math="inline"][data-file-find-match="match"],
-[data-file-find-highlights] [data-markdown-math="display"][data-file-find-match="match"] > svg {
+[data-file-find-highlights]
+  [data-markdown-math="display"][data-file-find-match="match"]
+  > :is(svg, math) {
   color: var(--app-theme-search-match-foreground, var(--find-match-foreground));
   background-color: var(--app-theme-search-match-background, var(--find-match-background));
 }
 
 [data-thread-find-highlights] [data-markdown-math="inline"][data-thread-find-match="active"],
-[data-thread-find-highlights] [data-markdown-math="display"][data-thread-find-match="active"] > svg,
+[data-thread-find-highlights]
+  [data-markdown-math="display"][data-thread-find-match="active"]
+  > :is(svg, math),
 [data-file-find-highlights] [data-markdown-math="inline"][data-file-find-match="active"],
-[data-file-find-highlights] [data-markdown-math="display"][data-file-find-match="active"] > svg {
+[data-file-find-highlights]
+  [data-markdown-math="display"][data-file-find-match="active"]
+  > :is(svg, math) {
   color: var(--app-theme-search-match-active-foreground, oklch(0.216164 0.028283 77.423));
   background-color: var(
     --app-theme-search-match-active-background,
@@ -2645,7 +2653,7 @@ code {
   font-style: normal;
 }
 
-.chat-markdown [data-markdown-math] > svg {
+.chat-markdown [data-markdown-math] > :is(svg, math) {
   font-size: 1.21em;
 }
 

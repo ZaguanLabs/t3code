@@ -1,8 +1,7 @@
 import type { Paragraph, PhrasingContent, Root, RootContent } from "mdast";
 import { remarkKeepWindowsPaths } from "./markdownWindowsPaths.ts";
-import { type PluggableList, type Processor, type Transformer, unified } from "unified";
-import remarkParse from "remark-parse";
-import remarkRehype from "remark-rehype";
+import { type PluggableList, type Processor, type Transformer } from "unified";
+import { decodeString } from "micromark-util-decode-string";
 import { find, html } from "property-information";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
@@ -10,6 +9,7 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
+import { fastmdChatHast, fastmdDecodeHtmlEntities } from "./fastmdHast.ts";
 import { remarkGithubAlerts } from "./markdownGithubAlerts.ts";
 import { remarkNormalizeListItemIndentation } from "./markdownListIndentation.ts";
 import { remarkKeepOrderedListNumbers } from "./markdownOrderedListNumbers.ts";
@@ -484,15 +484,6 @@ export function remarkAssistantInsights(this: Processor) {
   };
 }
 
-function createImageSourceProcessor() {
-  return unified()
-    .use(remarkParse)
-    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
-    .use(remarkRehype, { allowDangerousHtml: true })
-    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
-}
-let imageSourceProcessor: ReturnType<typeof createImageSourceProcessor> | undefined;
-
 interface ImageSourceNode {
   readonly type: string;
   readonly tagName?: string;
@@ -502,6 +493,7 @@ interface ImageSourceNode {
 
 /**
  * Collect the fallback and every theme variant so images are available to all viewers.
+ * Powered by FastMD (WASM) so server image extraction matches the web/desktop renderer.
  */
 export function chatMarkdownImageSources(markdown: string): Array<string> {
   // Every image starts as `![` or raw HTML; no plugin in this pipeline synthesizes one.
@@ -523,29 +515,17 @@ export function chatMarkdownImageSources(markdown: string): Array<string> {
     }
     node.children?.forEach(visit);
   };
-  const processor = (imageSourceProcessor ??= createImageSourceProcessor());
-  visit(processor.runSync(processor.parse(markdown)) as ImageSourceNode);
+  visit(fastmdChatHast(markdown) as unknown as ImageSourceNode);
   return sources;
 }
 
-function createLinkDestinationProcessor() {
-  return unified().use(remarkParse).use(remarkKeepWindowsPaths);
-}
-let linkDestinationProcessor: ReturnType<typeof createLinkDestinationProcessor> | undefined;
-
-// An angle destination cannot hold an unescaped `<` or `>`, or end on a lone backslash.
-const ANGLE_DESTINATION_CONTENT = /^(?:[^\\<>]|\\.)*$/;
-
 /** Reads a destination from `extractMarkdownLinkHrefs` as the renderer's parser does. */
 export function decodeMarkdownLinkEscapes(href: string): string {
-  // Only the parser knows character references, so destinations that may have one go through it.
-  if (href.includes("&")) {
-    // The extractor drops angle brackets, and only that form keeps an unmatched `)` in the path.
-    const destination = ANGLE_DESTINATION_CONTENT.test(href) ? `<${href}>` : href;
-    const processor = (linkDestinationProcessor ??= createLinkDestinationProcessor());
-    const paragraph = processor.parse(`[](${destination})`).children[0];
-    const link = paragraph?.type === "paragraph" ? paragraph.children[0] : undefined;
-    if (link?.type === "link") return link.url;
-  }
-  return isWindowsAbsolutePath(href) ? href : href.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+  const decoded = fastmdDecodeHtmlEntities(href);
+  return isWindowsAbsolutePath(decoded)
+    ? decoded
+    : href.replace(
+        /\\([!-/:-@[-`{-~])|&(?:#(?:[xX][\da-fA-F]+|\d+)|[a-zA-Z][a-zA-Z\d]*);/g,
+        (match, escaped: string | undefined) => escaped ?? decodeString(match),
+      );
 }

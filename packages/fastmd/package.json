@@ -1,0 +1,15 @@
+{
+  "name": "@t3tools/fastmd",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./core": "./src/core.ts",
+    "./wasm": "./src/wasm/fastmd.wasm.mjs",
+    "./wire": "./src/wire.ts",
+    "./dom": "./src/dom.ts"
+  },
+  "scripts": {
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "typecheck": "effect-tsgo tsrs --noEmit"
+  }
+}

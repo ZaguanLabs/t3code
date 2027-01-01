@@ -1,0 +1,17 @@
+[package]
+name = "fastmd-wire"
+description = "Zero-copy flat binary patch and IR wire protocol for fastmd FFI and WASM bindings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["std"]
+std = ["fastmd-core/std", "fastmd-html/std"]
+
+[dependencies]
+fastmd-core = { workspace = true }
+fastmd-html = { workspace = true }

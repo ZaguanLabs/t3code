@@ -1460,15 +1460,15 @@ importers:
       '@pierre/trees':
         specifier: 1.0.0
         version: 1.0.0(patch_hash=0c01b47b4b1c43f5e2b22b87bc709cf1c84794ff5739a159c87d7857f1644ce8)(@pierre/theme@2.0.0)(@shikijs/themes@4.6.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(shiki@4.6.0)
-      '@pierre/words':
-        specifier: file:deps/pierre-words-0.2.2-t3.9-5c6a57ed.tgz
-        version: file:apps/web/deps/pierre-words-0.2.2-t3.9-5c6a57ed.tgz(@pierre/highlights@0.5.1)(react@19.3.0)
       '@t3tools/client-runtime':
         specifier: workspace:*
         version: link:../../packages/client-runtime
       '@t3tools/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@t3tools/fastmd':
+        specifier: workspace:*
+        version: link:../../packages/fastmd
       '@t3tools/provider-core':
         specifier: workspace:*
         version: link:../../packages/provider-core
@@ -2093,6 +2093,8 @@ importers:
         specifier: 1.12.0
         version: 1.12.0(@astrojs/compiler-rs@0.5.1)(@types/node@24.12.4)(@vitest/browser-playwright@5.1.2)(@vitest/ui@5.1.2)(@volar/typescript@2.4.28(typescript@6.0.3))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.1.0(@noble/hashes@1.8.0))(playwright@1.64.1)(terser@5.48.0)(typescript@6.0.3)(yaml@2.9.0)
 
+  packages/fastmd: {}
+
   packages/issue-tracker-jira:
     dependencies:
       '@t3tools/contracts':
@@ -2605,6 +2607,9 @@ importers:
       '@t3tools/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@t3tools/fastmd':
+        specifier: workspace:*
+        version: link:../fastmd
       culori:
         specifier: 'catalog:'
         version: 4.0.2
@@ -7770,18 +7775,6 @@ packages:
       react:
         optional: true
       react-dom:
-        optional: true
-
-  '@pierre/words@file:apps/web/deps/pierre-words-0.2.2-t3.9-5c6a57ed.tgz':
-    resolution: {integrity: sha512-CpmYlnqDMysF1lJXiwA8liyTVxIl+SYBjAbmQiLTGSIeuMR1bWwS9B8CyzV6DfBB8F+T3ccZQa+Axw8Ilfgntg==, tarball: file:apps/web/deps/pierre-words-0.2.2-t3.9-5c6a57ed.tgz}
-    version: 0.2.2-t3.9
-    peerDependencies:
-      '@pierre/highlights': '>=0.5.1'
-      react: ^18.3.1 || ^19.0.0
-    peerDependenciesMeta:
-      '@pierre/highlights':
-        optional: true
-      react:
         optional: true
 
   '@pinojs/redact@0.4.0':
@@ -20373,11 +20366,6 @@ snapshots:
       - '@pierre/theme'
       - '@shikijs/themes'
       - shiki
-
-  '@pierre/words@file:apps/web/deps/pierre-words-0.2.2-t3.9-5c6a57ed.tgz(@pierre/highlights@0.5.1)(react@19.3.0)':
-    optionalDependencies:
-      '@pierre/highlights': 0.5.1
-      react: 19.3.0
 
   '@pinojs/redact@0.4.0': {}
 

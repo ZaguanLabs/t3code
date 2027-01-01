@@ -1,0 +1,19 @@
+[package]
+name = "fastmd-term"
+description = "Dual-mode incremental TUI styled-line buffer and streaming ANSI renderer for fastmd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["highlight", "math"]
+highlight = ["dep:fastmd-highlight"]
+math = ["dep:fastmd-math"]
+
+[dependencies]
+fastmd-core = { workspace = true, features = ["std"] }
+fastmd-highlight = { workspace = true, optional = true, features = ["std", "langs-all"] }
+fastmd-math = { workspace = true, optional = true, features = ["std"] }
