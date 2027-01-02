@@ -85,6 +85,7 @@ type HpqlColumnKind = "i64" | "f64" | "bytes" | "bool" | "str";
 
 export const mapSqliteTypeToHpql = (rawType: string): HpqlColumnKind => {
   const upper = rawType.trim().toUpperCase();
+  if (upper === "ENUM" || upper.startsWith("ENUM(")) return "str";
   if (upper === "BOOL" || upper === "BOOLEAN") return "bool";
   if (upper.includes("INT") || upper === "I64" || upper === "I32" || upper === "I16") return "i64";
   if (upper.includes("REAL") || upper.includes("FLOA") || upper.includes("DOUB") || upper === "F64")
