@@ -278,8 +278,9 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
           },
         ],
       });
-      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{}'
-        WHERE run_id = ${finishedRunId}`;
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        WHERE run_id = ${finishedRunId}
+        SET payload_json = '{}'`;
 
       const recorded = yield* orchestrator.dispatch({
         type: "delegated_task.remote.request",

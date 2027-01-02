@@ -4,7 +4,7 @@ import {
   threadIssueKeysEqual,
   type ThreadIssueKey,
 } from "@t3tools/contracts/issue";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -24,35 +24,35 @@ export const listLinkedIssueThreads = Effect.fn("listLinkedIssueThreads")(
       projectId: string;
       title: string;
       archivedAt: string | null;
-      settled: number;
+      settled: boolean | number;
       tracker: ThreadIssueKey["tracker"];
       host: string;
       scope: string;
       key: string;
     }>`
-      SELECT t.thread_id AS id, t.project_id AS "projectId", t.title,
-        t.archived_at AS "archivedAt",
+      GET orchestration_v2_projection_threads AS t
+      JOIN json_each(t.payload_json, '$.issues') AS link
+      WHERE t.deleted_at IS NULL
+        AND (CASE WHEN json_valid(t.payload_json) = 1
+             THEN json_type(t.payload_json, '$.issues[0]')
+             END) IS NOT NULL
+        -- lower() folds ASCII only; non-ASCII keys pass through to threadIssueKeysEqual.
+        AND CASE WHEN ${hasNonAscii ? 1 : 0} = 1
+            OR lower(json_extract(link.value, '$.key')) = ${trimmedKey.toLowerCase()}
+          THEN json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+          ELSE false
+        END
+      ORDER BY t.updated_at DESC, t.thread_id ASC
+      SELECT t.thread_id AS id, t.project_id AS projectId, t.title,
+        t.archived_at AS archivedAt,
         (json_extract(t.payload_json, '$.settledAt') IS NOT NULL
           OR json_extract(t.payload_json, '$.settledOverride') IS 'settled') AS settled,
         json_extract(link.value, '$.tracker') AS tracker,
         json_extract(link.value, '$.host') AS host,
         json_extract(link.value, '$.scope') AS scope,
         json_extract(link.value, '$.key') AS key,
-        t.updated_at AS "updatedAt"
-      FROM orchestration_v2_projection_threads AS t
-      JOIN json_each(t.payload_json, '$.issues') AS link
-      WHERE t.deleted_at IS NULL
-        AND (CASE WHEN json_valid(t.payload_json)
-             THEN json_type(t.payload_json, '$.issues[0]')
-             END) IS NOT NULL
-        -- SQLite's lower() folds ASCII only; non-ASCII keys pass through to threadIssueKeysEqual.
-        AND CASE WHEN ${hasNonAscii ? 1 : 0} = 1
-            OR lower(json_extract(link.value, '$.key')) = ${trimmedKey.toLowerCase()}
-          THEN json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
-          ELSE 0
-        END
-      ORDER BY "updatedAt" DESC, id ASC
-    `.pipe(NodeSqliteClient.readOnly);
+        t.updated_at AS updatedAt
+    `.pipe(NodeHpqlClient.readOnly);
     // A thread can hold the same issue under two letter cases from before keys were canonical.
     const matching = new Map(
       rows.filter((row) => threadIssueKeysEqual(row, key)).map((row) => [row.id, row]),
@@ -62,7 +62,7 @@ export const listLinkedIssueThreads = Effect.fn("listLinkedIssueThreads")(
       projectId,
       title,
       archivedAt,
-      settled: settled === 1,
+      settled: Boolean(settled),
     }));
     return yield* decodeLinkedThreads({ threads });
   },

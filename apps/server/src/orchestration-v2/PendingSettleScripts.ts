@@ -46,9 +46,9 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   // Loaded while the server builds, so storage cleanup sees these before its first sweep.
   const rows = yield* sql<{ readonly threadId: string; readonly settledAt: string }>`
-    SELECT thread_id AS "threadId", settled_at AS "settledAt"
-    FROM pending_settle_scripts
+    GET pending_settle_scripts SCAN
     ORDER BY settled_at
+    SELECT thread_id AS threadId, settled_at AS settledAt
   `.pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("reading unstarted settle scripts failed", { cause }).pipe(Effect.as([])),
@@ -83,7 +83,9 @@ const make = Effect.gen(function* () {
     enqueue: Effect.fn("PendingSettleScripts.enqueue")(function* (threadId, settledAt) {
       const iso = DateTime.formatIso(settledAt);
       const rows = yield* sql`
-        SELECT 1 FROM pending_settle_scripts WHERE thread_id = ${threadId} AND settled_at = ${iso}
+        GET pending_settle_scripts
+        WHERE thread_id = ${threadId} AND settled_at = ${iso}
+        SELECT 1
       `;
       if (rows.length === 0) return false;
       queued.set(threadId, iso);
@@ -93,7 +95,7 @@ const make = Effect.gen(function* () {
     settle: Effect.fn("PendingSettleScripts.settle")(function* (threadId, settledAt) {
       const iso = DateTime.formatIso(settledAt);
       yield* sql`
-        DELETE FROM pending_settle_scripts
+        DELETE pending_settle_scripts
         WHERE thread_id = ${threadId} AND settled_at = ${iso}
       `.pipe(
         Effect.retry({ times: 2 }),
@@ -107,7 +109,9 @@ const make = Effect.gen(function* () {
       );
     }),
     isPersisted: Effect.fn("PendingSettleScripts.isPersisted")(function* (threadId) {
-      const rows = yield* sql`SELECT 1 FROM pending_settle_scripts WHERE thread_id = ${threadId}`;
+      const rows = yield* sql`
+        GET pending_settle_scripts WHERE thread_id = ${threadId} SELECT 1
+      `;
       return rows.length > 0;
     }),
   });

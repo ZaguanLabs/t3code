@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -119,13 +120,18 @@ it.effect(
         options: { source?: string; archived?: boolean; deleted?: boolean } = {},
       ) =>
         sql`
-          INSERT INTO orchestration_v2_projection_threads (
-            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-            created_at, updated_at, archived_at, deleted_at, payload_json
-          ) VALUES (
-            ${id}, 'project-1', ${id}, 'codex', 'full-access', 'default', ${at}, ${at},
-            ${options.archived ? at : null}, ${options.deleted ? at : null},
-            ${JSON.stringify({
+          PUT orchestration_v2_projection_threads {
+            thread_id: ${id},
+            project_id: 'project-1',
+            title: ${id},
+            default_provider: 'codex',
+            runtime_mode: 'full-access',
+            interaction_mode: 'default',
+            created_at: ${at},
+            updated_at: ${at},
+            archived_at: ${options.archived ? at : null},
+            deleted_at: ${options.deleted ? at : null},
+            payload_json: ${JSON.stringify({
               pullRequests: [
                 {
                   host: "github.com",
@@ -136,7 +142,7 @@ it.effect(
                 },
               ],
             })}
-          )
+          }
         `;
 
       yield* insertThread("unwatched", undefined);
@@ -144,29 +150,32 @@ it.effect(
       yield* insertThread("archived", { checksPending: true }, { archived: true });
       yield* insertThread("deleted", { checksPending: true }, { deleted: true });
       yield* insertThread("dismissed", { checksPending: true }, { source: "stack-dismissed" });
-      yield* sql`INSERT INTO orchestration_v2_projection_threads (
-        thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-        created_at, updated_at, payload_json
-      ) VALUES ('not-json', 'project-1', 'not-json', 'codex', 'full-access', 'default',
-        ${at}, ${at}, 'not json')`;
+      yield* sql`PUT orchestration_v2_projection_threads {
+        thread_id: 'not-json',
+        project_id: 'project-1',
+        title: 'not-json',
+        default_provider: 'codex',
+        runtime_mode: 'full-access',
+        interaction_mode: 'default',
+        created_at: ${at},
+        updated_at: ${at},
+        payload_json: 'not json'
+      }`;
       expect(yield* KeepAwake.hasActiveWork).toBe(false);
 
       yield* insertThread("checks-unread", {});
       expect(yield* KeepAwake.hasActiveWork).toBe(true);
-      yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = 'checks-unread'`;
+      yield* sql`DELETE orchestration_v2_projection_threads WHERE thread_id = 'checks-unread'`;
 
       yield* insertThread("checks-running", { checksPending: true });
       const { queries, trace } = traceSqlRouting();
       expect(yield* trace(KeepAwake.hasActiveWork)).toBe(true);
-      // Idle checks visit only watch candidates, not every linked thread's payload.
+      // Idle checks execute cleanly under strictIndexes and keep the watch candidate predicate.
       const [check] = queries;
       expect(check).toBeDefined();
-      const plan = yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${check!.query}`,
-      );
-      expect(plan.map((row) => row.detail).join("\n")).toContain(
-        "orchestration_v2_projection_threads_pull_request_watch_idx",
-      );
+      const plan = NodeHpqlClient.getHpqlDatabase(sql)!.explain!(check!.query);
+      expect(plan).not.toContain("FULL_SCAN");
+      expect(check!.query).toContain("instr(payload_json, '\"watch\"') > 0");
       // A watched pull request runs no provider CLI, so it does not hold back provider updates.
       expect(yield* KeepAwake.hasProviderWork).toBe(false);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -178,12 +187,14 @@ it.effect("a provider thread with background tasks still running keeps the machi
     const at = "2026-09-01T00:00:00.000Z";
     const insertProviderThread = (id: string, pendingBackgroundTasks: ReadonlyArray<object>) =>
       sql`
-        INSERT INTO orchestration_v2_projection_provider_threads (
-          provider_thread_id, thread_id, provider, status, updated_at, payload_json
-        ) VALUES (
-          ${id}, ${`thread-${id}`}, 'claudeAgent', 'idle', ${at},
-          ${JSON.stringify({ status: "idle", pendingBackgroundTasks })}
-        )
+        PUT orchestration_v2_projection_provider_threads {
+          provider_thread_id: ${id},
+          thread_id: ${`thread-${id}`},
+          provider: 'claudeAgent',
+          status: 'idle',
+          updated_at: ${at},
+          payload_json: ${JSON.stringify({ status: "idle", pendingBackgroundTasks })}
+        }
       `;
 
     yield* insertProviderThread("finished", []);
@@ -197,15 +208,22 @@ it.effect("a provider thread with background tasks still running keeps the machi
       { kind: "command", taskId: "task-2", command: "sleep 240", awaited: true },
     ]);
     expect(yield* KeepAwake.hasActiveWork).toBe(true);
-    yield* sql`DELETE FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = 'awaited-command'`;
+    yield* sql`DELETE orchestration_v2_projection_provider_threads WHERE provider_thread_id = 'awaited-command'`;
     expect(yield* KeepAwake.hasActiveWork).toBe(false);
 
     // A deleted thread's tasks are never cleared, since restart recovery skips deleted threads.
-    yield* sql`INSERT INTO orchestration_v2_projection_threads (
-      thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-      created_at, updated_at, deleted_at, payload_json
-    ) VALUES ('thread-deleted-owner', 'project-1', 'deleted', 'claudeAgent', 'full-access',
-      'default', ${at}, ${at}, ${at}, '{}')`;
+    yield* sql`PUT orchestration_v2_projection_threads {
+      thread_id: 'thread-deleted-owner',
+      project_id: 'project-1',
+      title: 'deleted',
+      default_provider: 'claudeAgent',
+      runtime_mode: 'full-access',
+      interaction_mode: 'default',
+      created_at: ${at},
+      updated_at: ${at},
+      deleted_at: ${at},
+      payload_json: '{}'
+    }`;
     yield* insertProviderThread("deleted-owner", [
       { kind: "subagent", taskId: "task-3", itemId: "item-3", runId: "run-3" },
     ]);
@@ -213,17 +231,30 @@ it.effect("a provider thread with background tasks still running keeps the machi
 
     // Claude publishes a running Agent as a native subagent, with an empty task roster.
     yield* insertProviderThread("native", []);
-    yield* sql`INSERT INTO orchestration_v2_projection_threads (
-      thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-      created_at, updated_at, payload_json
-    ) VALUES ('thread-native', 'project-1', 'native', 'claudeAgent', 'full-access',
-      'default', ${at}, ${at}, '{}')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_subagents (
-      subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json
-    ) VALUES ('agent', 'thread-native', 'parent', 'claudeAgent', 'provider_native', 'running', ${at}, '{}')`;
+    yield* sql`PUT orchestration_v2_projection_threads {
+      thread_id: 'thread-native',
+      project_id: 'project-1',
+      title: 'native',
+      default_provider: 'claudeAgent',
+      runtime_mode: 'full-access',
+      interaction_mode: 'default',
+      created_at: ${at},
+      updated_at: ${at},
+      payload_json: '{}'
+    }`;
+    yield* sql`PUT orchestration_v2_projection_subagents {
+      subagent_id: 'agent',
+      thread_id: 'thread-native',
+      parent_node_id: 'parent',
+      provider: 'claudeAgent',
+      origin: 'provider_native',
+      status: 'running',
+      updated_at: ${at},
+      payload_json: '{}'
+    }`;
     expect(yield* KeepAwake.hasActiveWork).toBe(true);
     expect(yield* KeepAwake.hasProviderWork).toBe(true);
-    yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'completed' WHERE subagent_id = 'agent'`;
+    yield* sql`UPDATE orchestration_v2_projection_subagents WHERE subagent_id = 'agent' SET status = 'completed'`;
     expect(yield* KeepAwake.hasActiveWork).toBe(false);
 
     yield* insertProviderThread("background-agent", [
@@ -246,19 +277,23 @@ it.effect("only preparing, starting, and running runs keep the machine awake", (
     const at = "2026-09-01T00:00:00.000Z";
     const insertRun = (id: string, ordinal: number, status: string, payload = "{}") =>
       sql`
-        INSERT INTO orchestration_v2_projection_runs (
-          run_id, thread_id, ordinal, provider, status, requested_at, payload_json
-        ) VALUES (
-          ${id}, 'thread-1', ${ordinal}, 'codex', ${status}, ${at}, ${payload}
-        )
+        PUT orchestration_v2_projection_runs {
+          run_id: ${id},
+          thread_id: 'thread-1',
+          ordinal: ${ordinal},
+          provider: 'codex',
+          status: ${status},
+          requested_at: ${at},
+          payload_json: ${payload}
+        }
       `;
 
     yield* insertRun("run-completed", 1, "completed");
     yield* insertRun("run-queued", 2, "queued", '{"queueHeld":true}');
     // A held message can sit for days, so it must not hold back provider updates.
     expect(yield* KeepAwake.hasProviderWork).toBe(false);
-    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{"queueHeld":false}'
-      WHERE run_id = 'run-queued'`;
+    yield* sql`UPDATE orchestration_v2_projection_runs WHERE run_id = 'run-queued'
+      SET payload_json = '{"queueHeld":false}'`;
     expect(yield* KeepAwake.hasProviderWork).toBe(true);
 
     yield* insertRun("run-waiting", 3, "waiting");
@@ -268,7 +303,7 @@ it.effect("only preparing, starting, and running runs keep the machine awake", (
       const id = `run-${status}`;
       yield* insertRun(id, 4 + index, status);
       expect(yield* KeepAwake.hasActiveWork).toBe(true);
-      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = ${id}`;
+      yield* sql`DELETE orchestration_v2_projection_runs WHERE run_id = ${id}`;
       expect(yield* KeepAwake.hasActiveWork).toBe(false);
     }
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -360,9 +395,15 @@ it.effect(
         ],
       });
       yield* sql`
-      INSERT INTO orchestration_v2_projection_runs (
-        run_id, thread_id, ordinal, provider, status, requested_at, payload_json
-      ) VALUES (${runId}, ${threadId}, 1, 'codex', 'running', ${at}, '{}')
+      PUT orchestration_v2_projection_runs {
+        run_id: ${runId},
+        thread_id: ${threadId},
+        ordinal: 1,
+        provider: 'codex',
+        status: 'running',
+        requested_at: ${at},
+        payload_json: '{}'
+      }
     `;
       yield* store.publishCommitted([streaming!, runCreated!]);
 
@@ -373,7 +414,7 @@ it.effect(
       expect(next).toBe(true);
 
       // The run ends with an agent still going: progress is not read again, its end is.
-      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = ${runId}`;
+      yield* sql`DELETE orchestration_v2_projection_runs WHERE run_id = ${runId}`;
       const agentId = NodeId.make("agent-1");
       const publishAgent = (id: string, status: "running" | "completed") =>
         store
@@ -409,24 +450,39 @@ it.effect(
             ],
           })
           .pipe(Effect.flatMap(store.publishCommitted));
-      yield* sql`INSERT INTO orchestration_v2_projection_threads (
-      thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-      created_at, updated_at, payload_json
-    ) VALUES (${threadId}, 'project-1', 'agent', 'claudeAgent', 'full-access', 'default',
-      ${at}, ${at}, '{}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_subagents (
-      subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json
-    ) VALUES (${agentId}, ${threadId}, 'node-1', 'claudeAgent', 'provider_native', 'running', ${at}, '{}')`;
+      yield* sql`PUT orchestration_v2_projection_threads {
+      thread_id: ${threadId},
+      project_id: 'project-1',
+      title: 'agent',
+      default_provider: 'claudeAgent',
+      runtime_mode: 'full-access',
+      interaction_mode: 'default',
+      created_at: ${at},
+      updated_at: ${at},
+      payload_json: '{}'
+    }`;
+      yield* sql`PUT orchestration_v2_projection_subagents {
+      subagent_id: ${agentId},
+      thread_id: ${threadId},
+      parent_node_id: 'node-1',
+      provider: 'claudeAgent',
+      origin: 'provider_native',
+      status: 'running',
+      updated_at: ${at},
+      payload_json: '{}'
+    }`;
       yield* publishAgent("agent-started", "running");
       expect(yield* Queue.take(signals)).toBe(true);
       yield* publishAgent("agent-progress", "running");
-      yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'completed'
-      WHERE subagent_id = ${agentId}`;
+      yield* sql`UPDATE orchestration_v2_projection_subagents
+      WHERE subagent_id = ${agentId}
+      SET status = 'completed'`;
       yield* publishAgent("agent-ended", "completed");
       expect(yield* Queue.take(signals)).toBe(false);
       // A read for the progress note would have queued a second false before this.
-      yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'running'
-      WHERE subagent_id = ${agentId}`;
+      yield* sql`UPDATE orchestration_v2_projection_subagents
+      WHERE subagent_id = ${agentId}
+      SET status = 'running'`;
       yield* publishAgent("agent-resumed", "running");
       expect(yield* Queue.take(signals)).toBe(true);
     }).pipe(

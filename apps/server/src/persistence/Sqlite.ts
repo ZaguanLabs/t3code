@@ -4,30 +4,27 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as CliError from "effect/cli/CliError";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
-import {
-  BUILD_MIGRATION_HEAD,
-  checkMigrations,
-  checkDatabaseFile,
-  isDatabaseBusy,
-  runMigrations,
-} from "./Migrations.ts";
+import { BUILD_MIGRATION_HEAD, checkMigrations, runMigrations } from "./Migrations.ts";
 import { missingDatabaseError } from "./databaseMigrationHead.ts";
-import { initializeV2Database } from "./initializeV2Database.ts";
+import {
+  isLegacyHpqlDatabase,
+  migrateSqliteToHpql,
+  upgradeLegacyHpqlToPureHpql,
+} from "./migrateSqliteToHpql.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
 export const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
 
-export const SqliteClientLayer = Context.Reference<typeof NodeSqliteClient.layer>(
+export const SqliteClientLayer = Context.Reference<typeof NodeHpqlClient.layer>(
   "t3/persistence/Sqlite/SqliteClientLayer",
-  { defaultValue: () => NodeSqliteClient.layer },
+  { defaultValue: () => NodeHpqlClient.layer },
 );
 
 export class ServerOwnsDatabaseError extends Schema.TaggedError<ServerOwnsDatabaseError>()(
@@ -43,26 +40,11 @@ export class ServerOwnsDatabaseError extends Schema.TaggedError<ServerOwnsDataba
   }
 }
 
-// SQLITE_CORRUPT and SQLITE_NOTADB; node:sqlite reports extended codes whose low byte is the primary code.
-const DAMAGED_SQLITE_CODES = new Set([11, 26]);
-
-const causeHasSqliteCode = (error: unknown, matches: (code: number) => boolean): boolean => {
-  const seen = new Set<unknown>();
-  let cause = error;
-  while (Predicate.isObject(cause) && !seen.has(cause)) {
-    seen.add(cause);
-    if (typeof cause.errcode === "number" && matches(cause.errcode)) return true;
-    cause = cause.cause;
-  }
-  return false;
-};
-
 const isDamagedDatabase = (error: SqlError.SqlError): boolean =>
-  causeHasSqliteCode(error.cause, (code) => DAMAGED_SQLITE_CODES.has(code & 0xff));
+  NodeHpqlClient.isHpqlCorruptError(error);
 
-// SQLITE_CORRUPT_INDEX: an index lost the entry of a row that is being deleted. The row itself is intact.
-export const isMissingIndexEntry = (error: unknown): boolean =>
-  causeHasSqliteCode(error, (code) => code === 779);
+// Native HPQL uses immutable checksummed segments rather than SQLite B-tree indexes.
+export const isMissingIndexEntry = (_error: unknown): boolean => false;
 
 // Keeps the SqlError type so callers' error channels do not change; the original stays as the cause.
 const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
@@ -70,12 +52,11 @@ const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
     reason: new SqlError.UnknownError({
       cause,
       operation: "open",
-      message: `The T3 Code database at ${dbPath} is damaged or is not a SQLite database, so T3 Code cannot start. To recover, quit T3 Code, then move that file and any -wal and -shm files next to it out of the folder, or replace them with a backup. T3 Code creates a new database on the next start.`,
+      message: `The T3 Code HPQL database at ${dbPath} is damaged or unreadable, so T3 Code cannot start. To recover, quit T3 Code, then move that file out of the folder or replace it with a backup. T3 Code creates a new database on the next start.`,
     }),
   });
 
-// CLI commands open the server's database from another process; migrating behind its owner changes the schema it runs on.
-const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")(function* () {
+const runMigrationsAsOwner = Effect.fn("HpqlPersistence.runMigrationsAsOwner")(function* () {
   const { serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
   yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath).pipe(
     Effect.catchTags({
@@ -83,91 +64,38 @@ const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")
         Effect.fail(new ServerOwnsDatabaseError({ stateDir })),
     }),
   );
-  const sql = yield* SqlClient.SqlClient;
-  // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
-  const tables = yield* sql<{
-    readonly count: number;
-  }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
-  if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
-  yield* sql`PRAGMA journal_mode = WAL;`;
   yield* runMigrations();
 }, Effect.scoped);
 
-/**
- * The last database setup in this process: file check, open, pragmas and migrations. Full
- * telemetry reports it with the startup event.
- */
 export const lastSetup: { durationMs?: number; migrated?: boolean } = {};
-// Set when a database file starts to open, so the setup time includes the file check and the open.
 let openStartedAtMs: number | undefined;
 
-const makeLayerSetup = <E, R>(
-  migrate: Effect.Effect<unknown, E, R>,
-  options?: { readonly cli?: boolean },
-) =>
+const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const cli = options?.cli === true;
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
       const startedAtMs = openStartedAtMs ?? (yield* Clock.currentTimeMillis);
       openStartedAtMs = undefined;
-      // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
-      yield* sql`PRAGMA busy_timeout = 5000;`;
+      if (hpqlDb !== undefined && !hpqlDb.isReadOnly) {
+        hpqlDb.setDurability("normal");
+      }
       const { latest } = yield* checkMigrations();
-      yield* sql`PRAGMA foreign_keys = ON;`;
-      // FULL fsyncs every event commit; NORMAL syncs only at WAL checkpoints.
-      // App crashes lose nothing; OS crashes or power loss can roll back post-checkpoint commits without corruption.
-      yield* sql`PRAGMA synchronous = NORMAL;`;
-      if (cli) {
-        if (latest < BUILD_MIGRATION_HEAD) {
-          yield* sql`PRAGMA temp_store = FILE;`;
-          yield* migrate;
-        } else {
-          // A running server owns WAL checkpointing; avoid synchronous checkpoints on a large WAL.
-          yield* sql`PRAGMA wal_autocheckpoint = 0;`;
-        }
-        yield* sql`PRAGMA temp_store = MEMORY;`;
-      } else {
-        // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
-        const tables = yield* sql<{
-          readonly count: number;
-        }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
-        if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
-        yield* sql`PRAGMA journal_mode = WAL;`;
-        // macOS fsync misses drive caches; F_FULLFSYNC flushes them at checkpoints and is ignored elsewhere.
-        yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
-        // PASSIVE checkpoints retain peak WAL size until the last connection closes.
-        yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
-        if (latest < BUILD_MIGRATION_HEAD) {
-          // Index builds sort the entire history. Let SQLite spill to disk on the writer worker.
-          yield* sql`PRAGMA temp_store = FILE;`;
-          yield* migrate;
-        }
-        yield* sql`PRAGMA temp_store = MEMORY;`;
-        // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
-        // Connections cache stats; reload after deleting them.
-        const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
-        if (statTables.length > 0) {
-          yield* sql`DELETE FROM sqlite_stat1;`;
-          yield* sql`ANALYZE sqlite_schema;`;
-        }
+      if (latest < BUILD_MIGRATION_HEAD) {
+        yield* migrate;
       }
       lastSetup.durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAtMs);
       lastSetup.migrated = latest < BUILD_MIGRATION_HEAD;
-    }).pipe(Effect.withSpan("Sqlite.setup")),
+    }).pipe(Effect.withSpan("Hpql.setup")),
   );
 
 const layerSetup = makeLayerSetup(runMigrations());
 
-const makeLayerFromPath = <E, R>(
-  makeSetup: (dbPath: string) => Layer.Layer<never, E, R>,
-  options?: { readonly workers?: boolean },
-) =>
-  Effect.fn("makeSqlitePersistenceLive")(function* (dbPath: string) {
+const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<never, E, R>) =>
+  Effect.fn("makeHpqlPersistenceLive")(function* (dbPath: string) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const sqliteClientLayer = yield* SqliteClientLayer;
-    const workers = options?.workers ?? true;
+    const clientLayer = yield* SqliteClientLayer;
     openStartedAtMs = yield* Clock.currentTimeMillis;
     yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
 
@@ -184,26 +112,15 @@ const makeLayerFromPath = <E, R>(
     if (resolved === undefined) {
       const error = missingDatabaseError(dbPath);
       if (error) return yield* error;
-    } else if (yield* fs.exists(`${resolved}-wal`)) {
-      yield* checkDatabaseFile(dbPath, { sqliteClientLayer }).pipe(
-        // On contention the worker waits up to five seconds without blocking the event loop.
-        Effect.catchIf(isDatabaseBusy, () =>
-          checkDatabaseFile(dbPath, { writerWorker: true, sqliteClientLayer }),
-        ),
-        Effect.mapError(openError),
-      );
     }
     return Layer.provideMerge(
       makeSetup(dbPath),
-      sqliteClientLayer({
-        filename: dbPath,
-        ...(workers
-          ? {
-              readerWorker: true,
-              // A slow disk then delays writes instead of freezing every client.
-              writerWorker: true,
-            }
-          : {}),
+      clientLayer({
+        filename: resolved ?? dbPath,
+        dialect: "native",
+        strictIndexes: true,
+        readerWorker: true,
+        writerWorker: true,
         spanAttributes: {
           "db.name": path.basename(dbPath),
           "service.name": "t3code-server",
@@ -218,15 +135,75 @@ const makeLayerFromPath = <E, R>(
 
 export const layerFromPath = makeLayerFromPath(() => layerSetup);
 
-export const layerMemory = NodeSqliteClient.layerMemory(layerSetup);
+export const layerHpqlFromPath = layerFromPath;
+
+export const layerHpqlMemory = Layer.provideMerge(
+  layerSetup,
+  NodeHpqlClient.layer({ filename: ":memory:", dialect: "native", strictIndexes: true }),
+);
+
+export const layerMemory = layerHpqlMemory;
 
 const makeLayerConfig = <E, R>(
   fromPath: (dbPath: string) => Layer.Layer<SqlClient.SqlClient, E, R>,
+  options?: { readonly requireOwnershipForUpgrade?: boolean },
 ) =>
   Layer.unwrap(
     Effect.gen(function* () {
-      const { dbPath } = yield* ServerConfig.ServerConfig;
-      yield* initializeV2Database(dbPath);
+      const { dbPath, serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      if (!(yield* fs.exists(dbPath))) {
+        const dir = path.dirname(dbPath);
+        const v2Sqlite = path.join(dir, "statev2.sqlite");
+        const v1Sqlite = path.join(dir, "state.sqlite");
+        const sourceSqlite = (yield* fs.exists(v2Sqlite))
+          ? v2Sqlite
+          : (yield* fs.exists(v1Sqlite))
+            ? v1Sqlite
+            : undefined;
+        if (sourceSqlite !== undefined) {
+          const migrated = yield* migrateSqliteToHpql(sourceSqlite, dbPath);
+          if (migrated.migrated) {
+            yield* Effect.logInfo("Migrated legacy SQLite database to pure HPQL.", {
+              sourcePath: sourceSqlite,
+              destinationPath: dbPath,
+              tableCount: migrated.tableCount,
+              indexCount: migrated.indexCount,
+              triggerCount: migrated.triggerCount,
+              totalRows: migrated.totalRows,
+              sqliteBytes: migrated.sqliteBytes,
+              hpqlBytes: migrated.hpqlBytes,
+              durationMs: migrated.durationMs,
+            });
+          }
+        }
+      } else if (yield* isLegacyHpqlDatabase(dbPath).pipe(Effect.orElseSucceed(() => false))) {
+        const upgrade = Effect.gen(function* () {
+          if (options?.requireOwnershipForUpgrade === true) {
+            yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath).pipe(
+              Effect.catchTags({
+                ServerAlreadyRunningError: ({ stateDir }) =>
+                  Effect.fail(new ServerOwnsDatabaseError({ stateDir })),
+              }),
+            );
+          }
+          const upgraded = yield* upgradeLegacyHpqlToPureHpql(dbPath);
+          if (upgraded.migrated) {
+            yield* Effect.logInfo("Upgraded legacy SQLite-compat HPQL database to pure HPQL.", {
+              databasePath: dbPath,
+              tableCount: upgraded.tableCount,
+              indexCount: upgraded.indexCount,
+              triggerCount: upgraded.triggerCount,
+              totalRows: upgraded.totalRows,
+              legacyBytes: upgraded.sqliteBytes,
+              hpqlBytes: upgraded.hpqlBytes,
+              durationMs: upgraded.durationMs,
+            });
+          }
+        }).pipe(Effect.scoped);
+        yield* upgrade;
+      }
       return fromPath(dbPath);
     }),
   );
@@ -235,7 +212,6 @@ export const layerConfig = makeLayerConfig(layerFromPath);
 
 /** For CLI commands: pending migrations run only while no server owns the T3 home. */
 export const layerCliConfig = makeLayerConfig(
-  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner(), { cli: true }), {
-    workers: false,
-  }),
+  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),
+  { requireOwnershipForUpgrade: true },
 );

@@ -1841,10 +1841,18 @@ it.effect.each([
       ],
     });
     // Reading this run fails.
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-      VALUES ('obsolete-run', ${child.id}, 1, 'codex', 'completed', '1969-01-01T00:00:00.000Z',
-        '1969-01-01T00:00:00.000Z', '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_runs {
+        run_id: 'obsolete-run',
+        thread_id: ${child.id},
+        ordinal: 1,
+        provider: 'codex',
+        status: 'completed',
+        requested_at: '1969-01-01T00:00:00.000Z',
+        completed_at: '1969-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
 
     yield* threads.stopDelegatedTasks({
       threadId: parent.id,
@@ -1908,7 +1916,7 @@ it.effect("stopDelegatedTasks reads no finished child on its own", () =>
       let queries = 0;
       const tracer = Tracer.make({
         span(options) {
-          if (options.name === "sqlite") queries += 1;
+          if (options.name === "hpql") queries += 1;
           return new Tracer.NativeSpan(options);
         },
       });
@@ -2097,7 +2105,7 @@ it.effect(
             return yield* orchestrator.dispatch(command);
           }),
       });
-      yield* sql`DELETE FROM orchestration_events`;
+      yield* sql`DELETE orchestration_events SCAN WHERE true`;
 
       yield* threads.stopDelegatedTasks(stop);
       const { subagents } = yield* threads.getThreadRecords(stopHistoryId, ["subagents"]);
@@ -2251,8 +2259,11 @@ it.effect("a background wait does not read the provider threads of the thread's 
     });
 
     // Reading this provider thread fails.
-    yield* sql`UPDATE orchestration_v2_projection_provider_threads
-      SET payload_json = '{"obsolete":true}' WHERE provider_thread_id = ${childProviderThread.id}`;
+    yield* sql`
+      UPDATE orchestration_v2_projection_provider_threads
+      WHERE provider_thread_id = ${childProviderThread.id}
+      SET payload_json = '{"obsolete":true}'
+    `;
 
     const result = yield* threads.awaitBackgroundTasks({
       threadId,

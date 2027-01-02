@@ -9,7 +9,7 @@ import {
   ProjectTrackedFolders,
 } from "@t3tools/contracts/project";
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { isWindowsAbsolutePath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -127,102 +127,91 @@ export const make = Effect.gen(function* () {
       page: Schema.optional(ProjectPage),
     }),
     Result: ProjectDbRow,
-    execute: (request) => sql`
-      SELECT
-        project_id AS "projectId",
-        title,
-        has_custom_title AS "hasCustomTitle",
-        workspace_root AS "workspaceRoot",
-        default_model_selection_json AS "defaultModelSelection",
-        default_thread_env_mode AS "defaultThreadEnvMode",
-        auto_pull AS "autoPull",
-        favicon_path AS "faviconPath",
-        project_icon_json AS "projectIcon",
-        scripts_json AS "scripts",
-        tracked_folders_json AS "trackedFolders",
-        pinned_at AS "pinnedAt",
-        archived_at AS "archivedAt",
-        created_at AS "createdAt",
-        updated_at AS "updatedAt",
-        deleted_at AS "deletedAt"
-      FROM projection_projects
-      WHERE ${sql.and([
-        ...(request.includeDeleted ? [] : [sql`deleted_at IS NULL`]),
-        ...(request.projectId === undefined ? [] : [sql`project_id = ${request.projectId}`]),
-        ...(request.projectIds === undefined ? [] : [sql.in("project_id", request.projectIds)]),
-        ...(request.workspaceRoot === undefined
-          ? []
-          : [sql`workspace_root = ${request.workspaceRoot}`]),
-        ...(request.workspaceRoots === undefined
-          ? []
-          : [sql.in("workspace_root", request.workspaceRoots)]),
-      ])}
-      ORDER BY created_at ASC, project_id ASC
-      ${request.page === undefined ? sql`` : sql`LIMIT ${request.page.limit} OFFSET ${request.page.cursor}`}
-    `,
+    execute: (request) => {
+      const hasLeadingIndex =
+        request.projectId !== undefined ||
+        (request.projectIds !== undefined && request.projectIds.length > 0) ||
+        request.workspaceRoot !== undefined ||
+        (request.workspaceRoots !== undefined && request.workspaceRoots.length > 0);
+      return sql`
+        GET projection_projects ${hasLeadingIndex ? sql`` : sql`SCAN`}
+        WHERE ${sql.and([
+          ...(request.includeDeleted ? [] : [sql`deleted_at IS NULL`]),
+          ...(request.projectId === undefined ? [] : [sql`project_id = ${request.projectId}`]),
+          ...(request.projectIds === undefined ? [] : [sql.in("project_id", request.projectIds)]),
+          ...(request.workspaceRoot === undefined
+            ? []
+            : [sql`workspace_root = ${request.workspaceRoot}`]),
+          ...(request.workspaceRoots === undefined
+            ? []
+            : [sql.in("workspace_root", request.workspaceRoots)]),
+        ])}
+        ORDER BY created_at ASC, project_id ASC
+        ${request.page === undefined ? sql`` : sql`LIMIT ${request.page.limit} OFFSET ${request.page.cursor}`}
+        SELECT
+          project_id AS projectId,
+          title,
+          has_custom_title AS hasCustomTitle,
+          workspace_root AS workspaceRoot,
+          default_model_selection_json AS defaultModelSelection,
+          default_thread_env_mode AS defaultThreadEnvMode,
+          auto_pull AS autoPull,
+          favicon_path AS faviconPath,
+          project_icon_json AS projectIcon,
+          scripts_json AS scripts,
+          tracked_folders_json AS trackedFolders,
+          pinned_at AS pinnedAt,
+          archived_at AS archivedAt,
+          created_at AS createdAt,
+          updated_at AS updatedAt,
+          deleted_at AS deletedAt
+      `;
+    },
   });
 
   const upsertRow = (row: ProjectRow) =>
     encodeRow(row).pipe(
       Effect.flatMap(
         (encoded) => sql`
-          INSERT INTO projection_projects (
-            project_id,
-            title,
-            has_custom_title,
-            workspace_root,
-            default_model_selection_json,
-            default_thread_env_mode,
-            auto_pull,
-            favicon_path,
-            project_icon_json,
-            scripts_json,
-            tracked_folders_json,
-            pinned_at,
-            archived_at,
-            created_at,
-            updated_at,
-            deleted_at
-          )
-          VALUES (
-            ${encoded.projectId},
-            ${encoded.title},
-            ${encoded.hasCustomTitle},
-            ${encoded.workspaceRoot},
-            ${encoded.defaultModelSelection},
-            ${encoded.defaultThreadEnvMode},
-            ${encoded.autoPull},
-            ${encoded.faviconPath},
-            ${encoded.projectIcon},
-            ${encoded.scripts},
-            ${encoded.trackedFolders},
-            ${encoded.pinnedAt},
-            ${encoded.archivedAt},
-            ${encoded.createdAt},
-            ${encoded.updatedAt},
-            ${encoded.deletedAt}
-          )
-          ON CONFLICT (project_id)
-          DO UPDATE SET
-            title = CASE
-              WHEN projection_projects.has_custom_title = 1 AND excluded.has_custom_title = 0
+          PUT projection_projects {
+            project_id: ${encoded.projectId},
+            title: ${encoded.title},
+            has_custom_title: ${encoded.hasCustomTitle},
+            workspace_root: ${encoded.workspaceRoot},
+            default_model_selection_json: ${encoded.defaultModelSelection},
+            default_thread_env_mode: ${encoded.defaultThreadEnvMode},
+            auto_pull: ${encoded.autoPull},
+            favicon_path: ${encoded.faviconPath},
+            project_icon_json: ${encoded.projectIcon},
+            scripts_json: ${encoded.scripts},
+            tracked_folders_json: ${encoded.trackedFolders},
+            pinned_at: ${encoded.pinnedAt},
+            archived_at: ${encoded.archivedAt},
+            created_at: ${encoded.createdAt},
+            updated_at: ${encoded.updatedAt},
+            deleted_at: ${encoded.deletedAt}
+          }
+          ON CONFLICT (project_id) UPDATE {
+            title: CASE
+              WHEN projection_projects.has_custom_title = 1 AND VALUES(has_custom_title) = 0
                 THEN projection_projects.title
-              ELSE excluded.title
+              ELSE VALUES(title)
             END,
-            has_custom_title = MAX(projection_projects.has_custom_title, excluded.has_custom_title),
-            workspace_root = excluded.workspace_root,
-            default_model_selection_json = excluded.default_model_selection_json,
-            default_thread_env_mode = excluded.default_thread_env_mode,
-            auto_pull = excluded.auto_pull,
-            favicon_path = excluded.favicon_path,
-            project_icon_json = excluded.project_icon_json,
-            scripts_json = excluded.scripts_json,
-            tracked_folders_json = excluded.tracked_folders_json,
-            pinned_at = excluded.pinned_at,
-            archived_at = excluded.archived_at,
-            created_at = excluded.created_at,
-            updated_at = excluded.updated_at,
-            deleted_at = excluded.deleted_at
+            has_custom_title: MAX(projection_projects.has_custom_title, VALUES(has_custom_title)),
+            workspace_root: VALUES(workspace_root),
+            default_model_selection_json: VALUES(default_model_selection_json),
+            default_thread_env_mode: VALUES(default_thread_env_mode),
+            auto_pull: VALUES(auto_pull),
+            favicon_path: VALUES(favicon_path),
+            project_icon_json: VALUES(project_icon_json),
+            scripts_json: VALUES(scripts_json),
+            tracked_folders_json: VALUES(tracked_folders_json),
+            pinned_at: VALUES(pinned_at),
+            archived_at: VALUES(archived_at),
+            created_at: VALUES(created_at),
+            updated_at: VALUES(updated_at),
+            deleted_at: VALUES(deleted_at)
+          }
         `,
       ),
     );
@@ -234,7 +223,7 @@ export const make = Effect.gen(function* () {
 
   const get: ProjectStoreV2["Service"]["get"] = (projectId, options) =>
     selectRows({ projectId, includeDeleted: options?.includeDeleted === true }).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.map((rows) => Option.fromUndefinedOr(rows[0])),
       mapError("get"),
     );
@@ -245,7 +234,7 @@ export const make = Effect.gen(function* () {
       ...(options?.workspaceRoots === undefined ? {} : { workspaceRoots: options.workspaceRoots }),
       includeDeleted: options?.includeDeleted === true,
       page: options?.page,
-    }).pipe(NodeSqliteClient.readOnly, mapError("list"));
+    }).pipe(NodeHpqlClient.readOnly, mapError("list"));
 
   const findActiveByWorkspaceRoot: ProjectStoreV2["Service"]["findActiveByWorkspaceRoot"] = (
     workspaceRoot,
@@ -265,7 +254,7 @@ export const make = Effect.gen(function* () {
               ),
             ),
       ),
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.map(Option.fromUndefinedOr),
       mapError("findActiveByWorkspaceRoot"),
     );

@@ -742,4 +742,22 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       });
     }),
   );
+
+  it.effect("uses the native HPQL statev2.hpqldb dbPath regardless of legacy settings", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hpql-setting-" });
+      const stateDir = NodePath.join(baseDir, "userdata");
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const before = yield* deriveServerPaths(baseDir, undefined);
+      expect(NodePath.basename(before.dbPath)).toBe("statev2.hpqldb");
+
+      yield* fs.writeFileString(
+        NodePath.join(stateDir, "settings.json"),
+        JSON.stringify({ useHpqlStorage: false }),
+      );
+      const after = yield* deriveServerPaths(baseDir, undefined);
+      expect(NodePath.basename(after.dbPath)).toBe("statev2.hpqldb");
+    }),
+  );
 });

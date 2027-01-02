@@ -227,7 +227,7 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
       const other = yield* serveApart(descriptorOf("environment-other", "Other"));
       const relink = yield* b.auth.issuePairingCredential({ access: "auto", purpose: "peer-link" });
       yield* a.links.link({ url: b.url, pairingCode: relink.credential, access: "auto" });
-      yield* a.sql`UPDATE peer_environment_links SET urls_json = ${JSON.stringify([other.url])}`;
+      yield* a.sql`UPDATE peer_environment_links SCAN WHERE true SET urls_json = ${JSON.stringify([other.url])}`;
       expect(yield* a.links.unlink(box.environmentId)).toEqual({
         removed: true,
         endedThere: false,
@@ -376,13 +376,14 @@ const underName = (peer: ServedPeer, host: string) => peer.url.replace("127.0.0.
 
 /** One more link, listed under `label`, to an environment whose only address is `url`. */
 const linkAlso = (a: Effect.Success<ReturnType<typeof makeA>>, url: string, label: string) => a.sql`
-  INSERT INTO peer_environment_links (
+  PUT peer_environment_links (
     environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
     last_reached_at, last_error, fenced
   )
+  FROM GET peer_environment_links
+  WHERE environment_id = ${box.environmentId}
   SELECT ${`environment-${label}`}, secret_name, ${label}, ${JSON.stringify([url])}, access,
     linked_at, expires_at, last_reached_at, last_error, fenced
-  FROM peer_environment_links WHERE environment_id = ${box.environmentId}
 `;
 
 it.effect("reaches a peer saved under a host name while other peers' names do not resolve", () =>
@@ -407,7 +408,7 @@ it.effect("reaches a peer saved under a host name while other peers' names do no
       const pairing = yield* b.auth.issuePairingCredential();
       yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
       yield* a.sql`
-        UPDATE peer_environment_links SET urls_json = ${JSON.stringify([byHostName(b)])}
+        UPDATE peer_environment_links SCAN WHERE true SET urls_json = ${JSON.stringify([byHostName(b)])}
       `;
       // Eight more links, listed before Box, whose names the resolver does not answer.
       for (const [index, host] of slow.entries()) {
@@ -455,7 +456,7 @@ it.effect("reaches a peer by host name while unseen slow names are held and more
       yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
       // More names than may be looked up at once, all of them Box's. Its session uses the first.
       yield* a.sql`
-        UPDATE peer_environment_links
+        UPDATE peer_environment_links SCAN WHERE true
         SET urls_json = ${JSON.stringify([byHostName(b), ...aliases.map((host) => underName(b, host))])}
       `;
       for (const [index, host] of sleepers.entries()) {
@@ -569,7 +570,7 @@ it.effect("tells the agent to link again once the peer revokes the link or it ex
 
       // A link stored before links were marked: its session there is not a
       // link's, so the peer would not fence its work even though it can.
-      yield* a.sql`UPDATE peer_environment_links SET fenced = 0`;
+      yield* a.sql`UPDATE peer_environment_links SCAN WHERE true SET fenced = 0`;
       // Linking again is its only way back, as for an expired link.
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["expired"]);
       const legacy = yield* probe(a).pipe(Effect.flip);

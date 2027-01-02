@@ -7,7 +7,7 @@ import {
   type ProviderUsageScan,
   type UsageRecord,
 } from "@t3tools/provider-core/server/usage";
-import { readOnly } from "@t3tools/shared/nodeSqliteClient";
+import { readOnly } from "@t3tools/shared/nodeHpqlClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -50,30 +50,11 @@ const readRecordedTurns = Effect.fn("readRecordedTurns")(function* (input: {
   readonly instanceIds: ReadonlyArray<ProviderInstanceId>;
   readonly sinceMs: number;
 }) {
+  if (input.instanceIds.length === 0) return [];
   const sql = yield* SqlClient.SqlClient;
   const since = DateTime.formatIso(DateTime.makeUnsafe(Math.max(0, input.sinceMs)));
   const rows = yield* sql<TurnRow>`
-    SELECT
-      turn.thread_id AS "threadId",
-      attempt.attempt_id AS "attemptId",
-      COALESCE(
-        json_extract(attempt.payload_json, '$.nativeThreadId'),
-        json_extract(thread.payload_json, '$.nativeThreadRef.nativeId')
-      ) AS "sessionId",
-      turn.started_at AS "startedAt",
-      turn.completed_at AS "completedAt",
-      COALESCE(
-        json_extract(turn.payload_json, '$.model'),
-        json_extract(turn.payload_json, '$.turnTokenUsage.models[0]'),
-        json_extract(run.payload_json, '$.modelSelection.model')
-      ) AS "model",
-      json_extract(turn.payload_json, '$.turnTokenUsage.inputTokens') AS "inputTokens",
-      json_extract(turn.payload_json, '$.turnTokenUsage.cachedInputTokens') AS "cachedInputTokens",
-      json_extract(turn.payload_json, '$.turnTokenUsage.cacheCreationTokens')
-        AS "cacheCreationTokens",
-      json_extract(turn.payload_json, '$.turnTokenUsage.outputTokens') AS "outputTokens",
-      json_extract(turn.payload_json, '$.turnTokenUsage.reasoningTokens') AS "reasoningTokens"
-    FROM orchestration_v2_projection_provider_threads AS thread
+    GET orchestration_v2_projection_provider_threads AS thread
     JOIN orchestration_v2_projection_provider_turns AS turn
       ON turn.provider_thread_id = thread.provider_thread_id
     JOIN orchestration_v2_projection_run_attempts AS attempt
@@ -84,6 +65,26 @@ const readRecordedTurns = Effect.fn("readRecordedTurns")(function* (input: {
       AND thread.driver = ${input.driver}
       AND turn.completed_at >= ${since}
       AND json_extract(turn.payload_json, '$.turnTokenUsage') IS NOT NULL
+    SELECT
+      turn.thread_id AS threadId,
+      attempt.attempt_id AS attemptId,
+      COALESCE(
+        json_extract(attempt.payload_json, '$.nativeThreadId'),
+        json_extract(thread.payload_json, '$.nativeThreadRef.nativeId')
+      ) AS sessionId,
+      turn.started_at AS startedAt,
+      turn.completed_at AS completedAt,
+      COALESCE(
+        json_extract(turn.payload_json, '$.model'),
+        json_extract(turn.payload_json, '$.turnTokenUsage.models[0]'),
+        json_extract(run.payload_json, '$.modelSelection.model')
+      ) AS model,
+      json_extract(turn.payload_json, '$.turnTokenUsage.inputTokens') AS inputTokens,
+      json_extract(turn.payload_json, '$.turnTokenUsage.cachedInputTokens') AS cachedInputTokens,
+      json_extract(turn.payload_json, '$.turnTokenUsage.cacheCreationTokens')
+        AS cacheCreationTokens,
+      json_extract(turn.payload_json, '$.turnTokenUsage.outputTokens') AS outputTokens,
+      json_extract(turn.payload_json, '$.turnTokenUsage.reasoningTokens') AS reasoningTokens
   `.pipe(readOnly);
 
   // Deleting a thread removes its runs but keeps the event each attempt started with.
@@ -91,20 +92,20 @@ const readRecordedTurns = Effect.fn("readRecordedTurns")(function* (input: {
   const startedModels = new Map<string, string>();
   if (unnamed.length > 0) {
     const started = yield* sql<{ readonly attemptId: string; readonly model: string | null }>`
-      SELECT
-        json_extract(event.payload_json, '$.activeAttemptId') AS "attemptId",
-        json_extract(event.payload_json, '$.modelSelection.model') AS "model"
-      FROM json_each(${encodeIds([...new Set(unnamed.map((row) => row.threadId))])}) AS thread
-      CROSS JOIN orchestration_events AS event INDEXED BY orchestration_events_v2_run_updated_idx
+      GET json_each(${encodeIds([...new Set(unnamed.map((row) => row.threadId))])}) AS thread
+      INNER JOIN orchestration_events AS event
+        ON event.stream_id = thread.value
       WHERE event.aggregate_kind = 'thread'
-        AND event.stream_id = thread.value
         AND event.application_event_version = 2
         AND event.event_type = 'run.updated'
         AND json_extract(event.payload_json, '$.status') = 'running'
         AND json_extract(event.payload_json, '$.activeAttemptId') IN (
-          SELECT value FROM json_each(${encodeIds(unnamed.map((row) => row.attemptId))})
+          GET json_each(${encodeIds(unnamed.map((row) => row.attemptId))}) SELECT value
         )
       ORDER BY event.sequence
+      SELECT
+        json_extract(event.payload_json, '$.activeAttemptId') AS attemptId,
+        json_extract(event.payload_json, '$.modelSelection.model') AS model
     `.pipe(readOnly);
     for (const { attemptId, model } of started) {
       if (model !== null && !startedModels.has(attemptId)) startedModels.set(attemptId, model);

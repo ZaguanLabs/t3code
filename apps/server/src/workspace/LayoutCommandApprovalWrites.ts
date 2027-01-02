@@ -36,18 +36,23 @@ const make = Effect.gen(function* () {
     set: Effect.fn("LayoutCommandApprovalWrites.set")(function* ({ projectId, kind, command }) {
       if (command === null) {
         yield* sql`
-          DELETE FROM layout_command_approvals WHERE project_id = ${projectId} AND kind = ${kind}
+          DELETE layout_command_approvals WHERE project_id = ${projectId} AND kind = ${kind}
         `.pipe(Effect.mapError(failed));
         return;
       }
       const hash = yield* commandHash(digest, command);
       const approvedAt = DateTime.formatIso(yield* DateTime.now);
       yield* sql`
-        INSERT INTO layout_command_approvals (project_id, kind, command_hash, approved_at)
-        VALUES (${projectId}, ${kind}, ${hash}, ${approvedAt})
-        ON CONFLICT (project_id, kind) DO UPDATE SET
-          command_hash = excluded.command_hash,
-          approved_at = excluded.approved_at
+        PUT layout_command_approvals {
+          project_id: ${projectId},
+          kind: ${kind},
+          command_hash: ${hash},
+          approved_at: ${approvedAt}
+        }
+        ON CONFLICT (project_id, kind) UPDATE {
+          command_hash: VALUES(command_hash),
+          approved_at: VALUES(approved_at)
+        }
       `.pipe(Effect.mapError(failed));
     }),
   });

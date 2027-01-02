@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -26,9 +26,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
-import IssueTrackerBindingsMigration from "../persistence/Migrations/097_IssueTrackerBindings.ts";
-import IssueTrackerAdditionalScopesMigration from "../persistence/Migrations/103_IssueTrackerAdditionalScopes.ts";
-import IssueTrackerAccountsMigration from "../persistence/Migrations/109_IssueTrackerAccounts.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 
@@ -255,9 +253,7 @@ function makeService(input: {
       IssueTrackerBindings.IssueTrackerBindingsRepository,
       Effect.gen(function* () {
         if (!input.unreadableBindings) {
-          yield* IssueTrackerBindingsMigration;
-          yield* IssueTrackerAdditionalScopesMigration;
-          yield* IssueTrackerAccountsMigration;
+          yield* runMigrations();
         }
         const repo = yield* IssueTrackerBindings.IssueTrackerBindingsRepository;
         for (const [id, binding] of Object.entries(input.bindings ?? {})) {
@@ -271,7 +267,9 @@ function makeService(input: {
       }),
     ).pipe(
       Layer.provide(IssueTrackerBindings.layer),
-      Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+      Layer.provide(
+        NodeHpqlClient.layer({ filename: ":memory:", dialect: "native", strictIndexes: true }),
+      ),
     );
     const serviceLayer = IssueService.layer.pipe(
       Layer.provide(

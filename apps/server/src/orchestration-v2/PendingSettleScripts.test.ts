@@ -18,12 +18,14 @@ describe("PendingSettleScripts", () => {
       const threadId = ThreadId.make("dequeue-failed");
       const settledAt = DateTime.makeUnsafe("2026-01-02T00:00:00.000Z");
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`INSERT INTO pending_settle_scripts (thread_id, settled_at)
-        VALUES (${threadId}, ${DateTime.formatIso(settledAt)})`;
+      yield* sql`PUT pending_settle_scripts {
+        thread_id: ${threadId},
+        settled_at: ${DateTime.formatIso(settledAt)}
+      }`;
       const pending = yield* restart;
       yield* sql`
         CREATE TRIGGER reject_dequeue BEFORE DELETE ON pending_settle_scripts
-        BEGIN SELECT RAISE(ABORT, 'dequeue failed'); END
+        BEGIN GET json_each('[null]') SELECT RAISE(ABORT, 'dequeue failed'); END
       `;
       yield* pending.settle(threadId, settledAt);
       assert.isTrue(yield* pending.isPersisted(threadId));
@@ -47,9 +49,13 @@ describe("PendingSettleScripts", () => {
       const sql = yield* SqlClient.SqlClient;
       // The settlement's projection write queues it, as `thread.settled` does.
       const settle = (threadId: ThreadId, settledAt: DateTime.Utc) => sql`
-        INSERT INTO pending_settle_scripts (thread_id, settled_at)
-        VALUES (${threadId}, ${DateTime.formatIso(settledAt)})
-        ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at
+        PUT pending_settle_scripts {
+          thread_id: ${threadId},
+          settled_at: ${DateTime.formatIso(settledAt)}
+        }
+        ON CONFLICT (thread_id) UPDATE {
+          settled_at: VALUES(settled_at)
+        }
       `;
       const pending = yield* restart;
       for (const threadId of [queued, started, resettled]) {

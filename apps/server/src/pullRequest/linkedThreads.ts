@@ -17,7 +17,7 @@ import {
 import type { ThreadPullRequestKey } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -32,35 +32,35 @@ export const listLinkedPullRequestThreads = Effect.fn("listLinkedPullRequestThre
       projectId: string;
       title: string;
       archivedAt: string | null;
-      settled: number;
+      settled: boolean | number;
       host: string;
       repository: string;
       number: number;
       url: string;
     }>`
-      SELECT t.thread_id AS id, t.project_id AS "projectId", t.title,
-        t.archived_at AS "archivedAt",
-        (json_extract(t.payload_json, '$.settledAt') IS NOT NULL
-          OR json_extract(t.payload_json, '$.settledOverride') IS 'settled') AS settled,
-        json_extract(link.value, '$.host') AS host,
-        json_extract(link.value, '$.repository') AS repository,
-        json_extract(link.value, '$.number') AS number,
-        json_extract(link.value, '$.url') AS url,
-        t.updated_at AS "updatedAt"
-      FROM orchestration_v2_projection_threads AS t
+      GET orchestration_v2_projection_threads AS t
       JOIN json_each(t.payload_json, '$.pullRequests') AS link
       WHERE t.deleted_at IS NULL
-        AND (CASE WHEN json_valid(t.payload_json)
+        AND (CASE WHEN json_valid(t.payload_json) = 1
              THEN json_type(t.payload_json, '$.pullRequests[0]')
              END) IS NOT NULL
         AND CASE
           WHEN json_extract(link.value, '$.number') = ${key.number}
             AND json_extract(link.value, '$.source') != 'stack-dismissed'
           THEN json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
-          ELSE 0
+          ELSE false
         END
-      ORDER BY "updatedAt" DESC, id ASC
-    `.pipe(NodeSqliteClient.readOnly);
+      ORDER BY t.updated_at DESC, t.thread_id ASC
+      SELECT t.thread_id AS id, t.project_id AS projectId, t.title,
+        t.archived_at AS archivedAt,
+        (json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+          OR json_extract(t.payload_json, '$.settledOverride') IS 'settled') AS settled,
+        json_extract(link.value, '$.host') AS host,
+        json_extract(link.value, '$.repository') AS repository,
+        json_extract(link.value, '$.number') AS number,
+        json_extract(link.value, '$.url') AS url,
+        t.updated_at AS updatedAt
+    `.pipe(NodeHpqlClient.readOnly);
     // Links stored before a forge's key canonicalization widened can name one pull request twice.
     const matching = new Map(
       rows.filter((row) => threadPullRequestKeysEqual(row, key)).map((row) => [row.id, row]),
@@ -70,7 +70,7 @@ export const listLinkedPullRequestThreads = Effect.fn("listLinkedPullRequestThre
       projectId,
       title,
       archivedAt,
-      settled: settled === 1,
+      settled: Boolean(settled),
     }));
     return yield* decodeLinkedThreads({ threads });
   },

@@ -8644,5 +8644,17 @@
   "57dc123a383c3d0f": [["count"], " en curso"],
   "2489aef3d8315cca": "Muestra su solicitud en el chat del capitán",
   "883a983b7d95bde8": "Dirige este hilo",
-  "62231e7cc643ba4d": "Iniciar un hilo normal"
+  "62231e7cc643ba4d": "Iniciar un hilo normal",
+  "5250bf7b21eec1c0": "¿Cambiar a la base de datos HPQL?",
+  "6c3e5484eba0c7af": "Cambiar a HPQL",
+  "bcff11c396b1fc61": "Base de datos HPQL",
+  "0a95976b2e34f8cd": "hpql",
+  "33566e173fb07b6a": "Guarda hilos e historial en HPQL en lugar de SQLite. Los cambios se aplican en el próximo reinicio del servidor. Tu base de datos SQLite migra a HPQL, pero no hay migración de HPQL a SQLite si vuelves atrás.",
+  "747fc3e2b1736f98": "Activado. Tu base de datos SQLite migrará a HPQL en el próximo reinicio del servidor. No hay migración de HPQL a SQLite si vuelves atrás.",
+  "314b203ddcc9fd36": "Desactivado. Este servidor volverá a SQLite en el próximo reinicio. Los cambios hechos en HPQL no se migrarán de vuelta a SQLite.",
+  "7613c423fdd5a71d": "Activo en este servidor. Volver a SQLite no migra los cambios hechos en HPQL.",
+  "ecc9f2ae1ce90a62": "Tu base de datos SQLite migrará a HPQL en el próximo reinicio del servidor. No existe migración de HPQL a SQLite, así que si vuelves atrás más tarde, los cambios hechos en HPQL no se trasladarán a SQLite.",
+  "743265b5799331fb": "¿Volver a SQLite?",
+  "ea24fe29321dd77a": "Este servidor volverá a SQLite en el próximo reinicio. No existe migración de HPQL a SQLite, por lo que los cambios hechos en HPQL no se trasladarán de vuelta a SQLite.",
+  "2598d05125c00f06": "Cambiar a SQLite"
 }

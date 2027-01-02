@@ -543,6 +543,8 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`background compaction`,
             msg("Fold background updates"),
             msg("Delete old tool calls"),
+            msg("HPQL database"),
+            msg({ context: "settings search keyword" })`hpql`,
           ],
           open: openPage("Labs"),
         },

@@ -106,7 +106,7 @@ import {
 } from "@t3tools/shared/model";
 import { foldSearchText } from "@t3tools/shared/path";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { firstListedModel, replaceHiddenModel } from "@t3tools/shared/listedModels";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -4702,7 +4702,7 @@ const make = Effect.gen(function* () {
       yield* ProgressBuffer.flush(sql).pipe(Effect.mapError(listFailure));
       const { total, counted, decided, decodeShells } = yield* sql
         .withTransaction(readPage)
-        .pipe(NodeSqliteClient.readOnly, ProgressBuffer.capture(sql), Effect.mapError(listFailure));
+        .pipe(NodeHpqlClient.readOnly, ProgressBuffer.capture(sql), Effect.mapError(listFailure));
       const shells = new Map(
         [...decided, ...(yield* decodeShells.pipe(Effect.mapError(listFailure)))].map((shell) => [
           shell.id,

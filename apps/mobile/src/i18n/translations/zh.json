@@ -7695,5 +7695,17 @@
   "57dc123a383c3d0f": [["count"], " 个进行中"],
   "2489aef3d8315cca": "在队长的聊天中显示其请求",
   "883a983b7d95bde8": "负责此会话",
-  "62231e7cc643ba4d": "启动普通会话"
+  "62231e7cc643ba4d": "启动普通会话",
+  "5250bf7b21eec1c0": "切换到 HPQL 数据库？",
+  "6c3e5484eba0c7af": "切换到 HPQL",
+  "bcff11c396b1fc61": "HPQL 数据库",
+  "0a95976b2e34f8cd": "hpql",
+  "33566e173fb07b6a": "使用 HPQL 而非 SQLite 存储会话和历史记录。更改将在下次重启服务器时生效。你的 SQLite 数据库会迁移到 HPQL，但如果切回 SQLite，不支持从 HPQL 迁移回 SQLite。",
+  "747fc3e2b1736f98": "已启用。你的 SQLite 数据库将在下次重启服务器时迁移到 HPQL。如果切回 SQLite，不支持从 HPQL 迁移回 SQLite。",
+  "314b203ddcc9fd36": "已禁用。此服务器将在下次重启时切回 SQLite。在 HPQL 中所做的更改不会迁移回 SQLite。",
+  "7613c423fdd5a71d": "已在此服务器上启用。切回 SQLite 不会迁移在 HPQL 中所做的更改。",
+  "ecc9f2ae1ce90a62": "你的 SQLite 数据库将在下次重启服务器时迁移到 HPQL。不支持从 HPQL 迁移回 SQLite，因此如果以后切回，在 HPQL 中所做的更改不会移回 SQLite。",
+  "743265b5799331fb": "切回 SQLite？",
+  "ea24fe29321dd77a": "此服务器将在下次重启时切回 SQLite。不支持从 HPQL 迁移回 SQLite，因此在 HPQL 中所做的更改不会移回 SQLite。",
+  "2598d05125c00f06": "切换到 SQLite"
 }

@@ -568,20 +568,23 @@ const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
       updatedAt: now,
     });
     const insert = (version: number, unknown = false) => sql<{ sequence: number }>`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (
-          ${`replay:${version}`}, ${scope === "thread" ? "thread" : "project"},
-          ${scope === "thread" ? threadId : projectId}, ${version},
-          ${unknown ? "future.event" : scope === "thread" ? "provider-session.detached" : "project.meta-updated"},
-          ${now}, 'server', ${JSON.stringify(
-            scope === "thread"
-              ? { providerSessionId: "session:replay", detachedAt: now }
-              : { projectId, updatedAt: now },
-          )}, '{}', 2
-        ) RETURNING sequence
-      `;
+      PUT orchestration_events {
+        event_id: ${`replay:${version}`},
+        aggregate_kind: ${scope === "thread" ? "thread" : "project"},
+        stream_id: ${scope === "thread" ? threadId : projectId},
+        stream_version: ${version},
+        event_type: ${unknown ? "future.event" : scope === "thread" ? "provider-session.detached" : "project.meta-updated"},
+        occurred_at: ${now},
+        actor_kind: 'server',
+        payload_json: ${JSON.stringify(
+          scope === "thread"
+            ? { providerSessionId: "session:replay", detachedAt: now }
+            : { projectId, updatedAt: now },
+        )},
+        metadata_json: '{}',
+        application_event_version: 2
+      } RETURN sequence
+    `;
     const [before] = yield* insert(0);
     yield* insert(1, true);
     const [after] = yield* insert(2);
@@ -686,19 +689,24 @@ it.effect("coalesces streaming replay before synchronization and the live tail",
     const insert = (version: number, text: string, streaming: boolean) => sql<{
       sequence: number;
     }>`
-      INSERT INTO orchestration_events (
-        event_id, aggregate_kind, stream_id, stream_version, event_type,
-        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-      ) VALUES (
-        ${`streaming-replay:${version}`}, 'thread', ${threadId}, ${version}, 'message.updated',
-        ${now}, 'server', ${JSON.stringify(
+      PUT orchestration_events {
+        event_id: ${`streaming-replay:${version}`},
+        aggregate_kind: 'thread',
+        stream_id: ${threadId},
+        stream_version: ${version},
+        event_type: 'message.updated',
+        occurred_at: ${now},
+        actor_kind: 'server',
+        payload_json: ${JSON.stringify(
           makeMessage(threadId, MessageId.make("message:streaming-replay"), at, {
             creationSource: "web",
             text,
             streaming,
           }),
-        )}, '{}', 2
-      ) RETURNING sequence
+        )},
+        metadata_json: '{}',
+        application_event_version: 2
+      } RETURN sequence
     `;
     yield* insert(0, "H", true);
     yield* insert(1, "He", true);
@@ -746,19 +754,23 @@ it.effect("shell groups read distinct threads once and keep each event's own seq
     const now = "2026-10-27T00:00:00.000Z";
     const insert = (aggregateKind: "thread" | "project", streamId: string, version: number) =>
       sql<{ sequence: number }>`
-      INSERT INTO orchestration_events (
-        event_id, aggregate_kind, stream_id, stream_version, event_type,
-        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-      ) VALUES (
-        ${`shell-group:${streamId}:${version}`}, ${aggregateKind}, ${streamId}, ${version},
-        ${aggregateKind === "thread" ? "provider-session.detached" : "project.meta-updated"},
-        ${now}, 'server', ${JSON.stringify(
-          aggregateKind === "thread"
-            ? { providerSessionId: "session:shell-group", detachedAt: now }
-            : { projectId: streamId, updatedAt: now },
-        )}, '{}', 2
-      ) RETURNING sequence
-    `.pipe(Effect.map(([row]) => row!.sequence));
+        PUT orchestration_events {
+          event_id: ${`shell-group:${streamId}:${version}`},
+          aggregate_kind: ${aggregateKind},
+          stream_id: ${streamId},
+          stream_version: ${version},
+          event_type: ${aggregateKind === "thread" ? "provider-session.detached" : "project.meta-updated"},
+          occurred_at: ${now},
+          actor_kind: 'server',
+          payload_json: ${JSON.stringify(
+            aggregateKind === "thread"
+              ? { providerSessionId: "session:shell-group", detachedAt: now }
+              : { projectId: streamId, updatedAt: now },
+          )},
+          metadata_json: '{}',
+          application_event_version: 2
+        } RETURN sequence
+      `.pipe(Effect.map(([row]) => row!.sequence));
     const archivedDate = DateTime.makeUnsafe(now);
     const shell = (id: string, archivedAt: DateTime.Utc | null = null) =>
       makeTestThreadShell({ id: ThreadId.make(id), archivedAt });
@@ -927,24 +939,33 @@ it.effect(
       const insertProject = (sequence?: number) =>
         sequence === undefined
           ? sql<{ sequence: number }>`
-              INSERT INTO orchestration_events (
-                event_id, aggregate_kind, stream_id, stream_version, event_type,
-                occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-              ) VALUES (
-                ${`filtered-replay:project:${nextVersion}`}, 'project', ${projectId}, ${nextVersion++},
-                'project.meta-updated', ${now}, 'server',
-                ${JSON.stringify({ projectId, updatedAt: now })}, '{}', 2
-              ) RETURNING sequence
+              PUT orchestration_events {
+                event_id: ${`filtered-replay:project:${nextVersion}`},
+                aggregate_kind: 'project',
+                stream_id: ${projectId},
+                stream_version: ${nextVersion++},
+                event_type: 'project.meta-updated',
+                occurred_at: ${now},
+                actor_kind: 'server',
+                payload_json: ${JSON.stringify({ projectId, updatedAt: now })},
+                metadata_json: '{}',
+                application_event_version: 2
+              } RETURN sequence
             `.pipe(Effect.map(([row]) => row!.sequence))
           : sql<{ sequence: number }>`
-              INSERT INTO orchestration_events (
-                sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
-                occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-              ) VALUES (
-                ${sequence}, ${`filtered-replay:project:${nextVersion}`}, 'project', ${projectId}, ${nextVersion++},
-                'project.meta-updated', ${now}, 'server',
-                ${JSON.stringify({ projectId, updatedAt: now })}, '{}', 2
-              ) RETURNING sequence
+              PUT orchestration_events {
+                sequence: ${sequence},
+                event_id: ${`filtered-replay:project:${nextVersion}`},
+                aggregate_kind: 'project',
+                stream_id: ${projectId},
+                stream_version: ${nextVersion++},
+                event_type: 'project.meta-updated',
+                occurred_at: ${now},
+                actor_kind: 'server',
+                payload_json: ${JSON.stringify({ projectId, updatedAt: now })},
+                metadata_json: '{}',
+                application_event_version: 2
+              } RETURN sequence
             `.pipe(Effect.map(([row]) => row!.sequence));
       const insertFilteredSubagentMessages = (count: number) =>
         sql.withTransaction(
@@ -953,19 +974,24 @@ it.effect(
             for (let index = 0; index < count; index++) {
               const version = nextVersion++;
               const [row] = yield* sql<{ sequence: number }>`
-                INSERT INTO orchestration_events (
-                  event_id, aggregate_kind, stream_id, stream_version, event_type,
-                  occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-                ) VALUES (
-                  ${`filtered-replay:subagent:${version}`}, 'thread', ${subagentId}, ${version},
-                  'message.updated', ${now}, 'server', ${JSON.stringify(
+                PUT orchestration_events {
+                  event_id: ${`filtered-replay:subagent:${version}`},
+                  aggregate_kind: 'thread',
+                  stream_id: ${subagentId},
+                  stream_version: ${version},
+                  event_type: 'message.updated',
+                  occurred_at: ${now},
+                  actor_kind: 'server',
+                  payload_json: ${JSON.stringify(
                     makeMessage(subagentId, MessageId.make(`message:filtered:${version}`), at, {
                       creationSource: "web",
                       text: "delta",
                       streaming: true,
                     }),
-                  )}, '{}', 2
-                ) RETURNING sequence
+                  )},
+                  metadata_json: '{}',
+                  application_event_version: 2
+                } RETURN sequence
               `;
               last = row!.sequence;
             }
@@ -1244,14 +1270,18 @@ it.effect(
             const evictProjectId = ProjectId.make(`project:evict:${index}`);
             const version = nextVersion++;
             const [row] = yield* sql<{ sequence: number }>`
-              INSERT INTO orchestration_events (
-                event_id, aggregate_kind, stream_id, stream_version, event_type,
-                occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-              ) VALUES (
-                ${`filtered-replay:evict:${version}`}, 'project', ${evictProjectId}, 0,
-                'project.meta-updated', ${now}, 'server',
-                ${JSON.stringify({ projectId: evictProjectId, updatedAt: now })}, '{}', 2
-              ) RETURNING sequence
+              PUT orchestration_events {
+                event_id: ${`filtered-replay:evict:${version}`},
+                aggregate_kind: 'project',
+                stream_id: ${evictProjectId},
+                stream_version: 0,
+                event_type: 'project.meta-updated',
+                occurred_at: ${now},
+                actor_kind: 'server',
+                payload_json: ${JSON.stringify({ projectId: evictProjectId, updatedAt: now })},
+                metadata_json: '{}',
+                application_event_version: 2
+              } RETURN sequence
             `;
             last = row!.sequence;
           }
@@ -1320,13 +1350,15 @@ it.live.each(["events", "changes", "live", "live-compact-deltas"] as const)(
         const version = versions.get(threadId) ?? 0;
         versions.set(threadId, version + 1);
         return sql<{ sequence: number }>`
-          INSERT INTO orchestration_events (
-            event_id, aggregate_kind, stream_id, stream_version, event_type,
-            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-          ) VALUES (
-            ${`wake:${threadId}:${version}`}, 'thread', ${threadId}, ${version},
-            ${transcript ? "message.updated" : "provider-session.detached"}, ${now}, 'server',
-            ${JSON.stringify(
+          PUT orchestration_events {
+            event_id: ${`wake:${threadId}:${version}`},
+            aggregate_kind: 'thread',
+            stream_id: ${threadId},
+            stream_version: ${version},
+            event_type: ${transcript ? "message.updated" : "provider-session.detached"},
+            occurred_at: ${now},
+            actor_kind: 'server',
+            payload_json: ${JSON.stringify(
               transcript
                 ? makeMessage(threadId, MessageId.make(`message:wake:${version}`), at, {
                     creationSource: "web",
@@ -1334,13 +1366,15 @@ it.live.each(["events", "changes", "live", "live-compact-deltas"] as const)(
                     streaming: true,
                   })
                 : { providerSessionId: "session:wake", detachedAt: now },
-            )}, '{}', 2
-          ) RETURNING sequence
+            )},
+            metadata_json: '{}',
+            application_event_version: 2
+          } RETURN sequence
         `.pipe(Effect.map(([row]) => row!.sequence));
       };
       const latest = sql<{
         sequence: number;
-      }>`SELECT MAX(sequence) AS sequence FROM orchestration_events`.pipe(
+      }>`GET orchestration_events SELECT MAX(sequence) AS sequence`.pipe(
         Effect.map(([row]) => row!.sequence),
       );
       const publish = (afterSequence: number) =>
@@ -3084,22 +3118,29 @@ it.effect.each([
       const now = "2026-10-13T00:00:00.000Z";
       const threadId = ThreadId.make("thread:pruned");
       const insert = (version: number) => sql<{ sequence: number }>`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (
-          ${`pruned:${version}`}, 'thread', ${threadId}, ${version}, 'provider-session.detached',
-          ${now}, 'server', ${JSON.stringify({ providerSessionId: "session:pruned", detachedAt: now })},
-          '{}', 2
-        ) RETURNING sequence
+        PUT orchestration_events {
+          event_id: ${`pruned:${version}`},
+          aggregate_kind: 'thread',
+          stream_id: ${threadId},
+          stream_version: ${version},
+          event_type: 'provider-session.detached',
+          occurred_at: ${now},
+          actor_kind: 'server',
+          payload_json: ${JSON.stringify({ providerSessionId: "session:pruned", detachedAt: now })},
+          metadata_json: '{}',
+          application_event_version: 2
+        } RETURN sequence
       `;
       const [first] = yield* insert(0);
       const [second] = yield* insert(1);
       yield* insert(2);
       yield* sql`
-        INSERT INTO orchestration_v2_projection_metadata (
-          projection_name, schema_version, last_sequence, updated_at
-        ) VALUES (${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH}, 2, ${second!.sequence}, ${now})
+        PUT orchestration_v2_projection_metadata {
+          projection_name: ${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH},
+          schema_version: 2,
+          last_sequence: ${second!.sequence},
+          updated_at: ${now}
+        }
       `;
       const subscription = Effect.gen(function* () {
         const items: ReadonlyArray<unknown> =
@@ -3151,13 +3192,18 @@ it.effect("thread resume replays a deleted thread's deletion and nothing recorde
     const now = "2026-10-13T00:00:00.000Z";
     const threadId = ThreadId.make("thread:deleted-resume");
     const insert = (version: number, type: string, payload: object) => sql`
-      INSERT INTO orchestration_events (
-        event_id, aggregate_kind, stream_id, stream_version, event_type,
-        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-      ) VALUES (
-        ${`deleted-resume:${version}`}, 'thread', ${threadId}, ${version}, ${type},
-        ${now}, 'server', ${JSON.stringify(payload)}, '{}', 2
-      )
+      PUT orchestration_events {
+        event_id: ${`deleted-resume:${version}`},
+        aggregate_kind: 'thread',
+        stream_id: ${threadId},
+        stream_version: ${version},
+        event_type: ${type},
+        occurred_at: ${now},
+        actor_kind: 'server',
+        payload_json: ${JSON.stringify(payload)},
+        metadata_json: '{}',
+        application_event_version: 2
+      }
     `;
     const detached = { providerSessionId: "session:deleted-resume", detachedAt: now };
     yield* insert(0, "provider-session.detached", detached);
@@ -3393,15 +3439,19 @@ it.effect(
       let lastSequence = 0;
       for (const [version, event] of events.entries()) {
         const [row] = yield* sql<{ sequence: number }>`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (
-          ${`reasoning-replay:${version}`}, 'thread', ${threadId}, ${version}, 'turn-item.updated',
-          ${DateTime.formatIso(event.occurredAt)}, 'server',
-          ${JSON.stringify(event.payload)}, '{}', 2
-        ) RETURNING sequence
-      `;
+          PUT orchestration_events {
+            event_id: ${`reasoning-replay:${version}`},
+            aggregate_kind: 'thread',
+            stream_id: ${threadId},
+            stream_version: ${version},
+            event_type: 'turn-item.updated',
+            occurred_at: ${DateTime.formatIso(event.occurredAt)},
+            actor_kind: 'server',
+            payload_json: ${JSON.stringify(event.payload)},
+            metadata_json: '{}',
+            application_event_version: 2
+          } RETURN sequence
+        `;
         lastSequence = row!.sequence;
       }
       yield* seedReplay(yield* OrchestrationEventStore.OrchestrationEventStore, 0, lastSequence);
@@ -3462,14 +3512,18 @@ it.effect(
           const version = streamVersion++;
           const eventId = EventId.make(`resume-delta:${version}`);
           const [row] = yield* sql<{ sequence: number }>`
-            INSERT INTO orchestration_events (
-              event_id, aggregate_kind, stream_id, stream_version, event_type,
-              occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-            ) VALUES (
-              ${eventId}, 'thread', ${threadId}, ${version}, ${event.type},
-              ${DateTime.formatIso(event.occurredAt)}, 'server',
-              ${JSON.stringify(event.payload)}, '{}', 2
-            ) RETURNING sequence
+            PUT orchestration_events {
+              event_id: ${eventId},
+              aggregate_kind: 'thread',
+              stream_id: ${threadId},
+              stream_version: ${version},
+              event_type: ${event.type},
+              occurred_at: ${DateTime.formatIso(event.occurredAt)},
+              actor_kind: 'server',
+              payload_json: ${JSON.stringify(event.payload)},
+              metadata_json: '{}',
+              application_event_version: 2
+            } RETURN sequence
           `;
           return row!.sequence;
         });
@@ -3757,19 +3811,26 @@ it.effect.each([
       const now = "2026-10-13T00:00:00.000Z";
       const threadId = ThreadId.make("thread:idle");
       const [last] = yield* sql<{ sequence: number }>`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (
-          'idle:0', 'thread', ${threadId}, 0, 'provider-session.detached',
-          ${now}, 'server', ${JSON.stringify({ providerSessionId: "session:idle", detachedAt: now })},
-          '{}', 2
-        ) RETURNING sequence
+        PUT orchestration_events {
+          event_id: 'idle:0',
+          aggregate_kind: 'thread',
+          stream_id: ${threadId},
+          stream_version: 0,
+          event_type: 'provider-session.detached',
+          occurred_at: ${now},
+          actor_kind: 'server',
+          payload_json: ${JSON.stringify({ providerSessionId: "session:idle", detachedAt: now })},
+          metadata_json: '{}',
+          application_event_version: 2
+        } RETURN sequence
       `;
       yield* sql`
-        INSERT INTO orchestration_v2_projection_metadata (
-          projection_name, schema_version, last_sequence, updated_at
-        ) VALUES (${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH}, 2, ${last!.sequence + 10}, ${now})
+        PUT orchestration_v2_projection_metadata {
+          projection_name: ${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH},
+          schema_version: 2,
+          last_sequence: ${last!.sequence + 10},
+          updated_at: ${now}
+        }
       `;
       yield* seedReplay(yield* OrchestrationEventStore.OrchestrationEventStore, 0, last!.sequence);
       const identity = isRepository

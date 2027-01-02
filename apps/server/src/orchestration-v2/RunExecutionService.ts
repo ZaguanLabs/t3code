@@ -895,15 +895,23 @@ function hasUniqueViolation(cause: Cause.Cause<unknown>): boolean {
   return false;
 }
 
-// SQLite's primary codes for BUSY, LOCKED, NOMEM, READONLY, IOERR, FULL and CANTOPEN: the storage
-// refused the write, not the row, so the same write can succeed later.
+// Storage error codes where the engine refused the write (disk full, I/O, lock, resource cap),
+// not the row, so the same write can succeed later.
 const STORAGE_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([5, 6, 7, 8, 10, 13, 14]);
+const HPQL_STORAGE_UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
+  "STORAGE",
+  "RESOURCE_LIMIT",
+  "CONFLICT",
+]);
 
 function isStorageUnavailable(cause: Cause.Cause<unknown>): boolean {
   const seen = new Set<unknown>();
   let value: unknown = Cause.squash(cause);
   while (Predicate.isObject(value) && !seen.has(value)) {
     seen.add(value);
+    if (typeof value.code === "string" && HPQL_STORAGE_UNAVAILABLE_CODES.has(value.code)) {
+      return true;
+    }
     // Extended result codes keep the primary code in their low byte.
     if (typeof value.errcode === "number" && STORAGE_UNAVAILABLE_CODES.has(value.errcode & 0xff))
       return true;

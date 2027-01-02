@@ -7,7 +7,7 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { fromJsonStringPretty } from "@t3tools/shared/schemaJson";
 import * as Cause from "effect/Cause";
 import * as Console from "effect/Console";
@@ -599,10 +599,10 @@ const seedBaseDir = Effect.fn("serverMetrics.seedBaseDir")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const environment = yield* HostProcess.Environment;
-  const database = path.join(baseDir, "userdata/statev2.sqlite");
+  const database = path.join(baseDir, "userdata/statev2.hpqldb");
   const reposDir = path.join(directory, "repos");
   const gone = path.join(directory, "gone");
-  yield* fs.copyFile(path.join(seed, "userdata/statev2.sqlite"), database);
+  yield* fs.copyFile(path.join(seed, "userdata/statev2.hpqldb"), database);
   // A seed made by an older checkout can still hold work startup would resume, so this checkout's
   // migrate-dev-db drops it from the copy and fails if any remains.
   const dropped = yield* run(
@@ -621,8 +621,14 @@ const seedBaseDir = Effect.fn("serverMetrics.seedBaseDir")(function* (
   }
   return yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const projects = yield* sql<{ project_id: string; deleted: number; workspace_root: string }>`
-      SELECT project_id, deleted_at IS NOT NULL AS deleted, workspace_root FROM projection_projects`;
+    const projects = yield* sql<{
+      readonly project_id: string;
+      readonly deleted: boolean | number;
+      readonly workspace_root: string;
+    }>`
+      GET projection_projects SCAN
+      SELECT project_id, deleted_at IS NOT NULL AS deleted, workspace_root
+    `;
     const home = environment.HOME ?? environment.USERPROFILE;
     const real = [
       ...new Set(
@@ -642,15 +648,28 @@ const seedBaseDir = Effect.fn("serverMetrics.seedBaseDir")(function* (
         pathSpellings(prefix).map((spelling) => sql`instr(${withoutRun(column)}, ${spelling}) > 0`),
       );
     const columns: Array<{ table: string; column: string }> = [];
-    for (const { name } of yield* sql<{ name: string; virtual: number }>`
-      SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'`) {
-      if (TRANSCRIPT_TABLES.has(name) || name.startsWith("sqlite_") || name.includes("search")) {
+    const tableRows = yield* sql<{ readonly table_name: string }>`
+      GET _hpql_tables SCAN SELECT table_name
+    `;
+    const tables = new Set(tableRows.map((table) => table.table_name));
+    for (const name of tables) {
+      if (TRANSCRIPT_TABLES.has(name) || name.startsWith("_hpql_") || name.includes("search")) {
         continue;
       }
-      for (const column of yield* sql<{ name: string; type: string }>`
-        SELECT name, type FROM pragma_table_info(${name})`) {
-        if (/^(TEXT|)$/i.test(column.type) && !TRANSCRIPT_COLUMNS.has(column.name)) {
-          columns.push({ table: name, column: column.name });
+      for (const column of yield* sql<{
+        readonly column_name: string;
+        readonly col_type: string;
+        readonly generated: boolean;
+      }>`
+        GET _hpql_columns SCAN
+        WHERE table_name = ${name} AND NOT generated
+        SELECT column_name, col_type, generated
+      `) {
+        if (
+          /^(Str|MediumText|LongText)/i.test(column.col_type) &&
+          !TRANSCRIPT_COLUMNS.has(column.column_name)
+        ) {
+          columns.push({ table: name, column: column.column_name });
         }
       }
     }
@@ -671,8 +690,11 @@ const seedBaseDir = Effect.fn("serverMetrics.seedBaseDir")(function* (
         ...rewrites.map(({ from, marker }) => [from, marker] as const),
         ...rewrites.map(({ marker, to }) => [marker, to] as const),
       ]) {
-        yield* sql`UPDATE ${sql(table)} SET ${sql(column)} = replace(${sql(column)}, ${from}, ${to})
-          WHERE instr(${sql(column)}, ${from}) > 0`;
+        yield* sql`
+          UPDATE ${sql(table)} SCAN
+          WHERE instr(${sql(column)}, ${from}) > 0
+          SET ${sql(column)} = replace(${sql(column)}, ${from}, ${to})
+        `;
       }
     }
     const roots: string[] = [];
@@ -685,33 +707,40 @@ const seedBaseDir = Effect.fn("serverMetrics.seedBaseDir")(function* (
             yield* run("git", ["clone", "--shared", "-q", checkout, root]);
             roots.push(root);
           }
-          yield* sql`UPDATE projection_projects SET workspace_root = ${root}
-            WHERE project_id = ${project.project_id}`;
+          yield* sql`
+            UPDATE projection_projects
+            WHERE project_id = ${project.project_id}
+            SET workspace_root = ${root}
+          `;
         }),
       { concurrency: 4, discard: true },
     );
-    yield* sql`UPDATE projection_projects SET tracked_folders_json = '[]', favicon_path = NULL`;
-    yield* sql`UPDATE orchestration_v2_projection_threads
-      SET payload_json = json_set(payload_json, '$.worktreePath', json('null'))
-      WHERE json_extract(payload_json, '$.worktreePath') IS NOT NULL`;
-    const tables = new Set(
-      (yield* sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`).map(
-        (table) => table.name,
-      ),
-    );
-    if (tables.has("projection_threads"))
-      yield* sql`UPDATE projection_threads SET worktree_path = NULL`;
+    yield* sql`
+      UPDATE projection_projects SCAN
+      WHERE true
+      SET tracked_folders_json = '[]', favicon_path = NULL
+    `;
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads SCAN
+      WHERE json_valid(payload_json) = 1
+        AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
+      SET payload_json = CAST(json_set(payload_json, '$.worktreePath', json('null')) AS TEXT)
+    `;
+    if (tables.has("projection_threads")) {
+      yield* sql`UPDATE projection_threads SCAN WHERE true SET worktree_path = NULL`;
+    }
     // Durable workflows postdate migrate-dev-db's list of pending work, so none may resume here.
     for (const table of tables) {
       if (table === "task_folders" || table.startsWith("workflow_")) {
-        yield* sql`DELETE FROM ${sql(table)}`;
+        yield* sql`DELETE ${sql(table)} SCAN WHERE true`;
       }
     }
     const named: string[] = [];
     for (const { table, column } of columns) {
       for (const prefix of real) {
-        const [found] = yield* sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM ${sql(table)} WHERE ${mentionsReal(column, prefix)}`;
+        const [found] = yield* sql<{ readonly n: number }>`
+          GET ${sql(table)} SCAN WHERE ${mentionsReal(column, prefix)} SELECT COUNT(*) AS n
+        `;
         if (Number(found?.n ?? 0) > 0) named.push(`${table}.${column}`);
       }
     }
@@ -720,17 +749,26 @@ const seedBaseDir = Effect.fn("serverMetrics.seedBaseDir")(function* (
         message: `the seed still names real paths in ${[...new Set(named)].join(", ")}`,
       });
     }
-    const [runs] = yield* sql<{ n: number }>`
-      SELECT COUNT(*) AS n FROM orchestration_v2_projection_runs`;
-    const [largest] = yield* sql<{ thread_id: string; messages: number }>`
-      SELECT thread_id, COUNT(*) AS messages FROM orchestration_v2_projection_messages
-      GROUP BY thread_id ORDER BY messages DESC LIMIT 1`;
+    const [runs] = yield* sql<{ readonly n: number }>`
+      GET orchestration_v2_projection_runs SCAN SELECT COUNT(*) AS n
+    `;
+    const [largest] = yield* sql<{ readonly thread_id: string; readonly messages: number }>`
+      GET orchestration_v2_projection_messages SCAN
+      GROUP BY thread_id
+      ORDER BY messages DESC
+      LIMIT 1
+      SELECT thread_id, COUNT(*) AS messages
+    `;
     return {
       roots,
       runs: Number(runs?.n ?? 0),
       largest: largest && { threadId: largest.thread_id, messages: Number(largest.messages) },
     };
-  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: database })));
+  }).pipe(
+    Effect.provide(
+      NodeHpqlClient.layer({ filename: database, dialect: "native", strictIndexes: true }),
+    ),
+  );
 });
 
 /** Runs the checkout's own `migrate-dev-db` into a temp base dir, closed with the scope. */
@@ -1008,13 +1046,16 @@ const startServer = Effect.fn("serverMetrics.startServer")(function* (
       const called = environment.requests.some((request) => request.at >= since);
       const runs = yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const [row] = yield* sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM orchestration_v2_projection_runs`;
+        const [row] = yield* sql<{ readonly n: number }>`
+          GET orchestration_v2_projection_runs SCAN SELECT COUNT(*) AS n
+        `;
         return Number(row?.n ?? 0);
       }).pipe(
         Effect.provide(
-          NodeSqliteClient.layer({
-            filename: path.join(baseDir, "userdata/statev2.sqlite"),
+          NodeHpqlClient.layer({
+            filename: path.join(baseDir, "userdata/statev2.hpqldb"),
+            dialect: "native",
+            strictIndexes: true,
             readonly: true,
           }),
         ),

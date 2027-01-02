@@ -28,7 +28,7 @@ import * as RcRef from "effect/RcRef";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { extractedTextPath } from "../attachmentPaths.ts";
@@ -373,7 +373,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       }),
     ),
   );
-  const encodeThreadIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(ThreadId)));
   const encodeSources = Schema.encodeEffect(
     Schema.fromJsonString(Schema.Array(Schema.Struct({ threadId: ThreadId, id: TurnItemId }))),
   );
@@ -397,17 +396,20 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       entry_id: string;
       run_id: OrchestrationV2TurnItem["runId"];
       item_type: OrchestrationV2TurnItem["type"];
-      empty_text: number | null;
+      empty_text: boolean | number | null;
     }>`
-      SELECT item.thread_id, item.turn_item_id, item.payload_json,
+      GET json_each(${sources}) AS wanted
+      JOIN orchestration_v2_projection_turn_items AS item
+        ON item.turn_item_id = json_extract(wanted.value, '$.id')
+          AND item.thread_id = json_extract(wanted.value, '$.threadId')
+      SELECT
+        item.thread_id,
+        item.turn_item_id,
+        item.payload_json,
         COALESCE(json_extract(item.payload_json, '$.messageId'), item.turn_item_id) AS entry_id,
         json_extract(item.payload_json, '$.runId') AS run_id,
         json_extract(item.payload_json, '$.type') AS item_type,
         trim(json_extract(item.payload_json, '$.text'), ${JAVASCRIPT_TRIM_WHITESPACE}) = '' AS empty_text
-      FROM orchestration_v2_projection_turn_items AS item
-      JOIN json_each(${sources}) AS wanted
-        ON item.thread_id = json_extract(wanted.value, '$.threadId')
-          AND item.turn_item_id = json_extract(wanted.value, '$.id')
     `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
     const byThread = new Map<string, Map<string, (typeof payloads)[number]>>();
     for (const row of payloads) {
@@ -425,7 +427,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             entryId: payload.entry_id,
             runId: payload.run_id,
             type: payload.item_type,
-            emptyText: payload.empty_text === 1,
+            emptyText: payload.empty_text === true || payload.empty_text === 1,
           });
     });
   });
@@ -475,22 +477,26 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         promotedAt: string | null;
         sequence: number;
       }>`
-      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
-        json_extract(t.payload_json, '$.captain.promotedAt') AS promotedAt, (
         WITH RECURSIVE source_threads(thread_id) AS (
-          SELECT ${threadId}
+          GET json_each('[null]') SELECT ${threadId}
           UNION
-          SELECT json_extract(source.payload_json, '$.forkedFrom.threadId')
-          FROM orchestration_v2_projection_threads source
-          JOIN source_threads s ON s.thread_id = source.thread_id
+          GET source_threads AS s
+          JOIN orchestration_v2_projection_threads AS source ON source.thread_id = s.thread_id
           WHERE json_extract(source.payload_json, '$.forkedFrom.type') = 'run'
+          SELECT json_extract(source.payload_json, '$.forkedFrom.threadId')
         )
-        SELECT COALESCE(MAX(last_sequence), 0) FROM orchestration_v2_projection_threads
-        WHERE thread_id IN (SELECT thread_id FROM source_threads)
-      ) AS sequence
-      FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id
-      WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL
-    `;
+        GET orchestration_v2_projection_threads AS t
+        JOIN projection_projects AS p ON p.project_id = t.project_id
+        WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL
+        SELECT
+          COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+          json_extract(t.payload_json, '$.captain.promotedAt') AS promotedAt,
+          (
+            GET orchestration_v2_projection_threads AS st
+            WHERE st.thread_id IN (GET source_threads SELECT thread_id)
+            SELECT COALESCE(MAX(st.last_sequence), 0)
+          ) AS sequence
+      `;
       if (!active[0]) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
       const { sequence } = active[0];
       const cwd = active[0].cwd ?? undefined;
@@ -544,19 +550,26 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         turn_item_id: TurnItemId;
         run_id: FindDocument["runId"];
         toolName: string;
-        output: string | null;
+        output: unknown;
         startedAt: string;
       }>`
-        SELECT thread_id, turn_item_id, run_id,
-          json_extract(payload_json, '$.toolName') AS toolName,
-          payload_json -> '$.output' AS output,
-          COALESCE(json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.updatedAt')) AS startedAt
-        FROM orchestration_v2_projection_turn_items
-        WHERE thread_id IN (SELECT value FROM json_each(${yield* encodeThreadIds(sourceThreadIds)}))
+        GET orchestration_v2_projection_turn_items
+        WHERE thread_id IN ${sql.in(sourceThreadIds)}
           AND type = 'dynamic_tool' AND status = 'completed'
           AND inline_work_output = 1
-          AND (instr(toolName, 'html_render') > 0 OR instr(toolName, 'send_to_user') > 0
-            OR instr(toolName, 'message_user') > 0 OR toolName = 'execute')
+          AND (
+            instr(json_extract(payload_json, '$.toolName'), 'html_render') > 0
+            OR instr(json_extract(payload_json, '$.toolName'), 'send_to_user') > 0
+            OR instr(json_extract(payload_json, '$.toolName'), 'message_user') > 0
+            OR json_extract(payload_json, '$.toolName') = 'execute'
+          )
+        SELECT
+          thread_id,
+          turn_item_id,
+          run_id,
+          json_extract(payload_json, '$.toolName') AS toolName,
+          json_extract(payload_json, '$.output') AS output,
+          COALESCE(json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.updatedAt')) AS startedAt
       `;
       const byId = new Map(renders.map((render) => [render.turn_item_id, render]));
       const visuals = renders.length
@@ -580,12 +593,12 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           ? undefined
           : new Set(
               (yield* sql<{ id: TurnItemId }>`
-                SELECT turn_item_id AS id
-                FROM orchestration_v2_projection_turn_items
+                GET orchestration_v2_projection_turn_items
                 WHERE thread_id = ${threadId}
                   AND type IN ('user_message', 'assistant_message', 'proposed_plan', 'user_input_request')
                   AND COALESCE(json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.updatedAt')) >= ${hiddenFrom}
                   AND (type <> 'user_message' OR json_extract(payload_json, '$.createdBy') IS NOT 'user')
+                SELECT turn_item_id AS id
               `).map(({ id }) => id),
             );
       const candidates = index
@@ -634,7 +647,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
     },
     (effect, input) =>
       ProgressBuffer.flush(sql, input.threadId).pipe(
-        Effect.andThen(sql.withTransaction(effect).pipe(NodeSqliteClient.readOnly)),
+        Effect.andThen(sql.withTransaction(effect).pipe(NodeHpqlClient.readOnly)),
       ),
     (effect, input) =>
       effect.pipe(
@@ -715,7 +728,10 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           for (const visual of data.visuals) {
             const tool = {
               toolName: visual.toolName,
-              output: Option.getOrUndefined(decodeOutput(visual.output)),
+              output:
+                typeof visual.output === "string"
+                  ? Option.getOrUndefined(decodeOutput(visual.output))
+                  : (visual.output ?? undefined),
             };
             const entry = {
               position: visual.position,

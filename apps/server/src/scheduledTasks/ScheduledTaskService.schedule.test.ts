@@ -107,8 +107,9 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
               (yield* Ref.get(outcomeDuringLookup))
             ) {
               yield* Ref.set(outcomeDuringLookup, false);
-              yield* sql`UPDATE scheduled_tasks SET last_run_status = 'failed',
-                last_run_error = 'Provider failed' WHERE task_id = 'scheduled-task:busy-thread'`;
+              yield* sql`UPDATE scheduled_tasks
+                WHERE task_id = 'scheduled-task:busy-thread'
+                SET last_run_status = 'failed', last_run_error = 'Provider failed'`;
             }
             return yield* real.getThreadRecords(id, fields, filter);
           }).pipe(Effect.orDie),
@@ -227,11 +228,17 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
       expect(edited.createdFrom).toEqual(createdFrom);
       yield* TestClock.adjust("61 seconds");
       // A finished turn that cannot be decoded does not stop the steer, because it is never read.
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
-        (provider_turn_id, provider_thread_id, thread_id, node_id, ordinal, status, payload_json)
-        VALUES ('provider-turn:old', 'provider-thread:old', ${threadId}, 'node:old', 0, 'completed', '{}')`;
+      yield* sql`PUT orchestration_v2_projection_provider_turns {
+        provider_turn_id: 'provider-turn:old',
+        provider_thread_id: 'provider-thread:old',
+        thread_id: ${threadId},
+        node_id: 'node:old',
+        ordinal: 0,
+        status: 'completed',
+        payload_json: '{}'
+      }`;
       yield* runPoll();
-      yield* sql`DELETE FROM orchestration_v2_projection_provider_turns
+      yield* sql`DELETE orchestration_v2_projection_provider_turns
         WHERE provider_turn_id = 'provider-turn:old'`;
       expect(sentNow).toHaveLength(1);
 
@@ -278,8 +285,9 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
       expect(yield* queuedOccurrences).toBe(1);
 
       // The prior run can finish while the poll is looking up its held occurrence.
-      yield* sql`UPDATE scheduled_tasks SET last_run_status = 'succeeded', last_run_error = NULL
-        WHERE task_id = ${task.id}`;
+      yield* sql`UPDATE scheduled_tasks
+        WHERE task_id = ${task.id}
+        SET last_run_status = 'succeeded', last_run_error = NULL`;
       yield* Ref.set(outcomeDuringLookup, true);
       yield* TestClock.adjust("61 seconds");
       yield* runPoll();
@@ -482,7 +490,7 @@ it.effect("a fixed-time slot missed while the server was off shows on the task",
 
     // It stops during that run and stays off across the next slot. Five minutes into the one
     // after, that one runs too.
-    yield* sql`UPDATE scheduled_tasks SET last_run_status = 'running'`;
+    yield* sql`UPDATE scheduled_tasks SCAN WHERE true SET last_run_status = 'running'`;
     yield* TestClock.setTime(DateTime.toEpochMillis(at(9, 5, 5)));
     const [recovered] = yield* withServer(
       Effect.gen(function* () {
@@ -497,7 +505,7 @@ it.effect("a fixed-time slot missed while the server was off shows on the task",
 
     // The slot was saved an hour's zone to the east, so its 09:00 is 08:00 here. The day still
     // gets one run, at 09:00 here.
-    yield* sql`UPDATE scheduled_tasks SET next_run_at = ${DateTime.formatIso(DateTime.toUtc(at(8, 0, 6)))}`;
+    yield* sql`UPDATE scheduled_tasks SCAN WHERE true SET next_run_at = ${DateTime.formatIso(DateTime.toUtc(at(8, 0, 6)))}`;
     const pollAt = (time: DateTime.Zoned) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(DateTime.toEpochMillis(time));

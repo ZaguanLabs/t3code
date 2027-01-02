@@ -89,16 +89,21 @@ function toSqlOrDecodeError(sqlOperation: string, decodeOperation: string) {
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  const select = sql`
-    SELECT project_id AS "projectId", tracker AS "tracker", account_id AS "accountId",
-      scope AS "scope", additional_scopes AS "additionalScopes"
-    FROM issue_tracker_bindings
+  const selectColumns = sql`
+    SELECT
+      project_id AS projectId,
+      tracker AS tracker,
+      account_id AS accountId,
+      scope AS scope,
+      additional_scopes AS additionalScopes
   `;
   const listRows = SqlSchema.findAll({
     Request: Schema.UndefinedOr(ProjectId),
     Result: BindingRow,
     execute: (projectId) =>
-      projectId === undefined ? select : sql`${select} WHERE project_id = ${projectId}`,
+      projectId === undefined
+        ? sql`GET issue_tracker_bindings SCAN ${selectColumns}`
+        : sql`GET issue_tracker_bindings WHERE project_id = ${projectId} ${selectColumns}`,
   });
 
   const listAccountRows = SqlSchema.findAll({
@@ -106,9 +111,9 @@ const make = Effect.gen(function* () {
     Result: AccountRow,
     execute: () =>
       sql`
-        SELECT tracker AS "tracker", account_id AS "accountId"
-        FROM issue_tracker_accounts
+        GET issue_tracker_accounts SCAN
         ORDER BY created_at, account_id
+        SELECT tracker AS tracker, account_id AS accountId
       `,
   });
 
@@ -137,23 +142,29 @@ const make = Effect.gen(function* () {
     set: Effect.fn("IssueTrackerBindingsRepository.set")(
       function* (input) {
         if (input.binding === null) {
-          yield* sql`DELETE FROM issue_tracker_bindings WHERE project_id = ${input.projectId}`;
+          yield* sql`DELETE issue_tracker_bindings WHERE project_id = ${input.projectId}`;
           return;
         }
         const additionalScopes = yield* encodeAdditionalScopes(
           input.binding.additionalScopes ?? [],
         );
         yield* sql`
-              INSERT INTO issue_tracker_bindings (project_id, tracker, account_id, scope, additional_scopes, updated_at)
-              VALUES (
-                ${input.projectId}, ${input.binding.tracker}, ${input.binding.accountId ?? null},
-                ${input.binding.scope}, ${additionalScopes}, ${input.updatedAt}
-              )
-              ON CONFLICT (project_id)
-              DO UPDATE SET tracker = excluded.tracker, account_id = excluded.account_id,
-                scope = excluded.scope, additional_scopes = excluded.additional_scopes,
-                updated_at = excluded.updated_at
-            `;
+          PUT issue_tracker_bindings {
+            project_id: ${input.projectId},
+            tracker: ${input.binding.tracker},
+            account_id: ${input.binding.accountId ?? null},
+            scope: ${input.binding.scope},
+            additional_scopes: ${additionalScopes},
+            updated_at: ${input.updatedAt}
+          }
+          ON CONFLICT (project_id) UPDATE {
+            tracker: VALUES(tracker),
+            account_id: VALUES(account_id),
+            scope: VALUES(scope),
+            additional_scopes: VALUES(additional_scopes),
+            updated_at: VALUES(updated_at)
+          }
+        `;
       },
       Effect.mapError(toSqlOrDecodeError("setIssueTrackerBinding", "IssueTrackerBinding")),
     ),
@@ -161,12 +172,12 @@ const make = Effect.gen(function* () {
       function* ({ tracker, accountId, keepAccount }) {
         yield* sql.withTransaction(
           accountId === null
-            ? sql`DELETE FROM issue_tracker_bindings WHERE tracker = ${tracker} AND account_id IS NULL`
+            ? sql`DELETE issue_tracker_bindings SCAN WHERE tracker = ${tracker} AND account_id IS NULL`
             : keepAccount === true
-              ? sql`DELETE FROM issue_tracker_bindings WHERE tracker = ${tracker} AND account_id = ${accountId}`
+              ? sql`DELETE issue_tracker_bindings SCAN WHERE tracker = ${tracker} AND account_id = ${accountId}`
               : Effect.andThen(
-                  sql`DELETE FROM issue_tracker_bindings WHERE tracker = ${tracker} AND account_id = ${accountId}`,
-                  sql`DELETE FROM issue_tracker_accounts WHERE tracker = ${tracker} AND account_id = ${accountId}`,
+                  sql`DELETE issue_tracker_bindings SCAN WHERE tracker = ${tracker} AND account_id = ${accountId}`,
+                  sql`DELETE issue_tracker_accounts WHERE tracker = ${tracker} AND account_id = ${accountId}`,
                 ),
         );
       },
@@ -180,8 +191,11 @@ const make = Effect.gen(function* () {
     addAccount: Effect.fn("IssueTrackerBindingsRepository.addAccount")(
       function* (input) {
         yield* sql`
-          INSERT INTO issue_tracker_accounts (tracker, account_id, created_at)
-          VALUES (${input.tracker}, ${input.accountId}, ${input.createdAt})
+          PUT issue_tracker_accounts {
+            tracker: ${input.tracker},
+            account_id: ${input.accountId},
+            created_at: ${input.createdAt}
+          }
         `;
       },
       Effect.mapError(

@@ -12,7 +12,7 @@ import type { Project } from "@t3tools/contracts/project";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -93,23 +93,32 @@ const make = Effect.gen(function* () {
     readonly sessionIds: ReadonlyArray<string>;
   }) {
     const rows = yield* sql<{ readonly session_id: string; readonly thread_id: string }>`
-      SELECT wanted.value AS session_id, provider.thread_id
-      FROM json_each(${encodeSessionIds(input.sessionIds)}) AS wanted
-      CROSS JOIN orchestration_v2_projection_provider_threads AS provider
+      GET orchestration_v2_projection_provider_threads AS provider
       JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = provider.thread_id
       WHERE provider.driver = ${input.driver}
         AND provider.provider_instance_id = ${input.instanceId}
-        -- Must match Migration 164's index expression or SQLite scans every provider thread.
         AND (
           CASE
-            WHEN json_valid(provider.payload_json)
+            WHEN json_valid(provider.payload_json) = 1
               THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId')
           END
-        ) = wanted.value
+        ) IS NOT NULL
+        AND (
+          CASE
+            WHEN json_valid(provider.payload_json) = 1
+              THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId')
+          END
+        ) IN (GET json_each(${encodeSessionIds(input.sessionIds)}) SELECT value)
         AND thread.deleted_at IS NULL
       ORDER BY thread.updated_at DESC
+      SELECT
+        CASE
+          WHEN json_valid(provider.payload_json) = 1
+            THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId')
+        END AS session_id,
+        provider.thread_id
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         (cause) =>
           new AcpRegistryOperationError({

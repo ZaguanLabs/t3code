@@ -50,8 +50,9 @@ const make = Effect.gen(function* () {
     Request: Schema.Struct({ projectId: ProjectId, kind: Schema.String }),
     Result: Schema.Struct({ commandHash: Schema.String }),
     execute: ({ projectId, kind }) => sql`
-      SELECT command_hash AS "commandHash" FROM layout_command_approvals
+      GET layout_command_approvals
       WHERE project_id = ${projectId} AND kind = ${kind}
+      SELECT command_hash AS commandHash
     `,
   });
 

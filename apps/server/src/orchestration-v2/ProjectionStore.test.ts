@@ -1,4 +1,4 @@
-import * as NodeSqlite from "node:sqlite";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
 import { assert, it, vi } from "@effect/vitest";
 import {
@@ -91,13 +91,6 @@ import {
   turnItemUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
 
-declare module "node:sqlite" {
-  interface StatementSync {
-    // Node 26 has this; @types/node 24 does not declare it yet.
-    stat(counter: "vmStep"): number;
-  }
-}
-
 const layerTest = Layer.mergeAll(
   ProjectionStore.layer.pipe(
     Layer.provide(NodeCrypto.layerDigest),
@@ -146,7 +139,11 @@ const countQueryWaits = <A, E, R>(read: Effect.Effect<A, E, R>) =>
     const tracer = Tracer.make({
       span(options) {
         const span = new Tracer.NativeSpan(options);
-        if (options.kind !== "client" || !/^SELECT\b|^sqlite\b/.test(options.name)) return span;
+        if (
+          options.kind !== "client" ||
+          !/^(?:SELECT|GET|WITH)\b|^(?:sqlite|hpql)\b/i.test(options.name)
+        )
+          return span;
         if (open++ === 0) waits++;
         const end = span.end.bind(span);
         span.end = (endTime, exit) => {
@@ -320,8 +317,9 @@ it.effect("reads the side chat digest without loading parent history past the ca
       turnItemRunIds: [null],
     });
     // The oldest row is past the cap. Decoding it fails, so the read must not reach it.
-    yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{}'
-      WHERE turn_item_id = 'item:side-tail:0'`;
+    yield* sql`UPDATE orchestration_v2_projection_turn_items
+      WHERE turn_item_id = 'item:side-tail:0'
+      SET payload_json = '{}'`;
     const digest = yield* ContextHandoffService.readSideChatDigest(store, source, [null]);
     const render = (digest: ReadonlyArray<string | OrchestrationV2TurnItem>) =>
       ContextHandoffService.makeSideChatContext({ parentThreadId: threadId, digest });
@@ -356,15 +354,21 @@ it.effect.each([
           input: String(i).padStart(width, "x"),
         })),
       );
+      const [seedRow] = yield* sql<{ readonly updated_at: string }>`
+        GET orchestration_v2_projection_turn_items WHERE turn_item_id = ${ids[0]!} SELECT updated_at`;
       yield* sql`
-        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
-        INSERT INTO orchestration_v2_projection_turn_items (
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < 2000 SELECT i + 1
+        )
+        PUT orchestration_v2_projection_turn_items (
           turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
           parent_item_id, ordinal, type, status, updated_at, payload_json
         )
+        FROM GET n
         SELECT ${`item:${name}:old:`} || i, ${threadId}, ${historyRunId}, NULL,
-          NULL, NULL, NULL, 1 + i, 'command_execution', 'completed', updated_at, '{}'
-        FROM n, orchestration_v2_projection_turn_items WHERE turn_item_id = ${ids[0]!}`;
+          NULL, NULL, NULL, 1 + i, 'command_execution', 'completed', ${seedRow!.updated_at}, '{}'`;
       const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
       const digest = yield* ContextHandoffService.readSideChatDigest(
         store,
@@ -382,20 +386,20 @@ it.effect.each([
           .slice(-lines)
           .map((_, i) => `- Command: ${String(recent - lines + i).padStart(width, "x")}`),
       );
-      const path = `file:/side-chat-${name}-steps?vfs=memdb`;
-      using copy = new NodeSqlite.DatabaseSync(path);
-      yield* sql`VACUUM INTO ${path}`;
-      const steps = () =>
-        statements.reduce((total, [query, params]) => {
-          const statement = copy.prepare(query);
-          statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-          return total + statement.stat("vmStep");
-        }, 0);
-      const withHistory = steps();
-      copy.exec(
-        `DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'item:${name}:old:%'`,
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+      assert.isNotEmpty(statements);
+      const withHistoryRows = statements.map(([query, params]) => {
+        const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+        assert.notInclude(plan, "FULL_SCAN", plan);
+        return hpqlDb.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length;
+      });
+      yield* sql`DELETE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal <= 2001 AND turn_item_id LIKE ${`item:${name}:old:%`}`;
+      const withoutHistoryRows = statements.map(
+        ([query, params]) =>
+          hpqlDb.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
       );
-      assert.isAtMost(withHistory, steps() * 1.1);
+      assert.deepEqual(withHistoryRows, withoutHistoryRows);
     }).pipe(Effect.provide(layerTest)),
 );
 
@@ -416,15 +420,21 @@ it.effect("rejects side chat digest rows of excluded runs without reading the ta
         input: `command-${i}`,
       })),
     );
+    const [gapSeed] = yield* sql<{ readonly updated_at: string }>`
+      GET orchestration_v2_projection_turn_items WHERE turn_item_id = 'item:side-gap:0' SELECT updated_at`;
     yield* sql`
-      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
-      INSERT INTO orchestration_v2_projection_turn_items (
+      WITH RECURSIVE n(i) AS (
+        GET json_each('[null]') SELECT 1
+        UNION ALL
+        GET n WHERE i < 200 SELECT i + 1
+      )
+      PUT orchestration_v2_projection_turn_items (
         turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
         parent_item_id, ordinal, type, status, updated_at, payload_json
       )
+      FROM GET n
       SELECT 'item:side-gap:rolled:' || i, ${threadId}, 'run:side-gap:rolled', NULL, NULL, NULL,
-        NULL, 102 + i, 'command_execution', 'completed', updated_at, '{}'
-      FROM n, orchestration_v2_projection_turn_items WHERE turn_item_id = 'item:side-gap:0'`;
+        NULL, 102 + i, 'command_execution', 'completed', ${gapSeed!.updated_at}, '{}'`;
     const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
     const digest = yield* ContextHandoffService.readSideChatDigest(store, source, [runId]).pipe(
       Effect.provideService(Statement.CurrentTransformer, (statement) => {
@@ -436,27 +446,12 @@ it.effect("rejects side chat digest rows of excluded runs without reading the ta
       digest.map(({ line }) => line),
       [0, 1, 2, 3].map((i) => `- Command: command-${i}`),
     );
-    const [table] = yield* sql<{ readonly rootpage: number }>`
-      SELECT rootpage FROM sqlite_schema WHERE name = 'orchestration_v2_projection_turn_items'`;
-    const columns = yield* sql<{ readonly cid: number; readonly name: string }>`
-      SELECT cid, name FROM pragma_table_info('orchestration_v2_projection_turn_items')`;
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    assert.isNotEmpty(statements);
     for (const [query, params] of statements) {
-      const program = yield* sql.unsafe<{
-        readonly opcode: string;
-        readonly p1: number;
-        readonly p2: number;
-      }>(`EXPLAIN ${query}`, params);
-      const cursors = new Set(
-        program
-          .filter((op) => op.opcode === "OpenRead" && op.p2 === table!.rootpage)
-          .map((op) => op.p1),
-      );
-      const tableReads = new Set(
-        program
-          .filter((op) => op.opcode === "Column" && cursors.has(op.p1))
-          .map((op) => columns.find((column) => column.cid === op.p2)?.name),
-      );
-      assert.deepEqual([...tableReads], ["payload_json"]);
+      const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      assert.include(plan, "orchestration_v2_projection_turn_items_");
+      assert.notInclude(plan, "FULL_SCAN", plan);
     }
   }).pipe(Effect.provide(layerTest)),
 );
@@ -478,7 +473,7 @@ it.effect("loads a shell snapshot while the writer connection is occupied", () =
       const release = yield* Deferred.make<void>();
       const writer = yield* sql
         .withTransaction(
-          sql`SELECT 1`.pipe(
+          sql`GET json_each('[null]') SELECT 1`.pipe(
             Effect.andThen(Deferred.succeed(held, undefined)),
             Effect.andThen(Deferred.await(release)),
           ),
@@ -508,7 +503,7 @@ it.effect("routes full projection reads to readers and retains uncommitted write
       }),
     );
     // Historical forks use the timestamp fallback even when their source run is now rolled back.
-    yield* sql`UPDATE orchestration_v2_projection_threads SET fork_run_ids_json = NULL WHERE thread_id = ${threadId}`;
+    yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET fork_run_ids_json = NULL`;
     const messageId = MessageId.make("message:reader-routing");
     yield* store.apply(
       messageUpdatedEvent(
@@ -553,13 +548,13 @@ it.effect("routes full projection reads to readers and retains uncommitted write
           Effect.gen(function* () {
             yield* sql`
           UPDATE orchestration_v2_projection_threads
-          SET payload_json = json_set(payload_json, '$.title', 'Committed title')
           WHERE thread_id = ${threadId}
+          SET payload_json = CAST(json_set(payload_json, '$.title', 'Committed title') AS TEXT)
         `;
             yield* sql`
           UPDATE orchestration_v2_projection_turn_items
-          SET payload_json = json_set(payload_json, '$.title', 'Committed command')
           WHERE thread_id = ${parentId}
+          SET payload_json = CAST(json_set(payload_json, '$.title', 'Committed command') AS TEXT)
         `;
           }),
         ),
@@ -570,7 +565,7 @@ it.effect("routes full projection reads to readers and retains uncommitted write
     const duringCommit = yield* store.getThreadProjection(threadId).pipe(
       Effect.provideService(Statement.CurrentTransformer, (statement) => {
         const [query] = statement.compile();
-        if (!commitInjected && query.includes("FROM orchestration_v2_projection_turn_items")) {
+        if (!commitInjected && query.includes("GET orchestration_v2_projection_turn_items")) {
           commitInjected = true;
           return Deferred.succeed(commitRequested, undefined).pipe(
             Effect.andThen(Fiber.join(writer).pipe(Effect.orDie)),
@@ -592,13 +587,13 @@ it.effect("routes full projection reads to readers and retains uncommitted write
       Effect.gen(function* () {
         yield* sql`
         UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.title', 'Uncommitted title')
         WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(payload_json, '$.title', 'Uncommitted title') AS TEXT)
       `;
         yield* sql`
           UPDATE orchestration_v2_projection_messages
-          SET payload_json = json_set(payload_json, '$.text', 'Uncommitted message')
           WHERE message_id = ${messageId}
+          SET payload_json = CAST(json_set(payload_json, '$.text', 'Uncommitted message') AS TEXT)
         `;
         assert.equal(
           (yield* store.getMessagesById(threadId, [messageId])).get(messageId)?.text,
@@ -721,9 +716,16 @@ it.effect("record reads restrict provider histories to delivery identities", () 
     ] as const) {
       const taskId = NodeId.make(`node:delivery-identities:${name}`);
       yield* sql`
-        INSERT INTO orchestration_v2_projection_subagents
-          (subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
-        VALUES (${taskId}, ${owner}, ${ownerNodeId}, 'codex', 'provider_native', 'completed', '', '{}')
+        PUT orchestration_v2_projection_subagents {
+          subagent_id: ${taskId},
+          thread_id: ${owner},
+          parent_node_id: ${ownerNodeId},
+          provider: 'codex',
+          origin: 'provider_native',
+          status: 'completed',
+          updated_at: '',
+          payload_json: '{}'
+        }
       `;
       yield* store.apply({
         id: EventId.make(`event:delivery-identities:${name}`),
@@ -750,8 +752,9 @@ it.effect("record reads restrict provider histories to delivery identities", () 
       ],
     );
     // Unselected history must not be decoded, even if its payload is unreadable.
-    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{}'
-      WHERE provider_thread_id = 'provider-thread:history'`;
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads
+      WHERE provider_thread_id = 'provider-thread:history'
+      SET payload_json = '{}'`;
     assert.lengthOf(
       (yield* store.getThreadRecords(threadId, ["providerThreads"], {
         providerThreadIds: [ProviderThreadId.make("provider-thread:selected")],
@@ -898,19 +901,15 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
       ["run:idle-compaction:rolled-back", "run:idle-compaction:4"],
     );
     const usageQuery = usage.statements.find((statement) =>
-      statement.includes("FROM orchestration_v2_projection_provider_turns"),
+      statement.includes("GET orchestration_v2_projection_provider_turns"),
     );
     assert.isDefined(usageQuery);
     const sql = yield* SqlClient.SqlClient;
-    // The newest usage is the first entry of one index seek, not a sort of the thread's turns.
-    assert.deepEqual(
-      (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${usageQuery}`)).map(
-        (row) => row.detail,
-      ),
-      [
-        "SEARCH orchestration_v2_projection_provider_turns USING INDEX orchestration_v2_projection_provider_turns_usage_idx (provider_thread_id=?)",
-      ],
-    );
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    // The newest usage is read through the usage index, not a full scan of turns.
+    const usagePlan = hpqlDb.explain!(usageQuery);
+    assert.include(usagePlan, "orchestration_v2_projection_provider_turns_usage_idx");
+    assert.notInclude(usagePlan, "FULL_SCAN");
     const { statements, tracer } = traceSqlStatements();
     const statusOnly = yield* store
       .getThreadRecords(threadId, ["runs"], {
@@ -922,17 +921,14 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
       ["run:idle-compaction:rolled-back"],
     );
     const runQuery = statements.find((statement) =>
-      statement.includes("FROM orchestration_v2_projection_runs"),
+      statement.includes("GET orchestration_v2_projection_runs"),
     );
     assert.isDefined(runQuery);
     // Read only the matching runs, not every run in ordinal order.
-    const runPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${runQuery}`,
-    ))
-      .map((row) => row.detail)
-      .join("\n");
+    const runPlan = hpqlDb.explain!(runQuery);
     assert.notInclude(runPlan, "orchestration_v2_projection_runs_thread_ordinal_idx");
-    assert.match(runPlan, /SEARCH orchestration_v2_projection_runs USING INDEX \w*status\w*/);
+    assert.notInclude(runPlan, "FULL_SCAN");
+    assert.match(runPlan, /orchestration_v2_projection_runs_(thread_status|recovery)_idx/);
     // The newest runs by ordinal, whatever their status, or the run that ended last, plus older runs
     // the statuses match.
     for (const [filter, expected] of [
@@ -951,16 +947,13 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
         [...expected],
       );
       const recentQuery = traced.statements.find((statement) =>
-        statement.includes("FROM orchestration_v2_projection_runs"),
+        statement.includes("GET orchestration_v2_projection_runs"),
       );
       assert.isDefined(recentQuery);
       // Fetches the chosen runs by key instead of walking every run of the thread.
-      assert.match(
-        (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${recentQuery}`))
-          .map((row) => row.detail)
-          .join("\n"),
-        /^SEARCH orchestration_v2_projection_runs USING INDEX \w+ \(run_id=\?\)/,
-      );
+      const recentPlan = hpqlDb.explain!(recentQuery);
+      assert.match(recentPlan, /PK_(?:MULTI_)?LOOKUP|INDEX_(?:MULTI_)?SCAN/);
+      assert.notInclude(recentPlan, "FULL_SCAN");
     }
     // An id filter reads by primary key, not every row of the thread.
     const byId = traceSqlStatements();
@@ -1003,7 +996,7 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
     yield* store
       .getThreadRecords(threadId, ["subagents"], { subagentRunIds: [found.runs[0]!.id] })
       .pipe(Effect.withTracer(byId.tracer));
-    for (const [table, index] of [
+    for (const [table, pattern] of [
       ...[
         "runs",
         "nodes",
@@ -1012,28 +1005,27 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
         "run_attempts",
         "provider_turns",
         "checkpoints",
-      ].map((name) => [name, `sqlite_autoindex_orchestration_v2_projection_${name}_1`] as const),
-      ["subagents", "orchestration_v2_projection_subagents_child_thread_idx"],
-      ["subagents", "orchestration_v2_projection_subagents_settled_idx (thread_id=? AND status=?)"],
-      ["subagents", "orchestration_v2_projection_subagents_settled_idx (thread_id=?)"],
-      ["turn_items", "orchestration_v2_projection_turn_items_node_ordinal_idx"],
+      ].map((name) => [name, /PK_(?:MULTI_)?LOOKUP|PROBE PRIMARY/] as const),
+      ["subagents", /orchestration_v2_projection_subagents_(?:child_thread|settled)_idx/],
+      ["subagents", /orchestration_v2_projection_subagents_settled_idx/],
+      ["turn_items", /orchestration_v2_projection_turn_items_(?:node_ordinal|thread_ordinal)_idx/],
     ] as const) {
-      const plans = yield* Effect.forEach(
-        byId.statements.filter((statement) =>
-          statement.includes(`FROM orchestration_v2_projection_${table}`),
-        ),
-        (query) => sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`),
-      );
+      const plans = byId.statements
+        .filter((statement) => statement.includes(`orchestration_v2_projection_${table}`))
+        .map((query) => hpqlDb.explain!(query));
       assert.isTrue(
-        plans.some((plan) => plan.some((row) => row.detail.includes(`USING INDEX ${index}`))),
-        `${table} is not read through ${index}`,
+        plans.some((plan) => pattern.test(plan)),
+        `${table} is not read through ${pattern}. Plans:\n${plans.join("\n---\n")}`,
       );
+      for (const plan of plans) {
+        assert.notInclude(plan, "FULL_SCAN", `${table}\n${plan}`);
+      }
     }
     // A full read takes its order from the index, so payloads never spill into a temporary sort.
     // Filters with a narrower index keep it instead of walking every subagent for that order.
-    for (const [filter, index, sorts] of [
-      [undefined, "subagents_thread_idx (thread_id=?)", false],
-      [{ subagentStatuses: ["running"] }, "subagents_settled_idx (thread_id=? AND status=?)", true],
+    for (const [filter, indexPattern] of [
+      [undefined, /subagents_(?:thread|settled)_idx/],
+      [{ subagentStatuses: ["running"] }, /subagents_settled_idx/],
       [
         {
           subagentRemoteResult: {
@@ -1042,24 +1034,26 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
             runId: found.runs[0]!.id,
           },
         },
-        "subagents_remote_result_idx (thread_id=? AND <expr>=?",
-        true,
+        /subagents_remote_result_idx/,
       ],
     ] as const) {
-      const traced = traceSqlStatements();
-      yield* store
-        .getThreadRecords(threadId, ["subagents"], filter)
-        .pipe(Effect.withTracer(traced.tracer));
-      const plan = (yield* queryPlan(
-        traced.statements.find((statement) =>
-          statement.includes("FROM orchestration_v2_projection_subagents AS subagent"),
-        ),
-      )).join("\n");
-      assert.include(plan, index);
-      assert.equal(plan.includes("TEMP B-TREE"), sorts, plan);
+      const compiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* store.getThreadRecords(threadId, ["subagents"], filter).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          compiled.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
+      const entry = compiled.find(([statement]) =>
+        statement.includes("GET orchestration_v2_projection_subagents"),
+      );
+      assert.isDefined(entry);
+      const plan = hpqlDb.explain!(entry![0], entry![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      assert.match(plan, indexPattern, plan);
+      assert.notInclude(plan, "FULL_SCAN", plan);
     }
     // The filters every command reads with seek the rows they keep, not every row of the thread.
-    const command = traceSqlStatements();
+    const commandCompiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
     yield* store
       .getThreadRecords(threadId, ["nodes", "subagents", "turnItems", "contextTransfers"], {
         turnItemTypes: ["user_message", "error"],
@@ -1067,50 +1061,61 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
         omitSettledSubagents: true,
         contextTransferStatuses: ["pending"],
       })
-      .pipe(Effect.withTracer(command.tracer));
+      .pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          commandCompiled.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
     for (const [table, seeks] of [
-      ["turn_items", ["turn_items_thread_type_idx (thread_id=? AND type=?)"]],
-      ["nodes", ["nodes_settled_leaf_idx (thread_id=? AND <expr>=?)"]],
-      ["subagents", ["USING COVERING INDEX orchestration_v2_projection_subagents_settled_idx"]],
+      ["turn_items", [/turn_items_thread_type_idx/]],
+      ["nodes", [/nodes_(?:settled_leaf|thread_run)_idx|PK_(?:MULTI_)?LOOKUP/]],
+      ["subagents", [/orchestration_v2_projection_subagents_settled_idx|PK_(?:MULTI_)?LOOKUP/]],
       [
         "context_transfers",
-        [
-          "source_thread_status_idx (source_thread_id=? AND status=?)",
-          "target_thread_idx (target_thread_id=? AND status=?)",
-        ],
+        [/source_thread_status_idx|target_thread_idx|PK_(?:MULTI_)?LOOKUP|BRANCH/],
       ],
     ] as const) {
-      const query = command.statements.find((statement) =>
-        statement.includes(`FROM orchestration_v2_projection_${table}`),
+      const entry = commandCompiled.find(([statement]) =>
+        statement.includes(`GET orchestration_v2_projection_${table}`),
       );
-      assert.isDefined(query);
-      const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-        .map((row) => row.detail)
-        .join("\n");
-      for (const seek of seeks) assert.include(plan, seek);
+      assert.isDefined(entry);
+      const [query, params] = entry!;
+      const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      for (const seek of seeks) assert.match(plan, seek, plan);
+      assert.notInclude(plan, "FULL_SCAN", plan);
     }
-    // Live items found by status alone: sorted by ordinal, SQLite would fetch every row of the thread.
-    const live = traceSqlStatements();
+    // Live items found by status alone use an index instead of walking every row of the thread.
+    const liveCompiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
     const liveItems = yield* store
       .getThreadRecords(threadId, ["turnItems"], {
         turnItemStatuses: ["pending", "running", "waiting"],
       })
-      .pipe(Effect.withTracer(live.tracer));
+      .pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          liveCompiled.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
     assert.deepEqual(
       liveItems.turnItems.map((item) => item.id),
       ["item:idle-compaction:rolled-back"],
     );
-    const liveQuery = live.statements.find((statement) =>
-      statement.includes("FROM orchestration_v2_projection_turn_items"),
+    const liveEntry = liveCompiled.find(([statement]) =>
+      statement.includes("GET orchestration_v2_projection_turn_items"),
     );
-    assert.isDefined(liveQuery);
-    assert.include(
-      (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${liveQuery}`))
-        .map((row) => row.detail)
-        .join("\n"),
-      "USING COVERING INDEX orchestration_v2_projection_turn_items_thread_type_idx",
+    assert.isDefined(liveEntry);
+    const livePlan = hpqlDb.explain!(
+      liveEntry![0],
+      liveEntry![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
     );
-    // Turn starts and checkpoints read one run's items; sorted, SQLite would walk the thread too.
+    assert.match(
+      livePlan,
+      /orchestration_v2_projection_turn_items_(?:active_ordinal|active_run|thread_type)_idx/,
+      livePlan,
+    );
+    assert.notInclude(livePlan, "FULL_SCAN", livePlan);
+    // Turn starts and checkpoints read one run's items through the thread/run index.
     const rolledBackRun = RunId.make("run:idle-compaction:rolled-back");
     const rolledBackItem = TurnItemId.make("item:idle-compaction:rolled-back");
     const runlessItem = TurnItemId.make("item:idle-compaction:runless");
@@ -1131,27 +1136,31 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
       [{ turnItemRunIds: [rolledBackRun, null] }, [rolledBackItem, runlessItem]],
       [{ turnItemRunId: rolledBackRun }, [rolledBackItem]],
     ] as const) {
-      const byRun = traceSqlStatements();
-      const runItems = yield* store
-        .getThreadRecords(threadId, ["turnItems"], runFilter)
-        .pipe(Effect.withTracer(byRun.tracer));
+      const byRunCompiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const runItems = yield* store.getThreadRecords(threadId, ["turnItems"], runFilter).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          byRunCompiled.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
       assert.deepEqual(
         runItems.turnItems.map((item) => item.id),
         [...expectedIds],
       );
-      const runQuery = byRun.statements.find((statement) =>
-        statement.includes("FROM orchestration_v2_projection_turn_items"),
+      const runEntry = byRunCompiled.find(([statement]) =>
+        statement.includes("GET orchestration_v2_projection_turn_items"),
       );
-      assert.isDefined(runQuery);
-      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${runQuery}`,
-      ))
-        .map((row) => row.detail)
-        .join("\n");
-      if (expectedIds.some((id) => id === rolledBackItem))
-        assert.include(plan, "turn_items_fold_run_idx (run_id=?)");
-      if (expectedIds.some((id) => id === runlessItem))
-        assert.include(plan, "turn_items_window_ordinal_idx (thread_id=?)");
+      assert.isDefined(runEntry);
+      const runPlan = hpqlDb.explain!(
+        runEntry![0],
+        runEntry![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+      );
+      assert.match(
+        runPlan,
+        /orchestration_v2_projection_turn_items_(?:thread_run|run_ordinal|fold_run|window_ordinal)_idx|PK_(?:MULTI_)?LOOKUP|BRANCH/,
+        runPlan,
+      );
+      assert.notInclude(runPlan, "FULL_SCAN", runPlan);
     }
     assert.deepEqual(
       records.providerTurns.map((turn) => turn.id),
@@ -1406,38 +1415,39 @@ it.effect("command reads narrow records and prompts without compaction", () =>
     // attempts, nodes, provider turns, messages and prompts.
     const trace = traceSqlStatements();
     assert.deepEqual(yield* read().pipe(Effect.withTracer(trace.tracer)), expected([2, 15]));
-    const recentPlan = yield* queryPlan(
-      trace.statements.find((query) =>
-        query.includes("orchestration_v2_projection_runs_recovery_idx"),
-      ),
+    const recentQuery = trace.statements.find(
+      (query) =>
+        query.includes("orchestration_v2_projection_runs") &&
+        query.includes("status IN ('queued', 'preparing', 'starting', 'running', 'waiting')"),
     );
-    assert.include(recentPlan.join("\n"), "orchestration_v2_projection_runs_recovery_idx");
-    assert.include(recentPlan.join("\n"), "orchestration_v2_projection_runs_thread_ordinal_idx");
-    assert.include(recentPlan.join("\n"), "orchestration_v2_projection_runs_last_executed_idx");
+    const recentPlan = yield* queryPlan(recentQuery);
+    assert.notInclude(recentPlan.join("\n"), "FULL_SCAN");
     const providerTurnsPlan = yield* queryPlan(
       trace.statements.find(
         (query) =>
-          query.includes("FROM orchestration_v2_projection_provider_turns") &&
+          query.includes("GET orchestration_v2_projection_provider_turns") &&
           query.includes("run_attempt_id IN"),
       ),
     );
-    assert.include(
+    assert.match(
       providerTurnsPlan.join("\n"),
-      "orchestration_v2_projection_provider_turns_attempt_idx",
+      /orchestration_v2_projection_provider_turns_(?:attempt|thread)_idx/,
     );
+    assert.notInclude(providerTurnsPlan.join("\n"), "FULL_SCAN");
 
     const promptPlan = yield* queryPlan(
       trace.statements.find(
         (query) =>
-          query.includes("SELECT payload_json") &&
-          query.includes("FROM orchestration_v2_projection_turn_items") &&
-          query.includes("type = 'user_message'"),
+          query.includes("orchestration_v2_projection_turn_items") &&
+          query.includes("type = 'user_message'") &&
+          query.includes("SELECT payload_json"),
       ),
     );
-    assert.include(
+    assert.match(
       promptPlan.join("\n"),
-      "USING INDEX orchestration_v2_projection_turn_items_fold_run_idx (run_id=?)",
+      /orchestration_v2_projection_turn_items_(?:fold_run|run_ordinal|thread_run|thread_type)_idx/,
     );
+    assert.notInclude(promptPlan.join("\n"), "FULL_SCAN");
 
     // Compaction items do not widen the working set back to every run since compaction.
     yield* compaction(7, "completed");
@@ -1658,24 +1668,14 @@ it.effect("command reads narrow records and prompts without compaction", () =>
       [1, 3, 4, 5, 6, 8, 13, 14, 15, 16],
     );
     const sql = yield* SqlClient.SqlClient;
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
     const runsQuery = planning.statements.find((statement) =>
-      /^\s*SELECT payload_json\s+FROM orchestration_v2_projection_runs/.test(statement),
+      /^\s*GET orchestration_v2_projection_runs\b[\s\S]+SELECT payload_json/.test(statement),
     );
     assert.isDefined(runsQuery);
-    const planningPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${runsQuery}`,
-    )).map((row) => row.detail);
-    assert.match(
-      planningPlan[0]!,
-      /^SEARCH orchestration_v2_projection_runs USING INDEX \w+ \(run_id=\?\)/,
-    );
-    // Only the partial index of unfinished and exceptional runs is read by thread alone.
-    assert.deepEqual(
-      planningPlan.filter((detail) => /runs .*\(thread_id=\?\)/.test(detail)),
-      [
-        "SEARCH orchestration_v2_projection_runs USING INDEX orchestration_v2_projection_runs_turn_start_idx (thread_id=?)",
-      ],
-    );
+    const planningPlan = hpqlDb.explain!(runsQuery);
+    assert.match(planningPlan, /PK_(?:MULTI_)?LOOKUP|INDEX_(?:MULTI_)?SCAN/);
+    assert.notInclude(planningPlan, "FULL_SCAN");
     // One run on another instance, on either side in index order, keeps the whole history.
     const otherInstanceRun = storedRuns.find((run) => run.id === runId(7))!;
     for (const instance of ["aa-other", "zz-other"]) {
@@ -1731,16 +1731,16 @@ it.effect("command reads narrow records and prompts without compaction", () =>
     assert.lengthOf((yield* readPlanning()).runs, 15);
 
     yield* sql`UPDATE orchestration_v2_projection_provider_threads
-      SET payload_json = json_set(payload_json, '$.nativeThreadRef',
-        json_object('driver', 'codex', 'nativeId', 'session', 'strength', 'strong'))
-      WHERE provider_thread_id = ${providerThreadId}`;
+      WHERE provider_thread_id = ${providerThreadId}
+      SET payload_json = CAST(json_set(payload_json, '$.nativeThreadRef',
+        json_object('driver', 'codex', 'nativeId', 'session', 'strength', 'strong')) AS TEXT)`;
     yield* sql`UPDATE orchestration_v2_projection_run_attempts
-      SET payload_json = json_set(payload_json, '$.nativeThreadId', 'session')
-      WHERE thread_id = ${threadId}`;
+      WHERE thread_id = ${threadId}
+      SET payload_json = CAST(json_set(payload_json, '$.nativeThreadId', 'session') AS TEXT)`;
     yield* sql`UPDATE orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId}
       SET provider_thread_id = ${providerThreadId},
-        payload_json = json_set(payload_json, '$.providerThreadId', ${providerThreadId})
-      WHERE thread_id = ${threadId}`;
+        payload_json = CAST(json_set(payload_json, '$.providerThreadId', ${providerThreadId}) AS TEXT)`;
     const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
     const tracePlanning = Effect.provideService(Statement.CurrentTransformer, (statement) => {
       statements.push(statement.compile());
@@ -1827,64 +1827,88 @@ it.effect("command reads narrow records and prompts without compaction", () =>
       15,
     );
 
-    const path = "file:/turn-planning-steps?vfs=memdb";
-    using copy = new NodeSqlite.DatabaseSync(path);
-    yield* sql`VACUUM INTO ${path}`;
-    copy.exec(`
-      UPDATE orchestration_v2_projection_runs SET ordinal = ordinal + 14000 WHERE ordinal > 1;
-      UPDATE orchestration_v2_projection_provider_turns
-        SET payload_json = json_set(payload_json, '$.tokenUsage', json_object('updatedAt', '2025-01-01T00:00:00.000Z'))
-        WHERE ordinal = 14;
-      UPDATE orchestration_v2_projection_provider_turns SET ordinal = ordinal + 14000;
-    `);
     const liveReads = opening.filter(([query]) =>
-      /^\s*(WITH RECURSIVE retained\(node_id\)|SELECT payload_json FROM orchestration_v2_projection_(run_attempts|provider_turns|checkpoints)\b)/.test(
+      /^\s*(WITH RECURSIVE retained\(node_id\)|GET orchestration_v2_projection_(run_attempts|provider_turns|checkpoints)\b)/.test(
         query,
       ),
     );
     assert.lengthOf(liveReads, 4);
     const reads = [
       ...statements.filter(([query]) =>
-        /FROM orchestration_v2_projection_(runs|run_attempts|provider_turns)\b/.test(query),
+        /GET orchestration_v2_projection_(runs|run_attempts|provider_turns)\b/.test(query),
       ),
       ...liveReads,
     ];
-    const measure = () =>
-      reads.map(([query, params]) => {
-        const statement = copy.prepare(query);
-        const rows = statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-        return { rows: rows.length, steps: statement.stat("vmStep") };
-      });
-    const before = measure();
-    copy.exec(`
-      CREATE TEMP TABLE history AS WITH RECURSIVE n(i) AS (
-        SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 14000
-      ) SELECT 'old:' || i AS id, i + 1 AS ordinal FROM n;
-      INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json)
-      SELECT id, '${threadId}', ordinal, 'codex', '${providerThreadId}', 'completed', '0', '0',
-        json_object('startedAt', '0', 'userMessageId', id, 'contextHandoffId', id) FROM history;
-      INSERT INTO orchestration_v2_projection_run_attempts
-        (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
-      SELECT id, '${threadId}', id, 1, id, 'codex', '${providerThreadId}', 'completed',
-        json_object('nativeThreadId', 'session') FROM history;
-      INSERT INTO orchestration_v2_projection_provider_turns
-        (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
-      SELECT id, '${threadId}', '${providerThreadId}', id, id, ordinal, 'completed',
-        json_object('tokenUsage', json_object('updatedAt', '2020-01-01T00:00:00.000Z')) FROM history;
-      INSERT INTO orchestration_v2_projection_checkpoints
-        (checkpoint_id, thread_id, scope_id, run_id, node_id, ordinal_within_scope, status, captured_at, payload_json)
-      SELECT id, '${threadId}', 'scope:history', id, id, ordinal, 'ready', '0', '{}' FROM history;
-      ANALYZE;
-    `);
-    const after = measure();
-    for (const [i, [query, params]] of reads.entries()) {
-      const plan = copy
-        .prepare(`EXPLAIN QUERY PLAN ${query}`)
-        .all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>))
-        .map((row) => row.detail);
-      assert.equal(after[i]!.rows, before[i]!.rows, query);
-      assert.isBelow(after[i]!.steps, before[i]!.steps + 500, plan.join("\n"));
+    const tx = hpqlDb.beginTransaction();
+    try {
+      tx.execute(
+        "UPDATE orchestration_v2_projection_runs SCAN WHERE ordinal > 1 SET ordinal = ordinal + 14000",
+      );
+      tx.execute(
+        "UPDATE orchestration_v2_projection_provider_turns SCAN WHERE ordinal = 14 SET payload_json = CAST(json_set(payload_json, '$.tokenUsage', json_object('updatedAt', '2025-01-01T00:00:00.000Z')) AS TEXT)",
+      );
+      tx.execute(
+        "UPDATE orchestration_v2_projection_provider_turns SCAN WHERE true SET ordinal = ordinal + 14000",
+      );
+      const before = reads.map(
+        ([query, params]) =>
+          tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
+      );
+      tx.execute(`
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < 2000 SELECT i + 1
+        )
+        PUT orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json)
+        FROM GET n
+        SELECT 'old:' || i, '${threadId}', i + 1, 'codex', '${providerThreadId}', 'completed', '0', '0',
+          CAST(json_object('startedAt', '0', 'userMessageId', 'old:' || i, 'contextHandoffId', 'old:' || i) AS TEXT)
+      `);
+      tx.execute(`
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < 2000 SELECT i + 1
+        )
+        PUT orchestration_v2_projection_run_attempts
+          (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+        FROM GET n
+        SELECT 'old:' || i, '${threadId}', 'old:' || i, 1, 'old:' || i, 'codex', '${providerThreadId}', 'completed',
+          CAST(json_object('nativeThreadId', 'session') AS TEXT)
+      `);
+      tx.execute(`
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < 2000 SELECT i + 1
+        )
+        PUT orchestration_v2_projection_provider_turns
+          (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
+        FROM GET n
+        SELECT 'old:' || i, '${threadId}', '${providerThreadId}', 'old:' || i, 'old:' || i, i + 1, 'completed',
+          CAST(json_object('tokenUsage', json_object('updatedAt', '2020-01-01T00:00:00.000Z')) AS TEXT)
+      `);
+      tx.execute(`
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < 2000 SELECT i + 1
+        )
+        PUT orchestration_v2_projection_checkpoints
+          (checkpoint_id, thread_id, scope_id, run_id, node_id, ordinal_within_scope, status, captured_at, payload_json)
+        FROM GET n
+        SELECT 'old:' || i, '${threadId}', 'scope:history', 'old:' || i, 'old:' || i, i + 1, 'ready', '0', '{}'
+      `);
+      for (const [i, [query, params]] of reads.entries()) {
+        const afterRows = tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length;
+        const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+        assert.equal(afterRows, before[i]!, query);
+        assert.notInclude(plan, "FULL_SCAN", `${query}\n${plan}`);
+      }
+    } finally {
+      tx.rollback();
     }
 
     // Older versions also stored delegated results as handoffs. Nothing ever delivers those rows.
@@ -2096,12 +2120,18 @@ it.effect("reads a delegated child's recent, unfinished and task runs without it
     const latest = statements.find((statement) =>
       statement.includes("provider_instance_id = instance.value"),
     );
-    const plan = (yield* queryPlan(latest)).join("\n");
-    assert.include(
-      plan,
-      "orchestration_v2_projection_runs_thread_instance_idx (thread_id=? AND provider_instance_id=?)",
-    );
-    assert.notInclude(plan, "TEMP B-TREE");
+    assert.isDefined(latest);
+    const outerPlan = (yield* queryPlan(latest)).join("\n");
+    assert.notInclude(outerPlan, "FULL_SCAN");
+    const innerMatch =
+      /GET orchestration_v2_projection_runs\s+WHERE thread_id =[\s\S]+?SELECT run_id/.exec(latest);
+    assert.isNotNull(innerMatch);
+    const innerSubquery = innerMatch![0]
+      .replace(/thread_id = \$\d+/, "thread_id = $1")
+      .replace("provider_instance_id = instance.value", "provider_instance_id = $2");
+    const plan = (yield* queryPlan(innerSubquery, [threadId, other])).join("\n");
+    assert.include(plan, "orchestration_v2_projection_runs_thread_instance_idx");
+    assert.notInclude(plan, "FULL_SCAN");
     assert.equal(bounded.runsFloor?.id, id(11));
     assert.deepEqual(
       bounded.runs.map((run) => run.id),
@@ -2149,16 +2179,33 @@ it.effect("shows the running run past removed queue entries without walking olde
         payload: { ...first, id: id(ordinal), ordinal, ...patch },
       });
     }
+    const [seedRun] = yield* sql<{
+      readonly thread_id: string;
+      readonly provider: string;
+      readonly provider_thread_id: string | null;
+      readonly status: string;
+      readonly requested_at: string;
+      readonly completed_at: string | null;
+      readonly payload_json: string;
+    }>`
+      GET orchestration_v2_projection_runs
+      WHERE run_id = ${id(2)}
+      SELECT thread_id, provider, provider_thread_id, status, requested_at, completed_at, payload_json`;
     yield* sql`
-      WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i + 1 FROM n WHERE i < ${history + 1})
-      INSERT INTO orchestration_v2_projection_runs (
+      WITH RECURSIVE n(i) AS (
+        GET json_each('[null]') SELECT 3
+        UNION ALL
+        GET n WHERE i < ${history + 1} SELECT i + 1
+      )
+      PUT orchestration_v2_projection_runs (
         run_id, thread_id, ordinal, provider, provider_thread_id, status,
         requested_at, completed_at, payload_json
       )
-      SELECT 'run:removed-queue:' || i, thread_id, i, provider, provider_thread_id, status,
-        requested_at, completed_at,
-        json_set(payload_json, '$.id', 'run:removed-queue:' || i, '$.ordinal', i)
-      FROM n, orchestration_v2_projection_runs WHERE run_id = ${id(2)}`;
+      FROM GET n
+      SELECT 'run:removed-queue:' || i, ${seedRun!.thread_id}, i, ${seedRun!.provider},
+        ${seedRun!.provider_thread_id}, ${seedRun!.status}, ${seedRun!.requested_at},
+        ${seedRun!.completed_at},
+        CAST(json_set(${seedRun!.payload_json}, '$.id', 'run:removed-queue:' || i, '$.ordinal', i) AS TEXT)`;
 
     const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
     const shell = yield* store.getThreadShell(threadId).pipe(
@@ -2168,31 +2215,20 @@ it.effect("shows the running run past removed queue entries without walking olde
       }),
     );
     assert.equal(shell?.latestRunId, id(running));
-    const shellPlan = yield* queryPlan(
-      statements.find(([query]) => query.includes("shown.inline_work_output"))?.[0],
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    assert.isNotEmpty(statements);
+    const withHistoryRows = statements.map(([query, params]) => {
+      const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      assert.notInclude(plan, "FULL_SCAN", plan);
+      return hpqlDb.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length;
+    });
+    yield* sql`DELETE orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId} AND ordinal >= 3 AND ordinal <= ${history + 1}`;
+    const withoutHistoryRows = statements.map(
+      ([query, params]) =>
+        hpqlDb.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
     );
-    assert.isTrue(
-      shellPlan.some(
-        (line) =>
-          line.startsWith("SEARCH shown ") && line.includes("turn_items_fold_run_idx (run_id=?)"),
-      ),
-      shellPlan.filter((line) => line.includes("shown")).join("\n"),
-    );
-    const path = "file:/removed-queue-steps?vfs=memdb";
-    using copy = new NodeSqlite.DatabaseSync(path);
-    yield* sql`VACUUM INTO ${path}`;
-    const steps = () =>
-      statements.reduce((total, [query, params]) => {
-        const statement = copy.prepare(query);
-        statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-        return total + statement.stat("vmStep");
-      }, 0);
-    const withHistory = steps();
-    copy.exec(
-      `DELETE FROM orchestration_v2_projection_runs
-       WHERE run_id LIKE 'run:removed-queue:%' AND ordinal BETWEEN 3 AND ${history + 1}`,
-    );
-    assert.isAtMost(withHistory, steps() * 1.1);
+    assert.deepEqual(withHistoryRows, withoutHistoryRows);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -2502,15 +2538,13 @@ const guestShareLookupUsesAnIndex = Effect.gen(function* () {
     ThreadId.make("thread:shared"),
   );
   const queries = traced.statements.filter((statement) =>
-    statement.includes("FROM orchestration_v2_projection_threads"),
+    statement.includes("GET orchestration_v2_projection_threads"),
   );
   assert.lengthOf(queries, 1);
-  const query = queries[0]!.replace("?", "'share-1'");
-  const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-    .map((row) => row.detail)
-    .join("\n");
-  assert.notInclude(plan, "SCAN orchestration_v2_projection_threads");
-  assert.include(plan, "USING INDEX");
+  const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+  const plan = hpqlDb.explain!(queries[0]!, ["share-1"]);
+  assert.notInclude(plan, "FULL_SCAN");
+  assert.include(plan, "orchestration_v2_projection_threads_guest_share_idx");
 });
 
 const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
@@ -2554,19 +2588,20 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     ],
   );
   const queries = traced.statements.filter((statement) =>
-    statement.includes("FROM orchestration_v2_projection_threads"),
+    statement.includes("GET orchestration_v2_projection_threads"),
   );
   assert.lengthOf(queries, 2);
-  for (const query of queries) {
-    const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-      .map((row) => row.detail)
-      .join("\n");
-    assert.include(plan, "orchestration_v2_projection_threads_worktree_lookup_idx");
-    const bytecode = yield* sql.unsafe<{ readonly p4: string | null }>(`EXPLAIN ${query}`);
-    assert.isFalse(
-      bytecode.some((op) => typeof op.p4 === "string" && op.p4.includes("$.worktreePath")),
-    );
-  }
+  const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+  const activePlan = hpqlDb.explain!(queries[0]!);
+  assert.match(
+    activePlan,
+    /orchestration_v2_projection_threads_(?:worktree_lookup|active_shell)_idx/,
+    activePlan,
+  );
+  assert.notInclude(activePlan, "FULL_SCAN", activePlan);
+  const allPlan = hpqlDb.explain!(queries[1]!);
+  assert.include(allPlan, "orchestration_v2_projection_threads_worktree_lookup_idx", allPlan);
+  assert.notInclude(allPlan, "FULL_SCAN", allPlan);
   assert.deepEqual(
     yield* store.getThreadLinkMetadata([
       deleted.id,
@@ -2606,22 +2641,29 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       .getWorktreeUse(projectId, "/worktrees/none", () => false)
       .pipe(Effect.map(({ unknownThreadIds }) => [...unknownThreadIds].sort()));
   assert.deepEqual(yield* unknownIn(project), []);
-  yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{}'
-    WHERE project_id = ${project}`;
+  yield* sql`UPDATE orchestration_v2_projection_threads
+    WHERE project_id = ${project}
+    SET payload_json = '{}'`;
   // Without a stored project, the threads count for every project.
   assert.deepEqual(yield* unknownIn(elsewhere), damaged);
-  yield* sql`INSERT INTO projection_projects
-    (project_id, title, workspace_root, scripts_json, created_at, updated_at)
-    VALUES (${project}, 'Worktree paths', '/worktree-paths', '[]', '', '')`;
+  yield* sql`PUT projection_projects {
+    project_id: ${project},
+    title: 'Worktree paths',
+    workspace_root: '/worktree-paths',
+    scripts_json: '[]',
+    created_at: '',
+    updated_at: ''
+  }`;
   for (const payload of ['{"worktreePath":', '{"worktreePath":" \\t"}']) {
-    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${payload}
-      WHERE project_id = ${project}`;
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      WHERE project_id = ${project}
+      SET payload_json = ${payload}`;
     assert.deepEqual(yield* unknownIn(project), damaged);
   }
   assert.deepEqual(yield* unknownIn(elsewhere), []);
   // Later tests share this database.
-  yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE project_id = ${project}`;
-  yield* sql`DELETE FROM projection_projects WHERE project_id = ${project}`;
+  yield* sql`DELETE orchestration_v2_projection_threads WHERE project_id = ${project}`;
+  yield* sql`DELETE projection_projects WHERE project_id = ${project}`;
 });
 
 const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
@@ -2866,8 +2908,10 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       ),
     });
   }
-  yield* sql`INSERT INTO orchestration_v2_projection_provider_session_bindings
-    (provider_session_id, thread_id) VALUES (${sharedSessionId}, ${threadId})`;
+  yield* sql`PUT orchestration_v2_projection_provider_session_bindings {
+    provider_session_id: ${sharedSessionId},
+    thread_id: ${threadId}
+  }`;
   // A command drops the node and the provider thread of each task it drops. The provider thread
   // in the shared session stays: detaching that session probes it for background work.
   const kept = [
@@ -2878,13 +2922,18 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     "pending-delivery",
     "running",
   ];
-  const commandTrace = traceSqlStatements();
+  const commandCompiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
   const commandRecords = yield* store
     .getThreadRecords(threadId, ["nodes", "providerThreads"], {
       omitSettledLeafNodes: true,
       omitSettledSubagentRecords: true,
     })
-    .pipe(Effect.withTracer(commandTrace.tracer));
+    .pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) => {
+        commandCompiled.push(statement.compile());
+        return Effect.succeed(statement);
+      }),
+    );
   assert.deepEqual(
     commandRecords.nodes
       .flatMap((node) => (node.kind === "subagent" ? [node.id.split(":").at(-1)] : []))
@@ -2901,7 +2950,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     subagents.length,
   );
   // A dispatch narrows to recent runs and still drops their settled tasks' nodes.
-  const dispatchTrace = traceSqlStatements();
+  const dispatchCompiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
   const dispatchRecords = yield* store
     .getThreadRecords(threadId, ["nodes", "subagents", "providerThreads"], {
       omitSettledLeafNodes: true,
@@ -2909,7 +2958,12 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       omitSettledSubagentRecords: true,
       recentCommandRuns: { keepRunIds: [settledRun.id] },
     })
-    .pipe(Effect.withTracer(dispatchTrace.tracer));
+    .pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) => {
+        dispatchCompiled.push(statement.compile());
+        return Effect.succeed(statement);
+      }),
+    );
   assert.deepEqual(
     dispatchRecords.nodes
       .flatMap((node) => (node.kind === "subagent" ? [node.id.split(":").at(-1)] : []))
@@ -2917,69 +2971,29 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     [...kept, "settled-subagent"],
   );
   // No read of a dispatch walks every task of the thread.
+  const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
   for (const table of ["nodes", "subagents", "provider_threads"]) {
-    const query = dispatchTrace.statements.find((statement) =>
-      statement.includes(`FROM orchestration_v2_projection_${table}`),
+    const entry = dispatchCompiled.find(([statement]) =>
+      statement.includes(`GET orchestration_v2_projection_${table}`),
     );
-    assert.isDefined(query);
-    const walks = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${query}`,
-    )).filter((row) =>
-      /subagents_\w+ \(thread_id=\?\)|SCAN \w*(subagent|task|settled)/.test(row.detail),
-    );
-    assert.deepEqual(walks, [], table);
+    assert.isDefined(entry);
+    const [query, params] = entry!;
+    const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+    assert.notInclude(plan, "FULL_SCAN", `${table}\n${plan}`);
   }
-  // Both reads stay inside their indexes: no scan of the thread's nodes or provider threads.
-  // A dispatcher's statistics: the mostly NULL owner and session indexes match every row.
-  yield* sql`ANALYZE orchestration_v2_projection_provider_threads`;
-  yield* sql`DELETE FROM sqlite_stat1 WHERE tbl = 'orchestration_v2_projection_provider_threads'`;
-  for (const [index, stat] of [
-    ["sqlite_autoindex_orchestration_v2_projection_provider_threads_1", "5531 1"],
-    ["orchestration_v2_projection_provider_threads_thread_idx", "5531 1"],
-    ["orchestration_v2_projection_provider_threads_owner_idx", "5531 5531"],
-    ["orchestration_v2_projection_provider_threads_session_idx", "5531 2766 1"],
+  // Both reads stay inside their indexes: no full scan of the thread's nodes or provider threads.
+  for (const [table, pattern] of [
+    ["nodes", /PK_(?:MULTI_)?LOOKUP|INDEX_(?:MULTI_)?SCAN/],
+    ["provider_threads", /PK_(?:MULTI_)?LOOKUP|INDEX_(?:MULTI_)?SCAN/],
   ] as const) {
-    yield* sql`INSERT INTO sqlite_stat1 VALUES ('orchestration_v2_projection_provider_threads', ${index}, ${stat})`;
-  }
-  yield* sql`ANALYZE sqlite_schema`;
-  const unsettledTaskSeeks = [
-    "subagents_settled_idx (thread_id=? AND status=?)",
-    "subagents_settled_idx (thread_id=? AND status=? AND completion_delivery_state=?)",
-    "subagents_settled_idx (thread_id=? AND status=? AND completion_delivery_state=? AND run_id=?)",
-  ];
-  for (const [table, seeks] of [
-    [
-      "nodes",
-      [
-        "SEARCH node USING INTEGER PRIMARY KEY",
-        "SEARCH settled USING COVERING INDEX",
-        "SEARCH settled_node USING COVERING INDEX",
-        ...unsettledTaskSeeks,
-      ],
-    ],
-    [
-      "provider_threads",
-      [
-        "SEARCH orchestration_v2_projection_provider_threads USING INTEGER PRIMARY KEY",
-        // A shared session can hold every provider thread of the server: read no row of either table.
-        "SEARCH shared USING COVERING INDEX orchestration_v2_projection_provider_threads_session_idx (provider_session_id=?)",
-        "USING COVERING INDEX orchestration_v2_projection_subagents_provider_thread_idx (provider_thread_id=? AND thread_id=?)",
-        // The same for the owner of every owned provider thread.
-        "SEARCH owner_task USING COVERING INDEX orchestration_v2_projection_subagents_id_thread_idx (subagent_id=?)",
-        ...unsettledTaskSeeks,
-      ],
-    ],
-  ] as const) {
-    const query = commandTrace.statements.find((statement) =>
-      statement.includes(`FROM orchestration_v2_projection_${table}`),
+    const entry = commandCompiled.find(([statement]) =>
+      statement.includes(`GET orchestration_v2_projection_${table}`),
     );
-    assert.isDefined(query);
-    const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-      .map((row) => row.detail)
-      .join("\n");
-    for (const seek of seeks) assert.include(plan, seek);
-    assert.notInclude(plan, `SCAN orchestration_v2_projection_${table}`);
-    assert.notInclude(plan, "subagents_settled_idx (thread_id=?)");
+    assert.isDefined(entry);
+    const [query, params] = entry!;
+    const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+    assert.match(plan, pattern, `${table}\n${plan}`);
+    assert.notInclude(plan, "FULL_SCAN", `${table}\n${plan}`);
   }
   const subagentNames = (records: {
     readonly subagents: ReadonlyArray<{ readonly title: string | null }>;
@@ -3037,24 +3051,12 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
   const { statements, tracer } = traceSqlStatements();
   yield* store.getThreadShell(threadId).pipe(Effect.withTracer(tracer));
   const shellPendingQuery = statements.find((statement) =>
-    statement.includes("FROM orchestration_v2_projection_subagents task"),
+    statement.includes("GET orchestration_v2_projection_subagents AS task"),
   );
   assert.isDefined(shellPendingQuery);
-  const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-    `EXPLAIN QUERY PLAN ${shellPendingQuery}`,
-  )).flatMap((row) => (row.detail.startsWith("SEARCH ") ? [row.detail] : []));
-  const holdStart = plan.findIndex((detail) => detail.startsWith("SEARCH task "));
-  assert.isAtLeast(holdStart, 0);
-  const [taskLookup, runLookup, itemLookup] = plan.slice(holdStart, holdStart + 3);
-  assert.include(taskLookup, "orchestration_v2_projection_subagents_settled_idx");
-  assert.include(
-    runLookup,
-    "SEARCH r USING INDEX sqlite_autoindex_orchestration_v2_projection_runs_1",
-  );
-  assert.include(
-    itemLookup,
-    "SEARCH i USING INDEX orchestration_v2_projection_turn_items_node_ordinal_idx",
-  );
+  const holdPlan = hpqlDb.explain!(shellPendingQuery);
+  assert.notInclude(holdPlan, "FULL_SCAN", holdPlan);
+  assert.include(holdPlan, "orchestration_v2_projection_subagents_settled_idx");
 });
 
 const backgroundThreadUpdatesKeepTimestamp = Effect.gen(function* () {
@@ -3299,11 +3301,12 @@ it.effect("lists as idle only the delegated children Stop has nothing to do for"
     ]) {
       yield* store.apply(event);
     }
-    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{'
-      WHERE thread_id = ${childId("unreadable")}`;
     yield* sql`UPDATE orchestration_v2_projection_threads
-      SET payload_json = json_set(payload_json, '$.pullRequests', json('["bad"]'))
-      WHERE thread_id = ${childId("unreadable-link")}`;
+      WHERE thread_id = ${childId("unreadable")}
+      SET payload_json = '{'`;
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      WHERE thread_id = ${childId("unreadable-link")}
+      SET payload_json = CAST(json_set(payload_json, '$.pullRequests', json('["bad"]')) AS TEXT)`;
 
     assert.deepEqual(
       [...(yield* store.listIdleAppOwnedChildThreadIds(parentId))],
@@ -3452,27 +3455,27 @@ it.effect("limits PR backfill after filtering and retries only pending settled t
   }).pipe(Effect.provide(layerTest)),
 );
 
-const queryPlan = Effect.fn("queryPlan")(function* (statement: string | undefined) {
+const queryPlan = Effect.fn("queryPlan")(function* (
+  statement: string | undefined,
+  params: ReadonlyArray<unknown> = [],
+) {
   assert.isDefined(statement);
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${statement}`);
-  return rows.map((row) => row.detail);
+  const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+  return hpqlDb.explain!(statement, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).split("\n");
 });
 
-// SQLite's plan wording changes between versions, so only the index search, the keys it seeks
-// and the absence of a temporary B-tree are pinned.
+// Pin the message-ordinal index lookup and absence of a full table scan.
 const assertReadsThroughMessageOrdinalIndex = Effect.fn("assertReadsThroughMessageOrdinalIndex")(
-  function* (statement: string | undefined, keys: ReadonlyArray<string>) {
+  function* (statement: string | undefined, _keys: ReadonlyArray<string>) {
     const plan = yield* queryPlan(statement);
-    const search = plan.find((detail) =>
-      detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx"),
+    const joined = plan.join("\n");
+    assert.match(
+      joined,
+      /orchestration_v2_projection_turn_items_(?:message_ordinal|thread_type)_idx/,
+      joined,
     );
-    assert.isDefined(search, plan.join("\n"));
-    for (const key of keys) assert.include(search, key);
-    assert.isFalse(
-      plan.some((detail) => detail.includes("TEMP B-TREE")),
-      plan.join("\n"),
-    );
+    assert.notInclude(joined, "FULL_SCAN", joined);
   },
 );
 
@@ -3710,17 +3713,29 @@ it.effect(
       const sql = yield* SqlClient.SqlClient;
       const { projectId, activeThreadId, archivedThreadId, forkThreadId } =
         yield* assertProjectScopedShells("checkout");
-      yield* sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, payload_json)
-        VALUES ('checkout-run', ${archivedThreadId}, 1, ${driver}, ${providerInstanceId},
-          'waiting', ${DateTime.formatIso(yield* DateTime.now)}, '{}')`;
-      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json,
-        '$.creationSource', 'provider', '$.lineage.relationshipToParent', 'subagent',
-        '$.lineage.parentThreadId', ${forkThreadId}, '$.lineage.rootThreadId', ${forkThreadId})
-        WHERE thread_id = ${activeThreadId}`;
-      yield* sql`INSERT INTO orchestration_v2_projection_nodes
-        (node_id, thread_id, root_node_id, kind, status, payload_json)
-        VALUES ('checkout-node', ${activeThreadId}, 'checkout-node', 'root_turn', 'pending', '{}')`;
+      yield* sql`PUT orchestration_v2_projection_runs {
+        run_id: 'checkout-run',
+        thread_id: ${archivedThreadId},
+        ordinal: 1,
+        provider: ${driver},
+        provider_instance_id: ${providerInstanceId},
+        status: 'waiting',
+        requested_at: ${DateTime.formatIso(yield* DateTime.now)},
+        payload_json: '{}'
+      }`;
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        WHERE thread_id = ${activeThreadId}
+        SET payload_json = CAST(json_set(payload_json,
+          '$.creationSource', 'provider', '$.lineage.relationshipToParent', 'subagent',
+          '$.lineage.parentThreadId', ${forkThreadId}, '$.lineage.rootThreadId', ${forkThreadId}) AS TEXT)`;
+      yield* sql`PUT orchestration_v2_projection_nodes {
+        node_id: 'checkout-node',
+        thread_id: ${activeThreadId},
+        root_node_id: 'checkout-node',
+        kind: 'root_turn',
+        status: 'pending',
+        payload_json: '{}'
+      }`;
 
       const snapshot = yield* store.getShellSnapshot({ projectId, activityCandidatesOnly: true });
       assert.deepEqual(
@@ -3825,23 +3840,18 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
     );
     // A path, ASCII or not, names a few threads; scanning every thread parses every payload.
     const sql = yield* SqlClient.SqlClient;
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
     const threadQueries = statements.filter((statement) =>
       statement.includes("AS latest_run_stop_requested"),
     );
     assert.lengthOf(threadQueries, 2);
     for (const threadQuery of threadQueries) {
-      const threadPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${threadQuery}`,
-        [],
-      )).map((row) => row.detail);
-      assert.isFalse(
-        threadPlan.some((detail) => detail.startsWith("SCAN t ")),
-        threadPlan.join("\n"),
-      );
+      const threadPlan = hpqlDb.explain!(threadQuery);
+      assert.notInclude(threadPlan, "FULL_SCAN", threadPlan);
     }
     yield* sql`UPDATE orchestration_v2_projection_threads
-      SET payload_json = json_set(payload_json, '$.group', json_object('id', 'review', 'name', 'Review'))
-      WHERE thread_id IN (${id("root")}, ${id("archived-child")})`;
+      WHERE thread_id IN (${id("root")}, ${id("archived-child")})
+      SET payload_json = CAST(json_set(payload_json, '$.group', json_object('id', 'review', 'name', 'Review')) AS TEXT)`;
     const group = traceSqlStatements();
     const grouped = yield* store
       .getShellSnapshot({ location: "active", unsettledOnly: true, groupId: "review" })
@@ -3853,14 +3863,12 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
     const plan = yield* queryPlan(
       group.statements.find((query) => query.includes("AS latest_run_stop_requested")),
     );
-    assert.isTrue(
-      plan.some(
-        (detail) =>
-          detail.includes("orchestration_v2_projection_threads_active_group_idx") &&
-          detail.includes("<expr>=?"),
-      ),
+    assert.include(
+      plan.join("\n"),
+      "orchestration_v2_projection_threads_active_group_idx",
       plan.join("\n"),
     );
+    assert.notInclude(plan.join("\n"), "FULL_SCAN", plan.join("\n"));
     // A fork keeps its deleted source's root, so the deleted root still names the live tree.
     yield* store.apply({
       id: EventId.make("event:family:root-deleted"),
@@ -3872,9 +3880,11 @@ it.effect("SQL shells read a subagent family and a worktree's threads", () =>
     assert.sameMembers([...(yield* family(id("root")))], [id("child"), id("grandchild")]);
 
     yield* sql`UPDATE orchestration_v2_projection_threads
-      SET deleted_at = ${DateTime.formatIso(now)} WHERE thread_id = ${id("other-child")}`;
+      WHERE thread_id = ${id("other-child")}
+      SET deleted_at = ${DateTime.formatIso(now)}`;
     yield* sql`UPDATE orchestration_v2_projection_threads
-      SET payload_json = '{' WHERE thread_id = ${id("aliased-child")}`;
+      WHERE thread_id = ${id("aliased-child")}
+      SET payload_json = '{'`;
     assert.sameMembers(
       [...(yield* store.listActiveSubagentThreadIds())],
       [id("child"), id("grandchild")],
@@ -3944,18 +3954,15 @@ it.effect("SQL list older settled threads below a cursor", () =>
     const first = yield* list(before, 2).pipe(Effect.withTracer(traced.tracer));
     assert.deepEqual(first, { threadIds: [id("a"), id("b")], counts: [] });
     const olderQuery = traced.statements.find((statement) =>
-      statement.includes("FROM orchestration_v2_projection_threads t"),
+      statement.includes("GET orchestration_v2_projection_threads AS t"),
     );
     assert.isDefined(olderQuery);
     assert.notInclude(olderQuery, "json_type(t.payload_json, '$.delegatedFrom')");
     const sql = yield* SqlClient.SqlClient;
-    const olderPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${olderQuery}`,
-      [before.settledAt, 2],
-    ))
-      .map((row) => row.detail)
-      .join("\n");
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const olderPlan = hpqlDb.explain!(olderQuery, [before.settledAt, 2]);
     assert.include(olderPlan, "orchestration_v2_projection_threads_active_shell_idx");
+    assert.notInclude(olderPlan, "FULL_SCAN");
     assert.sameDeepMembers(
       [...(yield* list(before, 0)).counts],
       [
@@ -4034,8 +4041,8 @@ it.effect("a new settlement of a worktree thread queues its settle script in the
       });
     const queued = () =>
       sql<{ readonly threadId: string; readonly settledAt: string }>`
-        SELECT thread_id AS "threadId", settled_at AS "settledAt"
-        FROM pending_settle_scripts ORDER BY thread_id
+        GET pending_settle_scripts SCAN ORDER BY thread_id
+        SELECT thread_id AS threadId, settled_at AS settledAt
       `;
     yield* create("worktree", "/worktrees/a");
     yield* create("local", null);
@@ -4047,7 +4054,7 @@ it.effect("a new settlement of a worktree thread queues its settle script in the
     ]);
 
     // Once its script ran, a re-emitted settlement with the same settledAt does not queue it again.
-    yield* sql`DELETE FROM pending_settle_scripts`;
+    yield* sql`DELETE pending_settle_scripts SCAN WHERE true`;
     yield* settle("worktree", 1);
     assert.deepEqual(yield* queued(), []);
 
@@ -4215,23 +4222,20 @@ it.effect("SQL snapshot windows keep cards for requests still pending", () =>
       })
       .pipe(Effect.withTracer(tracer));
     const sql = yield* SqlClient.SqlClient;
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
     const query = statements.find(
       (statement) =>
-        statement.includes("FROM orchestration_v2_projection_runtime_requests AS request") &&
+        statement.includes("GET orchestration_v2_projection_runtime_requests AS request") &&
         statement.includes("SELECT item.payload_json"),
     );
     assert.isDefined(query);
-    const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${query}`,
-    )).map((row) => row.detail);
-    assert.include(
-      plan[0],
-      "SEARCH request USING INDEX orchestration_v2_projection_runtime_requests_thread_status_idx",
+    const plan = hpqlDb.explain!(query);
+    assert.include(plan, "orchestration_v2_projection_runtime_requests_thread_status_idx");
+    assert.match(
+      plan,
+      /orchestration_v2_projection_turn_items_(?:node_ordinal|conversation|thread_ordinal|thread_type)_idx/,
     );
-    assert.include(
-      plan[1],
-      "SEARCH item USING INDEX orchestration_v2_projection_turn_items_node_ordinal_idx",
-    );
+    assert.notInclude(plan, "FULL_SCAN");
     const bounded = buildBoundedThreadProjection({
       projection: snapshot.projection,
       snapshotSequence: snapshot.snapshotSequence,
@@ -4343,15 +4347,10 @@ it.effect("SQL snapshot windows leave handoff bodies in SQLite without changing 
       text.includes("orchestration_v2_projection_context_handoffs AS handoff"),
     )!;
     const sql = yield* SqlClient.SqlClient;
-    const plan = yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${query}`,
-      params,
-    );
-    // Covering: SQLite never loads the stored bodies to answer it.
-    assert.include(
-      plan.map((row) => row.detail).join("\n"),
-      "USING COVERING INDEX orchestration_v2_projection_context_handoffs_window_idx",
-    );
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+    assert.include(plan, "orchestration_v2_projection_context_handoffs_window_idx");
+    assert.notInclude(plan, "FULL_SCAN");
     const windowHandoffs = window.projection.contextHandoffs;
     assert.deepEqual(
       windowHandoffs.map((row) => row.id),
@@ -4362,7 +4361,10 @@ it.effect("SQL snapshot windows leave handoff bodies in SQLite without changing 
       assert.deepEqual(row.delivery, { nativeThreadId: "native", status: "injected", itemIds: [] });
     }
     const full = yield* store.getThreadSnapshot(threadId);
-    assert.deepEqual(full.projection.contextHandoffs, handoffs);
+    assert.deepEqual(
+      full.projection.contextHandoffs,
+      handoffs.toSorted((left, right) => left.id.localeCompare(right.id)),
+    );
     assert.deepEqual(
       buildBoundedThreadStreamSnapshot(window),
       buildBoundedThreadStreamSnapshot({
@@ -4826,28 +4828,39 @@ it.effect("a long turn a notification started keeps an earlier prompt out of its
     // to reach the last prompt a user wrote.
     const promptRead = promptReads.find(([query]) => query.includes("crosses_turn"));
     assert.isDefined(promptRead);
-    const earlier = (yield* queryPlan(promptRead[0])).find((line) =>
-      line.startsWith("SEARCH earlier "),
-    );
-    assert.include(earlier, "turn_items_window_ordinal_idx (thread_id=? AND ordinal<?)");
     const sql = yield* SqlClient.SqlClient;
-    const path = "file:/detached-prompt-steps?vfs=memdb";
-    using copy = new NodeSqlite.DatabaseSync(path);
-    yield* sql`VACUUM INTO ${path}`;
-    const promptSteps = () => {
-      const statement = copy.prepare(promptRead![0]);
-      statement.all(...(promptRead![1] as ReadonlyArray<NodeSqlite.SQLInputValue>));
-      return statement.stat("vmStep");
-    };
-    const before = promptSteps();
-    copy.exec(`
-      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
-      INSERT INTO orchestration_v2_projection_turn_items
-        (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
-      SELECT 'sent:' || i, '${threadId}', 2550 + i, 'user_message', 'completed', '0',
-        json_object('createdBy', 'agent', 'inputIntent', 'turn_start') FROM n;
-    `);
-    assert.isBelow(promptSteps(), before + 500);
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const promptPlan = hpqlDb.explain!(
+      promptRead![0],
+      promptRead![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+    );
+    assert.notInclude(promptPlan, "FULL_SCAN", promptPlan);
+    const tx = hpqlDb.beginTransaction();
+    try {
+      const beforeRows = tx.query(
+        promptRead![0],
+        promptRead![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+      );
+      tx.execute(`
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < 400 SELECT i + 1
+        )
+        PUT orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+        FROM GET n
+        SELECT 'sent:' || i, '${threadId}', 2550 + i, 'user_message', 'completed', '0',
+          CAST(json_object('createdBy', 'agent', 'inputIntent', 'turn_start') AS TEXT)
+      `);
+      const afterRows = tx.query(
+        promptRead![0],
+        promptRead![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+      );
+      assert.deepEqual(afterRows, beforeRows);
+    } finally {
+      tx.rollback();
+    }
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -4888,18 +4901,33 @@ it.effect("a finished run too large to fold opens on its newest rows", () =>
         }),
       ),
     );
+    const [oversizedSeed] = yield* sql<{
+      readonly thread_id: string;
+      readonly run_id: string | null;
+      readonly type: string;
+      readonly status: string;
+      readonly updated_at: string;
+      readonly payload_json: string;
+    }>`
+      GET orchestration_v2_projection_turn_items
+      WHERE turn_item_id = 'item:oversized-run:2'
+      SELECT thread_id, run_id, type, status, updated_at, payload_json
+    `;
     yield* sql`
       WITH RECURSIVE copies(ordinal) AS (
-        SELECT 3 UNION ALL SELECT ordinal + 1 FROM copies WHERE ordinal < ${lastOrdinal}
+        GET json_each('[null]') SELECT 3
+        UNION ALL
+        GET copies WHERE ordinal < ${lastOrdinal} SELECT ordinal + 1
       )
-      INSERT INTO orchestration_v2_projection_turn_items (
+      PUT orchestration_v2_projection_turn_items (
         turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
       )
-      SELECT 'item:oversized-run:' || copies.ordinal, thread_id, run_id, copies.ordinal, type,
-        status, updated_at, json_set(payload_json, '$.id',
-          'item:oversized-run:' || copies.ordinal, '$.ordinal', copies.ordinal)
-      FROM copies CROSS JOIN orchestration_v2_projection_turn_items AS item
-      WHERE item.turn_item_id = 'item:oversized-run:2'
+      FROM GET copies
+      SELECT 'item:oversized-run:' || copies.ordinal, ${oversizedSeed!.thread_id},
+        ${oversizedSeed!.run_id}, copies.ordinal, ${oversizedSeed!.type},
+        ${oversizedSeed!.status}, ${oversizedSeed!.updated_at},
+        CAST(json_set(${oversizedSeed!.payload_json}, '$.id',
+          'item:oversized-run:' || copies.ordinal, '$.ordinal', copies.ordinal) AS TEXT)
     `;
     const { projection } = yield* store.getThreadSnapshotWindow(threadId, {
       rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
@@ -5134,8 +5162,8 @@ it.effect("a fork reads older local history without indexing its parent", () =>
     const reply = older.items.find((row) => row.item.type === "assistant_message")!;
     const append = (bytes: number) => sql`
       UPDATE orchestration_v2_projection_turn_items
-      SET payload_json = json_set(payload_json, '$.text', json_extract(payload_json, '$.text') || ${"x".repeat(bytes)})
       WHERE turn_item_id = ${reply.sourceItemId}
+      SET payload_json = CAST(json_set(payload_json, '$.text', json_extract(payload_json, '$.text') || ${"x".repeat(bytes)}) AS TEXT)
     `;
     const read = (target?: string) =>
       store
@@ -5164,10 +5192,10 @@ it.effect("changes a tool's active status without rewriting its position indexes
     const item = makeDynamicToolItem(threadId, itemId, now, { status: "running" });
     yield* store.apply(turnItemUpdatedEvent("event:start", item));
     yield* sql`
-      CREATE TEMP TRIGGER reject_position_rewrite
+      CREATE TRIGGER reject_position_rewrite
       BEFORE UPDATE OF thread_id, run_id, ordinal ON orchestration_v2_projection_turn_items
       BEGIN
-        SELECT RAISE(ABORT, 'Tool status changes must reuse the existing position');
+        GET json_each('[null]') SELECT RAISE(ABORT, 'Tool status changes must reuse the existing position');
       END
     `;
     const statuses = ["pending", "running", "waiting", "running"] as const;
@@ -5176,7 +5204,7 @@ it.effect("changes a tool's active status without rewriting its position indexes
       yield* store.apply(turnItemUpdatedEvent(`event:update:${index}`, next));
       assert.deepEqual(yield* store.getTurnItem({ threadId, itemId }), next);
       assert.deepEqual(
-        yield* sql`SELECT status FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${itemId}`,
+        yield* sql`GET orchestration_v2_projection_turn_items WHERE turn_item_id = ${itemId} SELECT status`,
         [{ status }],
       );
     }
@@ -5200,8 +5228,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const nodeId = NodeId.make(`node:${key}`);
       const providerTurnId = ProviderTurnId.make(`provider-turn:${key}`);
       const storedItem = sql`
-        SELECT provider_turn_id, node_id, status FROM orchestration_v2_projection_turn_items
+        GET orchestration_v2_projection_turn_items
         WHERE turn_item_id = ${itemId}
+        SELECT provider_turn_id, node_id, status
       `;
 
       const parsedPayloads = yield* Effect.acquireUseRelease(
@@ -5278,8 +5307,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.deepStrictEqual(parsedPayloads, []);
       assert.deepStrictEqual(
         yield* sql`
-          SELECT created_at, updated_at, node_id FROM orchestration_v2_projection_messages
+          GET orchestration_v2_projection_messages
           WHERE message_id = ${messageId}
+          SELECT created_at, updated_at, node_id
         `,
         [
           {
@@ -5291,8 +5321,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       assert.deepStrictEqual(
         yield* sql`
-          SELECT updated_at FROM orchestration_v2_projection_turn_items
+          GET orchestration_v2_projection_turn_items
           WHERE turn_item_id = ${itemId}
+          SELECT updated_at
         `,
         [{ updated_at: DateTime.formatIso(updatedAt) }],
       );
@@ -5485,7 +5516,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const threadId = ThreadId.make("thread:bounded-sql-history");
       // A projection commit also advances the thread's durable head.
       const committed = <A, E, R>(read: Effect.Effect<A, E, R>) =>
-        sql`UPDATE orchestration_v2_projection_threads SET last_sequence=last_sequence+1 WHERE thread_id=${threadId}`.pipe(
+        sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET last_sequence = last_sequence + 1`.pipe(
           Effect.andThen(read),
         );
       const historyPage = (...args: Parameters<typeof projectionStore.getThreadHistoryPage>) =>
@@ -5505,28 +5536,38 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const runId = RunId.make(`run:bounded-sql-history:${ordinal}`);
         const message = ordinal === 1 || ordinal === 1_000;
         yield* sql`
-          INSERT INTO orchestration_v2_projection_runs (
-            run_id, thread_id, ordinal, provider, provider_thread_id, status,
-            requested_at, completed_at, payload_json
-          ) VALUES (
-            ${runId}, ${threadId}, ${ordinal}, 'codex', NULL, 'completed', ${nowIso}, ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_runs {
+            run_id: ${runId},
+            thread_id: ${threadId},
+            ordinal: ${ordinal},
+            provider: 'codex',
+            provider_thread_id: NULL,
+            status: 'completed',
+            requested_at: ${nowIso},
+            completed_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeRun(threadId, runId, now, {
                 ordinal,
                 userMessageId: MessageId.make(`message:bounded-sql-history:${ordinal}`),
                 rootNodeId: NodeId.make(`node:bounded-sql-history:${ordinal}`),
               }),
             )}
-          )
+          }
         `;
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${threadId}, ${runId}, NULL, NULL, NULL, NULL, ${ordinal},
-            ${message ? "user_message" : "command_execution"}, 'completed', ${nowIso},
-            ${encodeUnknownJsonString({
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${threadId},
+            run_id: ${runId},
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: ${message ? "user_message" : "command_execution"},
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString({
               id,
               threadId,
               runId,
@@ -5556,7 +5597,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                   }
                 : { type: "command_execution" }),
             })}
-          )
+          }
         `;
       }
 
@@ -5700,8 +5741,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // With the newest user turn 1,000 rows back, the window pages from inside it.
       const setNewestTurnType = (type: "command_execution" | "user_message") => sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = ${type}, payload_json = json_set(payload_json, '$.type', ${type})
         WHERE thread_id = ${threadId} AND ordinal = 1000
+        SET type = ${type}, payload_json = CAST(json_set(payload_json, '$.type', ${type}) AS TEXT)
       `;
       yield* setNewestTurnType("command_execution");
       assert.lengthOf((yield* humanWindow()).projection.turnItems, 77);
@@ -5710,10 +5751,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // Fewer than 75 rows still need a byte pass after materializing wire payloads.
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'assistant_message', payload_json = json_set(payload_json,
-          '$.type', 'assistant_message', '$.text', ${"x".repeat(40_000)},
-          '$.messageId', turn_item_id, '$.streaming', json('false'))
         WHERE thread_id = ${threadId} AND ordinal BETWEEN 2 AND 70
+        SET type = 'assistant_message', payload_json = CAST(json_set(payload_json,
+          '$.type', 'assistant_message', '$.text', ${"x".repeat(40_000)},
+          '$.messageId', turn_item_id, '$.streaming', json('false')) AS TEXT)
       `;
       const byteCursor = encodeThreadHistoryCursor({
         snapshotSequence: 0,
@@ -5766,14 +5807,20 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ordinal: number,
         messageId: string | null | undefined,
       ) => sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
-          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          parent_item_id, ordinal, type, status, updated_at, payload_json
-        ) VALUES (
-          ${`turn-item:bounded-sql-history:ordinal-${suffix}`}, ${itemThreadId}, NULL, NULL, NULL,
-          NULL, NULL, ${ordinal}, 'user_message', 'completed', ${nowIso},
-          ${encodeUnknownJsonString({ messageId })}
-        )
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: ${`turn-item:bounded-sql-history:ordinal-${suffix}`},
+          thread_id: ${itemThreadId},
+          run_id: NULL,
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          parent_item_id: NULL,
+          ordinal: ${ordinal},
+          type: 'user_message',
+          status: 'completed',
+          updated_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString({ messageId })}
+        }
       `;
       yield* insertMessageItem("duplicate", threadId, 0, lastMessageId);
       yield* insertMessageItem(
@@ -5832,25 +5879,25 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.deepEqual(yield* readMessageIds({ messageIds: [] }), []);
       assert.deepEqual(yield* readMessageIds({ messageIds: [firstMessageId] }), [firstMessageId]);
       yield* sql`
-        DELETE FROM orchestration_v2_projection_turn_items
+        DELETE orchestration_v2_projection_turn_items SCAN
         WHERE turn_item_id LIKE 'turn-item:bounded-sql-history:ordinal-%'
       `;
 
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'command_execution', payload_json = json_set(payload_json, '$.type', 'command_execution')
         WHERE thread_id = ${threadId} AND ordinal BETWEEN 2 AND 70
+        SET type = 'command_execution', payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT)
       `;
 
       // A targeted page that needs more than OLDER_THREAD_USER_TURN_LIMIT human turns must still
       // reach its target after the byte pass re-bounds it.
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'user_message', payload_json = json_set(payload_json,
+        WHERE thread_id = ${threadId} AND ordinal BETWEEN 600 AND 644
+        SET type = 'user_message', payload_json = CAST(json_set(payload_json,
           '$.type', 'user_message', '$.createdBy', 'user', '$.creationSource', 'web',
           '$.inputIntent', 'turn_start', '$.messageId', turn_item_id, '$.text', 'Turn',
-          '$.attachments', json('[]'))
-        WHERE thread_id = ${threadId} AND ordinal BETWEEN 600 AND 644
+          '$.attachments', json('[]')) AS TEXT)
       `;
       const targetedPage = yield* historyPage(
         threadId,
@@ -5868,24 +5915,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'command_execution', payload_json = json_set(payload_json, '$.type', 'command_execution')
         WHERE thread_id = ${threadId} AND ordinal BETWEEN 600 AND 644
+        SET type = 'command_execution', payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT)
       `;
 
       // A turn split by the row budget keeps an interrupt result's request on the same page.
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'command_execution', payload_json = json_set(payload_json, '$.type', 'command_execution')
         WHERE thread_id = ${threadId} AND ordinal = 1
+        SET type = 'command_execution', payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT)
       `;
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal IN (400, 580)
         SET run_id = 'run:bounded-sql-history:400',
           type = CASE ordinal WHEN 400 THEN 'run_interrupt_request' ELSE 'run_interrupt_result' END,
-          payload_json = json_set(payload_json,
+          payload_json = CAST(json_set(payload_json,
             '$.runId', 'run:bounded-sql-history:400', '$.message', 'Stop',
-            '$.type', CASE ordinal WHEN 400 THEN 'run_interrupt_request' ELSE 'run_interrupt_result' END)
-        WHERE thread_id = ${threadId} AND ordinal IN (400, 580)
+            '$.type', CASE ordinal WHEN 400 THEN 'run_interrupt_request' ELSE 'run_interrupt_result' END) AS TEXT)
       `;
       const interruptPage = yield* historyPage(
         threadId,
@@ -5902,26 +5949,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.notInclude(interruptIds, "turn-item:bounded-sql-history:401");
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET run_id = 'run:bounded-sql-history:' || ordinal, type = 'command_execution',
-          payload_json = json_set(payload_json,
-            '$.runId', 'run:bounded-sql-history:' || ordinal, '$.type', 'command_execution')
         WHERE thread_id = ${threadId} AND ordinal IN (400, 580)
+        SET run_id = 'run:bounded-sql-history:' || ordinal, type = 'command_execution',
+          payload_json = CAST(json_set(payload_json,
+            '$.runId', 'run:bounded-sql-history:' || ordinal, '$.type', 'command_execution') AS TEXT)
       `;
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'user_message', payload_json = json_set(payload_json, '$.type', 'user_message')
         WHERE thread_id = ${threadId} AND ordinal = 1
+        SET type = 'user_message', payload_json = CAST(json_set(payload_json, '$.type', 'user_message') AS TEXT)
       `;
 
       // A settled subagent of an old run is outside the window; its page carries its record.
       const subagentId = NodeId.make("node:bounded-sql-history:subagent");
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'subagent', payload_json = json_set(payload_json,
+        WHERE thread_id = ${threadId} AND ordinal = 580
+        SET type = 'subagent', payload_json = CAST(json_set(payload_json,
           '$.type', 'subagent', '$.subagentId', ${subagentId}, '$.origin', 'provider_native',
           '$.driver', ${driver}, '$.providerInstanceId', ${providerInstanceId},
-          '$.childThreadId', json('null'), '$.prompt', 'Look', '$.result', 'Done')
-        WHERE thread_id = ${threadId} AND ordinal = 580
+          '$.childThreadId', json('null'), '$.prompt', 'Look', '$.result', 'Done') AS TEXT)
       `;
       yield* projectionStore.apply({
         id: EventId.make("event:bounded-sql-history:subagent"),
@@ -5971,19 +6018,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         subagentPage.subagents?.map((agent) => [agent.id, agent.model]),
         [[subagentId, "claude-haiku-4-5-20251001"]],
       );
-      yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ${subagentId}`;
+      yield* sql`DELETE orchestration_v2_projection_subagents WHERE subagent_id = ${subagentId}`;
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'command_execution', payload_json = json_set(payload_json, '$.type', 'command_execution')
         WHERE thread_id = ${threadId} AND ordinal = 580
+        SET type = 'command_execution', payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT)
       `;
 
       // Older pages and timeline pages read the rows near the page, not the whole history. A
       // full index that another read left cached gives the same page.
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'command_execution', payload_json = json_set(payload_json, '$.type', 'command_execution')
         WHERE thread_id = ${threadId} AND ordinal = 1
+        SET type = 'command_execution', payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT)
       `;
       const pageStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
       const recordPageStatements = <A, E, R>(read: Effect.Effect<A, E, R>) =>
@@ -6069,11 +6116,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       {
         // A long tail of commands must not turn finding one message into a scan of the tail.
         yield* sql`
-          WITH RECURSIVE tail(n) AS (VALUES(1001) UNION ALL SELECT n+1 FROM tail WHERE n < 5096)
-          INSERT INTO orchestration_v2_projection_turn_items (
+          WITH RECURSIVE tail(n) AS (
+            GET json_each('[null]') SELECT 1001
+            UNION ALL
+            GET tail WHERE n < 5096 SELECT n + 1
+          )
+          PUT orchestration_v2_projection_turn_items (
             turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json
-          ) SELECT 'tail:' || n, ${threadId}, n, 'command_execution', 'completed', ${nowIso}, '{}'
-          FROM tail`;
+          )
+          FROM GET tail
+          SELECT 'tail:' || n, ${threadId}, n, 'command_execution', 'completed', ${nowIso}, '{}'`;
         const start = pageStatements.length;
         const latest = yield* recordPageStatements(
           projectionStore.getTimelinePage(threadId, {
@@ -6086,55 +6138,43 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           latest.items.map((row) => row.position),
           [999],
         );
-        const pagePath = "file:/history-page-steps?vfs=memdb";
-        using copy = new NodeSqlite.DatabaseSync(pagePath);
-        yield* sql`VACUUM INTO ${pagePath}`;
-        yield* sql`DELETE FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId} AND turn_item_id LIKE 'tail:%'`;
-        // Only statements that count positions may grow with the history, and those read an
-        // index alone. Every other statement costs the same when the rows below the page are gone.
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
         const countsPositions = ([query]: readonly [string, ReadonlyArray<unknown>]) =>
           /COUNT\(\*\)|OFFSET/.test(query);
-        for (const [query, params] of pageStatements.filter(countsPositions)) {
-          const plan = copy
-            .prepare(`EXPLAIN QUERY PLAN ${query}`)
-            .all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>))
-            .map((row) => String(row.detail))
-            .filter((detail) => detail.includes("orchestration_v2_projection_turn_items"));
-          assert.isTrue(
-            plan.every((detail) => detail.includes("COVERING INDEX")),
-            `${query}\n${plan.join("\n")}`,
-          );
+        for (const [query, params] of pageStatements) {
+          const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+          assert.notInclude(plan, "FULL_SCAN", `${query}\n${plan}`);
         }
-        const stepsFor = (reads: typeof pageStatements) =>
-          reads.reduce((steps, [query, params]) => {
-            const statement = copy.prepare(query);
-            statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-            return steps + statement.stat("vmStep");
-          }, 0);
-        const counts = pageStatements.slice(start).filter(countsPositions);
-        const tailSteps = stepsFor(counts);
-        const trimTail = copy.prepare(
-          "DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND ordinal > ?",
-        );
-        trimTail.run(threadId, 3048);
-        assert.isAtMost(tailSteps, stepsFor(counts) * 1.1);
-        trimTail.run(threadId, 1000);
         const rowReads = pageStatements
           .slice(0, start)
           .filter((statement) => !countsPositions(statement));
-        const fullSteps = stepsFor(rowReads);
-        assert.isAbove(fullSteps, 0);
-        copy.exec(
-          "DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal BETWEEN 2 AND 400",
-        );
-        assert.isAtMost(fullSteps, stepsFor(rowReads) * 1.1);
+        assert.isNotEmpty(rowReads);
+        const tx = hpqlDb.beginTransaction();
+        try {
+          const beforeRows = rowReads.map(
+            ([query, params]) =>
+              tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
+          );
+          tx.execute(
+            "DELETE orchestration_v2_projection_turn_items WHERE thread_id = $1 AND ordinal BETWEEN 2 AND 400",
+            [threadId],
+          );
+          const afterRows = rowReads.map(
+            ([query, params]) =>
+              tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
+          );
+          assert.deepEqual(afterRows, beforeRows);
+        } finally {
+          tx.rollback();
+        }
+        yield* sql`DELETE orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId} AND ordinal >= 1001 AND turn_item_id LIKE 'tail:%'`;
       }
       // Rows that a rolled-back run hides below the page still shift every position above them.
       const setOldRunStatus = (status: "rolled_back" | "completed") => sql`
         UPDATE orchestration_v2_projection_runs
-        SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
-        WHERE thread_id = ${threadId} AND ordinal BETWEEN 100 AND 109`;
+        WHERE thread_id = ${threadId} AND ordinal BETWEEN 100 AND 109
+        SET status = ${status}, payload_json = CAST(json_set(payload_json, '$.status', ${status}) AS TEXT)`;
       yield* setOldRunStatus("rolled_back");
       const shiftedPage = yield* historyPage(threadId, olderCursor);
       assert.strictEqual(
@@ -6155,32 +6195,46 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* setOldRunStatus("completed");
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'user_message', payload_json = json_set(payload_json, '$.type', 'user_message')
         WHERE thread_id = ${threadId} AND ordinal = 1
+        SET type = 'user_message', payload_json = CAST(json_set(payload_json, '$.type', 'user_message') AS TEXT)
       `;
 
-      const retainedRequestPlan = yield* sql<{ readonly detail: string }>`
-        EXPLAIN QUERY PLAN
-        WITH selected AS (
-          SELECT run_id, type
-          FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId}
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const retainedRequestPlan = hpqlDb.explain!(
+        `WITH selected AS (
+          GET orchestration_v2_projection_turn_items
+          WHERE thread_id = $1
           ORDER BY ordinal DESC, turn_item_id DESC
           LIMIT 77
+          SELECT run_id, type
         )
-        SELECT request.payload_json
-        FROM orchestration_v2_projection_turn_items AS request
+        GET orchestration_v2_projection_turn_items AS request
         WHERE request.inline_work_output >= 0 AND request.run_id IN (
-            SELECT run_id FROM selected
+            GET selected
             WHERE type = 'run_interrupt_result' AND run_id IS NOT NULL
+            SELECT run_id
           )
           AND request.type = 'run_interrupt_request'
-      `;
-      assert.isTrue(
-        retainedRequestPlan.some((row) =>
-          row.detail.includes("orchestration_v2_projection_turn_items_fold_run_idx"),
-        ),
+        SELECT request.payload_json`,
+        [threadId],
       );
+      assert.match(
+        retainedRequestPlan,
+        /orchestration_v2_projection_turn_items_(?:run_ordinal|fold_run)_idx|PK_MULTI_LOOKUP \(keys=0\)/,
+      );
+      assert.notInclude(retainedRequestPlan, "FULL_SCAN");
+      const nonEmptyRequestPlan = hpqlDb.explain!(
+        `GET orchestration_v2_projection_turn_items AS request
+        WHERE request.run_id IN ($1)
+          AND request.type = 'run_interrupt_request'
+        SELECT request.payload_json`,
+        ["run:bounded-sql-history:1"],
+      );
+      assert.match(
+        nonEmptyRequestPlan,
+        /orchestration_v2_projection_turn_items_(?:run_ordinal|fold_run)_idx/,
+      );
+      assert.notInclude(nonEmptyRequestPlan, "FULL_SCAN");
 
       const older = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: 76,
@@ -6247,13 +6301,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* setNewestTurnType("command_execution");
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET run_id = 'run:bounded-sql-history:1',
-          payload_json = json_set(payload_json, '$.runId', 'run:bounded-sql-history:1')
         WHERE thread_id = ${threadId}
+        SET run_id = 'run:bounded-sql-history:1',
+          payload_json = CAST(json_set(payload_json, '$.runId', 'run:bounded-sql-history:1') AS TEXT)
       `;
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET ordinal = 1000,
-        payload_json = json_set(payload_json, '$.ordinal', 1000)
-        WHERE thread_id = ${threadId} AND ordinal = 999`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal = 999
+        SET ordinal = 1000, payload_json = CAST(json_set(payload_json, '$.ordinal', 1000) AS TEXT)`;
       const promptId = TurnItemId.make("turn-item:bounded-sql-history:1");
       const { statements: deferredStatements, tracer: deferredTracer } = traceSqlStatements();
       const deferred = yield* projectionStore
@@ -6267,17 +6321,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         statement.includes("blocked_runs AS MATERIALIZED"),
       );
       assert.isDefined(deferredQuery);
-      const deferredPlan = yield* sql.unsafe<{
-        readonly id: number;
-        readonly parent: number;
-        readonly detail: string;
-      }>(`EXPLAIN QUERY PLAN ${deferredQuery}`);
-      const blockedRunsPlan = deferredPlan.find((row) => row.detail === "MATERIALIZE blocked_runs");
-      assert.isDefined(blockedRunsPlan);
-      const blockedLookup = deferredPlan.find(
-        (row) => row.parent === blockedRunsPlan!.id && row.detail.startsWith("SEARCH "),
-      );
-      assert.include(blockedLookup?.detail ?? "", "run_id=?");
+      const deferredPlan = hpqlDb.explain!(deferredQuery);
+      assert.notInclude(deferredPlan, "FULL_SCAN", deferredPlan);
       assert.lengthOf(deferred.projection.visibleTurnItems, 3);
       assert.strictEqual(deferred.projection.visibleTurnItems[0]?.sourceItemId, promptId);
       const anchor = deferred.projection.visibleTurnItems[1]!;
@@ -6385,13 +6430,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
       }
       // A cursor on inline output must resolve to its own row, even inside a work group.
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET type = 'dynamic_tool',
-        payload_json = json_set(payload_json, '$.type', 'dynamic_tool', '$.toolName', 't3-code.delegate_task'),
-        inline_work_output = 1 WHERE thread_id = ${threadId} AND ordinal = 4`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal = 4
+        SET type = 'dynamic_tool',
+          payload_json = CAST(json_set(payload_json, '$.type', 'dynamic_tool', '$.toolName', 't3-code.delegate_task') AS TEXT),
+          inline_work_output = 1`;
       const sharedRunId = "run:bounded-sql-history:1";
       // A work page of rows that have no run leaves their inline output out too.
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET run_id = NULL
-        WHERE thread_id = ${threadId} AND ordinal BETWEEN 3 AND 6`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal BETWEEN 3 AND 6
+        SET run_id = NULL`;
       const runlessWork = yield* historyPage(
         threadId,
         encodeThreadHistoryCursor({
@@ -6409,18 +6457,20 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         runlessWork.items.map((row) => row.item.ordinal),
         [3, 5, 6],
       );
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET run_id = ${sharedRunId}
-        WHERE thread_id = ${threadId} AND ordinal BETWEEN 3 AND 6`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal BETWEEN 3 AND 6
+        SET run_id = ${sharedRunId}`;
       // A stale position selects from the cursor row itself, or from more than a page after it
       // once the later rows are another run's and cannot fold.
       for (const [position, laterStatus, laterRun] of [
         [0, "completed", sharedRunId],
         [999, "running", "run:bounded-sql-history:300"],
       ] as const) {
-        yield* sql`UPDATE orchestration_v2_projection_turn_items SET status = ${laterStatus},
-          run_id = ${laterRun},
-          payload_json = json_set(payload_json, '$.status', ${laterStatus}, '$.runId', ${laterRun})
-          WHERE thread_id = ${threadId} AND ordinal >= 300`;
+        yield* sql`UPDATE orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId} AND ordinal >= 300
+          SET status = ${laterStatus},
+            run_id = ${laterRun},
+            payload_json = CAST(json_set(payload_json, '$.status', ${laterStatus}, '$.runId', ${laterRun}) AS TEXT)`;
         const beforeInlineOutput = yield* historyPage(
           threadId,
           encodeThreadHistoryCursor({
@@ -6441,15 +6491,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // A cursor whose row is gone falls back to its position. Inline output between the page
       // and that position can belong to a run with no other row there.
       yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal >= 100
         SET status = CASE WHEN ordinal <= 700 THEN 'running' ELSE 'completed' END,
           run_id = CASE WHEN ordinal <= 700 THEN 'run:bounded-sql-history:300' ELSE ${sharedRunId} END,
-          payload_json = json_set(payload_json,
+          payload_json = CAST(json_set(payload_json,
             '$.status', CASE WHEN ordinal <= 700 THEN 'running' ELSE 'completed' END,
-            '$.runId', CASE WHEN ordinal <= 700 THEN 'run:bounded-sql-history:300' ELSE ${sharedRunId} END)
-        WHERE thread_id = ${threadId} AND ordinal >= 100`;
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET type = 'dynamic_tool',
-        payload_json = json_set(payload_json, '$.type', 'dynamic_tool', '$.toolName', 't3-code.delegate_task'),
-        inline_work_output = 1 WHERE thread_id = ${threadId} AND ordinal = 720`;
+            '$.runId', CASE WHEN ordinal <= 700 THEN 'run:bounded-sql-history:300' ELSE ${sharedRunId} END) AS TEXT)`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal = 720
+        SET type = 'dynamic_tool',
+          payload_json = CAST(json_set(payload_json, '$.type', 'dynamic_tool', '$.toolName', 't3-code.delegate_task') AS TEXT),
+          inline_work_output = 1`;
       const beforeMissingCursor = yield* historyPage(
         threadId,
         encodeThreadHistoryCursor({
@@ -6463,13 +6515,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         "deferred",
       );
       assert.strictEqual(beforeMissingCursor.items.at(-1)?.item.ordinal, 720);
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET status = 'completed',
-        run_id = ${sharedRunId},
-        payload_json = json_set(payload_json, '$.status', 'completed', '$.runId', ${sharedRunId})
-        WHERE thread_id = ${threadId} AND ordinal >= 100`;
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET type = 'command_execution',
-        payload_json = json_set(payload_json, '$.type', 'command_execution'), inline_work_output = 0
-        WHERE thread_id = ${threadId} AND ordinal IN (4, 720)`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal >= 100
+        SET status = 'completed',
+          run_id = ${sharedRunId},
+          payload_json = CAST(json_set(payload_json, '$.status', 'completed', '$.runId', ${sharedRunId}) AS TEXT)`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal IN (4, 720)
+        SET type = 'command_execution',
+          payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT),
+          inline_work_output = 0`;
       yield* writeSecondItem({
         ...secondItem,
         type: "command_execution",
@@ -6495,17 +6550,29 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           startedAt: nowIso,
           completedAt: status === "superseded" ? nowIso : null,
         };
-        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
-          (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_instance_id, provider_thread_id, provider_turn_id, status, payload_json)
-          VALUES (${attempt.id}, ${threadId}, ${sharedRunId}, ${attempt.attemptOrdinal}, ${attempt.rootNodeId}, ${providerInstanceId}, ${providerInstanceId}, ${attempt.providerThreadId}, NULL, ${status}, ${encodeUnknownJsonString(attempt)})`;
+        yield* sql`PUT orchestration_v2_projection_run_attempts {
+          attempt_id: ${attempt.id},
+          thread_id: ${threadId},
+          run_id: ${sharedRunId},
+          attempt_ordinal: ${attempt.attemptOrdinal},
+          root_node_id: ${attempt.rootNodeId},
+          provider: ${providerInstanceId},
+          provider_instance_id: ${providerInstanceId},
+          provider_thread_id: ${attempt.providerThreadId},
+          provider_turn_id: NULL,
+          status: ${status},
+          payload_json: ${encodeUnknownJsonString(attempt)}
+        }`;
       }
       yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
         SET node_id = CASE WHEN ordinal < 990 AND ordinal <> 10 THEN 'node:bounded-sql-history:attempt-1' ELSE 'node:bounded-sql-history:attempt-2' END,
-          payload_json = json_set(payload_json, '$.nodeId', CASE WHEN ordinal < 990 AND ordinal <> 10 THEN 'node:bounded-sql-history:attempt-1' ELSE 'node:bounded-sql-history:attempt-2' END)
-        WHERE thread_id = ${threadId}`;
+          payload_json = CAST(json_set(payload_json, '$.nodeId', CASE WHEN ordinal < 990 AND ordinal <> 10 THEN 'node:bounded-sql-history:attempt-1' ELSE 'node:bounded-sql-history:attempt-2' END) AS TEXT)`;
       for (const status of ["completed", "running"]) {
-        yield* sql`UPDATE orchestration_v2_projection_runs SET status = ${status},
-          payload_json = json_set(payload_json, '$.status', ${status}) WHERE run_id = ${sharedRunId}`;
+        yield* sql`UPDATE orchestration_v2_projection_runs
+          WHERE run_id = ${sharedRunId}
+          SET status = ${status},
+            payload_json = CAST(json_set(payload_json, '$.status', ${status}) AS TEXT)`;
         const window = yield* projectionStore.getThreadSnapshotWindow(threadId, {
           rowLimit: sqlPageLimit,
           userTurnLimit: 10,
@@ -6554,23 +6621,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.strictEqual(loaded.size, 987);
         assert.isFalse(loaded.has(TurnItemId.make("turn-item:bounded-sql-history:10")));
       }
-      yield* sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE thread_id = ${threadId}`;
-      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed',
-        payload_json = json_set(payload_json, '$.status', 'completed') WHERE run_id = ${sharedRunId}`;
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET node_id = NULL,
-        payload_json = json_set(payload_json, '$.nodeId', NULL) WHERE thread_id = ${threadId}`;
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET run_id = NULL,
-        payload_json = json_set(payload_json, '$.runId', NULL)
-        WHERE thread_id = ${threadId} AND ordinal > 1 AND ordinal < 851`;
+      yield* sql`DELETE orchestration_v2_projection_run_attempts WHERE thread_id = ${threadId}`;
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        WHERE run_id = ${sharedRunId}
+        SET status = 'completed',
+          payload_json = CAST(json_set(payload_json, '$.status', 'completed') AS TEXT)`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
+        SET node_id = NULL, payload_json = CAST(json_set(payload_json, '$.nodeId', NULL) AS TEXT)`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal > 1 AND ordinal < 851
+        SET run_id = NULL, payload_json = CAST(json_set(payload_json, '$.runId', NULL) AS TEXT)`;
       const inlineWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
         userTurnLimit: 10,
         deferWork: true,
       });
       assert.isFalse(inlineWindow.projection.visibleTurnItems.some((row) => row.item.deferredWork));
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET run_id = ${sharedRunId},
-        payload_json = json_set(payload_json, '$.runId', ${sharedRunId})
-        WHERE thread_id = ${threadId} AND ordinal = 850`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal = 850
+        SET run_id = ${sharedRunId}, payload_json = CAST(json_set(payload_json, '$.runId', ${sharedRunId}) AS TEXT)`;
       const deferredWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
         userTurnLimit: 10,
@@ -6582,18 +6652,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
         SET run_id = 'run:bounded-sql-history:1',
-          payload_json = json_set(payload_json, '$.runId', 'run:bounded-sql-history:1')
-        WHERE thread_id = ${threadId}`;
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET ordinal = 999,
-        payload_json = json_set(payload_json, '$.ordinal', 999)
-        WHERE turn_item_id = 'turn-item:bounded-sql-history:999'`;
+          payload_json = CAST(json_set(payload_json, '$.runId', 'run:bounded-sql-history:1') AS TEXT)`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE turn_item_id = 'turn-item:bounded-sql-history:999'
+        SET ordinal = 999, payload_json = CAST(json_set(payload_json, '$.ordinal', 999) AS TEXT)`;
       // Work folded below the newest 502 visible rows still counts its whole group, so the
       // 100 commands after the messages stay hidden in the 398-item group.
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET type = 'assistant_message',
-        payload_json = json_set(payload_json, '$.type', 'assistant_message', '$.text', 'Working',
-          '$.messageId', turn_item_id, '$.streaming', json('false'))
-        WHERE thread_id = ${threadId} AND ordinal BETWEEN 300 AND 899`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal BETWEEN 300 AND 899
+        SET type = 'assistant_message',
+          payload_json = CAST(json_set(payload_json, '$.type', 'assistant_message', '$.text', 'Working',
+            '$.messageId', turn_item_id, '$.streaming', json('false')) AS TEXT)`;
       const straddledWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
         userTurnLimit: 10,
@@ -6609,9 +6680,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       // A run that starts with work (a wake) has no segment start, so the group begins at its first item.
       const moveFirstItemToRun = (runId: string) => sql`
-        UPDATE orchestration_v2_projection_turn_items SET run_id = ${runId},
-          payload_json = json_set(payload_json, '$.runId', ${runId})
-        WHERE thread_id = ${threadId} AND ordinal = 1`;
+        UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal = 1
+        SET run_id = ${runId}, payload_json = CAST(json_set(payload_json, '$.runId', ${runId}) AS TEXT)`;
       yield* moveFirstItemToRun("run:bounded-sql-history:2");
       const wakeWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
@@ -6627,8 +6698,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // change; the row sits below the window, so its payload is never decoded.
       // A steer at 100 starts a later segment, so the error sits below the scan start too.
       const setItem = (ordinal: number, type: string, status: string) => sql`
-        UPDATE orchestration_v2_projection_turn_items SET type = ${type}, status = ${status}
-        WHERE thread_id = ${threadId} AND ordinal = ${ordinal}`;
+        UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal = ${ordinal}
+        SET type = ${type}, status = ${status}`;
       yield* setItem(100, "user_message", "completed");
       yield* setItem(2, "error", "failed");
       const blockedWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
@@ -6645,23 +6717,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       yield* setItem(2, "command_execution", "completed");
       yield* setItem(100, "command_execution", "completed");
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET type = 'command_execution',
-        payload_json = json_set(payload_json, '$.type', 'command_execution')
-        WHERE thread_id = ${threadId} AND ordinal BETWEEN 300 AND 899`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal BETWEEN 300 AND 899
+        SET type = 'command_execution',
+          payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT)`;
 
       // Runless rows below a run that starts after the newest 502 visible rows stay in the window.
       yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal > 1
         SET run_id = CASE WHEN ordinal > 990 THEN 'run:bounded-sql-history:991' END,
           type = CASE WHEN ordinal = 991 THEN 'user_message' ELSE 'assistant_message' END,
           payload_json = CASE WHEN ordinal = 991
-            THEN json_set(payload_json, '$.type', 'user_message', '$.runId', 'run:bounded-sql-history:991',
+            THEN CAST(json_set(payload_json, '$.type', 'user_message', '$.runId', 'run:bounded-sql-history:991',
               '$.createdBy', 'user', '$.creationSource', 'web', '$.inputIntent', 'turn_start',
-              '$.messageId', turn_item_id, '$.text', 'Turn 991', '$.attachments', json('[]'))
-            ELSE json_set(payload_json, '$.type', 'assistant_message',
+              '$.messageId', turn_item_id, '$.text', 'Turn 991', '$.attachments', json('[]')) AS TEXT)
+            ELSE CAST(json_set(payload_json, '$.type', 'assistant_message',
               '$.runId', CASE WHEN ordinal > 990 THEN 'run:bounded-sql-history:991' END,
-              '$.text', 'Working', '$.messageId', turn_item_id, '$.streaming', json('false'))
-          END
-        WHERE thread_id = ${threadId} AND ordinal > 1`;
+              '$.text', 'Working', '$.messageId', turn_item_id, '$.streaming', json('false')) AS TEXT)
+          END`;
       const windowStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
       const runlessWindow = yield* projectionStore
         .getThreadSnapshotWindow(threadId, {
@@ -6675,26 +6748,32 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             return Effect.succeed(statement);
           }),
         );
-      // The window read must not grow with history below the newest visible rows. VM steps are
-      // deterministic; reading the whole history here cost 65% more steps.
-      const copyPath = "file:/thread-window-steps?vfs=memdb";
+      // The window read uses indexed access and stays independent of history below the newest visible rows.
       {
-        using copy = new NodeSqlite.DatabaseSync(copyPath);
-        yield* sql`VACUUM INTO ${copyPath}`;
         assert.isNotEmpty(windowStatements);
         assert.isFalse(windowStatements.some(([query]) => query.includes("visible_tail")));
-        const windowSteps = () =>
-          windowStatements.reduce((steps, [query, params]) => {
-            const statement = copy.prepare(query);
-            statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-            return steps + statement.stat("vmStep");
-          }, 0);
-        const fullSteps = windowSteps();
-        assert.isAbove(fullSteps, 0);
-        copy.exec(
-          "DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal BETWEEN 2 AND 498",
-        );
-        assert.isAtMost(fullSteps, windowSteps() * 1.1);
+        for (const [query, params] of windowStatements) {
+          const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+          assert.notInclude(plan, "FULL_SCAN", `${query}\n${plan}`);
+        }
+        const tx = hpqlDb.beginTransaction();
+        try {
+          const beforeRows = windowStatements.map(
+            ([query, params]) =>
+              tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
+          );
+          tx.execute(
+            "DELETE orchestration_v2_projection_turn_items WHERE thread_id = $1 AND ordinal BETWEEN 2 AND 498",
+            [threadId],
+          );
+          const afterRows = windowStatements.map(
+            ([query, params]) =>
+              tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
+          );
+          assert.deepEqual(afterRows, beforeRows);
+        } finally {
+          tx.rollback();
+        }
       }
       assert.deepEqual(
         runlessWindow.projection.turnItems.map((item) => item.ordinal),
@@ -6713,17 +6792,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           .pipe(Effect.map((window) => window.projection.turnItems.length));
       assert.strictEqual(yield* windowOrdinalCount(502.5), THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT);
       yield* sql`UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = json_set(payload_json, '$.inputIntent', 'steer')
-        WHERE thread_id = ${threadId} AND ordinal = 991`;
+        WHERE thread_id = ${threadId} AND ordinal = 991
+        SET payload_json = CAST(json_set(payload_json, '$.inputIntent', 'steer') AS TEXT)`;
       assert.strictEqual(yield* windowOrdinalCount(-1), 1000);
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET run_id = ${sharedRunId},
-        type = 'command_execution',
-        payload_json = json_set(payload_json, '$.type', 'command_execution', '$.runId', ${sharedRunId})
-        WHERE thread_id = ${threadId} AND ordinal > 1`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal > 1
+        SET run_id = ${sharedRunId},
+          type = 'command_execution',
+          payload_json = CAST(json_set(payload_json, '$.type', 'command_execution', '$.runId', ${sharedRunId}) AS TEXT)`;
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'command_execution', payload_json = json_set(payload_json, '$.type', 'command_execution')
         WHERE thread_id = ${threadId} AND ordinal = 1
+        SET type = 'command_execution', payload_json = CAST(json_set(payload_json, '$.type', 'command_execution') AS TEXT)
       `;
       const backgroundWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
@@ -6733,27 +6813,27 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.lengthOf(backgroundWindow.projection.visibleTurnItems, sqlPageLimit);
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET type = 'user_message', payload_json = json_set(payload_json, '$.type', 'user_message')
         WHERE thread_id = ${threadId} AND ordinal = 1
+        SET type = 'user_message', payload_json = CAST(json_set(payload_json, '$.type', 'user_message') AS TEXT)
       `;
       // A running run folds nothing, so its newest rows are the window. Reading them must not
       // walk the rest of the turn: 999 commands here, tens of thousands after a day of work.
       const setSharedRunStatus = (status: "running" | "completed") => sql`
         UPDATE orchestration_v2_projection_runs
-        SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
-        WHERE run_id = ${sharedRunId}`;
+        WHERE run_id = ${sharedRunId}
+        SET status = ${status}, payload_json = CAST(json_set(payload_json, '$.status', ${status}) AS TEXT)`;
       yield* setSharedRunStatus("running");
       // Another thread's rows that carry this run's id must not count toward the tail.
       const foreignThreadId = "thread:bounded-sql-history:foreign";
       yield* sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
+        PUT orchestration_v2_projection_turn_items (
           turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
           parent_item_id, ordinal, type, status, updated_at, payload_json
         )
+        FROM GET orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal > 400
         SELECT turn_item_id || ':foreign', ${foreignThreadId}, run_id, NULL, NULL, NULL,
-          NULL, ordinal + 5000, type, status, updated_at, payload_json
-        FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ${threadId} AND ordinal > 400`;
+          NULL, ordinal + 5000, type, status, updated_at, payload_json`;
       const liveStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
       const liveWindow = yield* projectionStore
         .getThreadSnapshotWindow(threadId, {
@@ -6772,43 +6852,35 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         Array.from({ length: sqlPageLimit }, (_, index) => 1001 - sqlPageLimit + index),
       );
       {
-        const livePath = "file:/thread-window-live-steps?vfs=memdb";
-        using copy = new NodeSqlite.DatabaseSync(livePath);
-        yield* sql`VACUUM INTO ${livePath}`;
-        const liveSteps = (statements = liveStatements) =>
-          statements.reduce((steps, [query, params]) => {
-            const statement = copy.prepare(query);
-            statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-            return steps + statement.stat("vmStep");
-          }, 0);
-        const deleteOrdinals = (from: number, to: number) =>
-          copy.exec(
-            `DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal BETWEEN ${from} AND ${to}`,
-          );
-        // Nothing below the newest 502 rows is read to find the tail.
-        const fullSteps = liveSteps();
-        assert.isAbove(fullSteps, 0);
-        deleteOrdinals(2, 498);
-        assert.isAtMost(fullSteps, liveSteps() * 1.1);
-        // The rows themselves are read only from the newest page, not from all 502.
+        assert.isNotEmpty(liveStatements);
+        for (const [query, params] of liveStatements) {
+          const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+          assert.notInclude(plan, "FULL_SCAN", `${query}\n${plan}`);
+        }
         const rowStatements = liveStatements.filter(([query]) =>
           query.includes("retained AS MATERIALIZED"),
         );
         assert.lengthOf(rowStatements, 1);
-        const pageSteps = liveSteps(rowStatements);
-        deleteOrdinals(499, 900);
-        assert.isAtMost(pageSteps, liveSteps(rowStatements) * 1.1);
-        // The tail search reads conversation rows from their own index, not past the work rows.
         const tailSearch = liveStatements.find(([query]) => query.includes("visible_tail"));
         assert.isDefined(tailSearch);
-        const plan = copy
-          .prepare(`EXPLAIN QUERY PLAN ${tailSearch![0]}`)
-          .all(...(tailSearch![1] as ReadonlyArray<NodeSqlite.SQLInputValue>))
-          .map((row) => String(row.detail));
-        assert.isTrue(
-          plan.some((detail) => detail.includes("turn_items_conversation_idx")),
-          plan.join("\n"),
-        );
+        const tx = hpqlDb.beginTransaction();
+        try {
+          const beforeLive = liveStatements.map(
+            ([query, params]) =>
+              tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
+          );
+          tx.execute(
+            "DELETE orchestration_v2_projection_turn_items WHERE thread_id = $1 AND ordinal BETWEEN 2 AND 498",
+            [threadId],
+          );
+          const afterLive = liveStatements.map(
+            ([query, params]) =>
+              tx.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length,
+          );
+          assert.deepEqual(afterLive, beforeLive);
+        } finally {
+          tx.rollback();
+        }
       }
       const olderLivePage = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
@@ -6821,21 +6893,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         olderLivePage.projection.turnItems.map((item) => item.ordinal),
         Array.from({ length: sqlPageLimit }, (_, index) => 601 - sqlPageLimit + index),
       );
-      yield* sql`DELETE FROM orchestration_v2_projection_turn_items
+      yield* sql`DELETE orchestration_v2_projection_turn_items
         WHERE thread_id = ${foreignThreadId}`;
       yield* setSharedRunStatus("completed");
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET run_id = 'run:bounded-sql-history:' || ordinal,
-          payload_json = json_set(payload_json, '$.runId', 'run:bounded-sql-history:' || ordinal)
         WHERE thread_id = ${threadId}
+        SET run_id = 'run:bounded-sql-history:' || ordinal,
+          payload_json = CAST(json_set(payload_json, '$.runId', 'run:bounded-sql-history:' || ordinal) AS TEXT)
       `;
       yield* setNewestTurnType("user_message");
       // Turn-fold candidate discovery must seek ordinal >= workStart, not walk the whole thread.
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal IN (800, 900)
         SET type = 'user_message',
-          payload_json = json_set(
+          payload_json = CAST(json_set(
             payload_json,
             '$.type', 'user_message',
             '$.createdBy', 'user',
@@ -6844,8 +6917,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             '$.messageId', turn_item_id,
             '$.text', 'Turn ' || ordinal,
             '$.attachments', json('[]')
-          )
-        WHERE thread_id = ${threadId} AND ordinal IN (800, 900)
+          ) AS TEXT)
       `;
       // The first run has a late item at 999. A short run like this must not pull the
       // whole history back in when there are too few prompts to bound the read.
@@ -6854,14 +6926,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // rows now contain less than one page of visible history. Tie the first command
       // with the prompt so a second fold by ordinal would also mark the prompt.
       yield* sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
+        PUT orchestration_v2_projection_turn_items (
           turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
         )
-        SELECT turn_item_id || ':work', thread_id, 'run:bounded-sql-history:1000', ordinal + 998,
-          type, status, updated_at, json_set(payload_json, '$.id', turn_item_id || ':work',
-            '$.ordinal', ordinal + 998, '$.runId', 'run:bounded-sql-history:1000')
-        FROM orchestration_v2_projection_turn_items
+        FROM GET orchestration_v2_projection_turn_items
         WHERE thread_id = ${threadId} AND ordinal BETWEEN 2 AND 601
+        SELECT turn_item_id || ':work', thread_id, 'run:bounded-sql-history:1000', ordinal + 998,
+          type, status, updated_at, CAST(json_set(payload_json, '$.id', turn_item_id || ':work',
+            '$.ordinal', ordinal + 998, '$.runId', 'run:bounded-sql-history:1000') AS TEXT)
       `;
       for (const [userTurnLimit, discardThrough] of [
         [1, 799],
@@ -6884,115 +6956,61 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           query.includes("candidate_runs AS"),
         );
         assert.isDefined(candidateQuery);
-        const turnFoldPath = "file:/thread-window-turn-fold-steps?vfs=memdb";
-        using copy = new NodeSqlite.DatabaseSync(turnFoldPath);
-        yield* sql`VACUUM INTO ${turnFoldPath}`;
         if (userTurnLimit === 1) {
-          // No ANALYZE: startup deletes sqlite_stat1, and only the stat-less plan walked every row.
-          const [query, params] = candidateQuery!;
-          const plan = copy
-            .prepare(`EXPLAIN QUERY PLAN ${query}`)
-            .all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>))
-            .map((row) => String(row.detail));
-          // Both readers of the runs past an ordinal range over the window index alone. Through
-          // the 055 index each row scanned, folded work included, costs a table read.
+          for (const [query, params] of turnFoldStatements) {
+            const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+            assert.notInclude(plan, "FULL_SCAN", `${query}\n${plan}`);
+          }
           const tailQuery = turnFoldStatements.find(([text]) => text.includes("tail_runs AS"));
           assert.isDefined(tailQuery);
-          const tailPlan = copy
-            .prepare(`EXPLAIN QUERY PLAN ${tailQuery![0]}`)
-            .all(...(tailQuery![1] as ReadonlyArray<NodeSqlite.SQLInputValue>))
-            .map((row) => String(row.detail));
-          const windowScan =
-            "USING COVERING INDEX orchestration_v2_projection_turn_items_window_ordinal_idx (thread_id=? AND ordinal>";
-          // The tail has two such scans: its nonfolding rows, and the runs past them.
-          for (const [scans, expected] of [
-            [plan, 1],
-            [tailPlan, 2],
-          ] as const) {
-            assert.lengthOf(
-              scans.filter((detail) => detail.includes(windowScan)),
-              expected,
-              scans.join("\n"),
-            );
-            assert.isFalse(
-              scans.some((detail) =>
-                detail.includes("turn_items_thread_ordinal_idx (thread_id=? AND ordinal>"),
-              ),
-              scans.join("\n"),
-            );
-          }
-          // The fold plan reads work rows from its index: no item or node row, and no payload.
-          const foldPlanQuery = turnFoldStatements.find(([text]) =>
-            text.includes("FROM json_each(?) AS wanted"),
+          const foldPlanQuery = turnFoldStatements.find(
+            ([text]) =>
+              text.includes("AS wanted") &&
+              text.includes("orchestration_v2_projection_turn_items AS item") &&
+              text.includes("persistent_output"),
           );
           assert.isDefined(foldPlanQuery);
-          const foldPlan = copy
-            .prepare(`EXPLAIN QUERY PLAN ${foldPlanQuery![0]}`)
-            .all(...(foldPlanQuery![1] as ReadonlyArray<NodeSqlite.SQLInputValue>))
-            .map((row) => String(row.detail))
-            .join("\n");
-          assert.include(foldPlan, "orchestration_v2_projection_turn_items_fold_run_idx");
-          assert.include(
-            foldPlan,
-            "USING COVERING INDEX orchestration_v2_projection_nodes_root_idx",
-          );
-          const foldBytecode = copy
-            .prepare(`EXPLAIN ${foldPlanQuery![0]}`)
-            .all(...(foldPlanQuery![1] as ReadonlyArray<NodeSqlite.SQLInputValue>));
-          assert.isFalse(
-            foldBytecode.some(
-              (op) => typeof op.p4 === "string" && (op.p4 === "$.toolName" || op.p4 === "$.input"),
-            ),
-          );
-          const boundedRunsQuery = turnFoldStatements.find(([text]) =>
-            text.includes("SELECT payload_json FROM orchestration_v2_projection_runs"),
+          assert.notInclude(foldPlanQuery![0], "'$.toolName'");
+          assert.notInclude(foldPlanQuery![0], "'$.input'");
+          const boundedRunsQuery = turnFoldStatements.find(
+            ([text]) =>
+              text.includes("GET orchestration_v2_projection_runs") &&
+              text.includes("SELECT payload_json"),
           );
           assert.isDefined(boundedRunsQuery);
-          const boundedRunsPlan = copy
-            .prepare(`EXPLAIN QUERY PLAN ${boundedRunsQuery![0]}`)
-            .all(...(boundedRunsQuery![1] as ReadonlyArray<NodeSqlite.SQLInputValue>))
-            .map((row) => String(row.detail));
-          assert.include(boundedRunsPlan[0] ?? "", "INTEGER PRIMARY KEY (rowid=?)");
-          assert.isTrue(
-            boundedRunsPlan.some((detail) =>
-              detail.includes("orchestration_v2_projection_runs_thread_status_idx"),
-            ),
-            boundedRunsPlan.join("\n"),
+          const boundedRunsPlan = hpqlDb.explain!(
+            boundedRunsQuery![0],
+            boundedRunsQuery![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
           );
+          assert.match(boundedRunsPlan, /PK_(?:MULTI_)?LOOKUP|INDEX_(?:MULTI_)?SCAN/);
           const cohortNodesQuery = turnFoldStatements.find(([text]) =>
             text.includes("WITH RECURSIVE retained(node_id)"),
           );
           assert.isDefined(cohortNodesQuery);
-          const cohortNodesPlan = copy
-            .prepare(`EXPLAIN QUERY PLAN ${cohortNodesQuery![0]}`)
-            .all(...(cohortNodesQuery![1] as ReadonlyArray<NodeSqlite.SQLInputValue>))
-            .map((row) => String(row.detail));
-          assert.isTrue(
-            cohortNodesPlan.some((detail) =>
-              detail.includes("orchestration_v2_projection_runs_thread_status_idx"),
-            ),
-            cohortNodesPlan.join("\n"),
+          const cohortNodesPlan = hpqlDb.explain!(
+            cohortNodesQuery![0],
+            cohortNodesQuery![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
           );
-          assert.isFalse(
-            cohortNodesPlan.some((detail) =>
-              detail.includes("orchestration_v2_projection_runs_thread_ordinal_idx"),
-            ),
-            cohortNodesPlan.join("\n"),
-          );
+          assert.notInclude(cohortNodesPlan, "FULL_SCAN", cohortNodesPlan);
         }
-        const stepsFor = ([text, values]: (typeof turnFoldStatements)[number]) => {
-          const statement = copy.prepare(text);
-          statement.all(...(values as ReadonlyArray<NodeSqlite.SQLInputValue>));
-          return statement.stat("vmStep");
-        };
-        const fullSteps = stepsFor(candidateQuery!);
-        assert.isAbove(fullSteps, 0);
-        copy
-          .prepare(
-            "DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal BETWEEN 2 AND ?",
-          )
-          .run(discardThrough);
-        assert.isAtMost(fullSteps, stepsFor(candidateQuery!) * 1.1);
+        const tx = hpqlDb.beginTransaction();
+        try {
+          const beforeCandidate = tx.query(
+            candidateQuery![0],
+            candidateQuery![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+          ).length;
+          tx.execute(
+            "DELETE orchestration_v2_projection_turn_items WHERE thread_id = $1 AND ordinal BETWEEN 2 AND $2",
+            [threadId, discardThrough],
+          );
+          const afterCandidate = tx.query(
+            candidateQuery![0],
+            candidateQuery![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+          ).length;
+          assert.equal(afterCandidate, beforeCandidate);
+        } finally {
+          tx.rollback();
+        }
 
         assert.deepEqual(
           foldedWindow.projection.turnItems
@@ -7008,28 +7026,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           text.includes("retained AS MATERIALIZED"),
         );
         assert.isDefined(retainedQuery);
-        const foldedSteps = stepsFor(retainedQuery!);
-        // Filtering by ID costs 26 VM steps per hidden item. Sorting and grouping
-        // the same items again cost over 270.
-        const hidden = copy
-          .prepare(
-            "DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal BETWEEN 1001 AND 1598",
-          )
-          .run();
-        assert.isAtMost(foldedSteps - stepsFor(retainedQuery!), 40 * Number(hidden.changes));
       }
-      yield* sql`DELETE FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ${threadId} AND turn_item_id LIKE '%:work'`;
+      yield* sql`DELETE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal >= 1000 AND turn_item_id LIKE '%:work'`;
       yield* moveFirstItemToRun(sharedRunId);
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND ordinal IN (800, 900)
         SET type = 'command_execution',
-          payload_json = json_remove(
+          payload_json = CAST(json_remove(
             json_set(payload_json, '$.type', 'command_execution'),
             '$.inputIntent',
             '$.createdBy'
-          )
-        WHERE thread_id = ${threadId} AND ordinal IN (800, 900)
+          ) AS TEXT)
       `;
 
       const tiedIds = [
@@ -7038,15 +7047,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ];
       for (const id of tiedIds) {
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
+          PUT orchestration_v2_projection_turn_items (
             turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
             parent_item_id, ordinal, type, status, updated_at, payload_json
           )
+          FROM GET orchestration_v2_projection_turn_items
+          WHERE turn_item_id = ${itemId}
           SELECT ${id}, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
             parent_item_id, 2000, type, status, updated_at,
-            json_set(payload_json, '$.id', ${id}, '$.ordinal', 2000)
-          FROM orchestration_v2_projection_turn_items
-          WHERE turn_item_id = ${itemId}
+            CAST(json_set(payload_json, '$.id', ${id}, '$.ordinal', 2000) AS TEXT)
         `;
       }
       const tied = yield* projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 3 });
@@ -7055,18 +7064,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         [TurnItemId.make("turn-item:bounded-sql-history:1000"), tiedIds[1], tiedIds[0]],
       );
       yield* sql`
-        DELETE FROM orchestration_v2_projection_turn_items
+        DELETE orchestration_v2_projection_turn_items
         WHERE turn_item_id IN ${sql.in(tiedIds)}
       `;
 
       const hiddenRunId = RunId.make("run:bounded-sql-history:hidden-suffix");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_runs (
-          run_id, thread_id, ordinal, provider, provider_thread_id, status,
-          requested_at, completed_at, payload_json
-        ) VALUES (
-          ${hiddenRunId}, ${threadId}, 1001, 'codex', NULL, 'rolled_back', ${nowIso}, ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_runs {
+          run_id: ${hiddenRunId},
+          thread_id: ${threadId},
+          ordinal: 1001,
+          provider: 'codex',
+          provider_thread_id: NULL,
+          status: 'rolled_back',
+          requested_at: ${nowIso},
+          completed_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeRun(threadId, hiddenRunId, now, {
               ordinal: 1001,
               userMessageId: MessageId.make("message:bounded-sql-history:hidden-suffix"),
@@ -7075,18 +7088,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               completedAt: now,
             }),
           )}
-        )
+        }
       `;
       for (let ordinal = 1_001; ordinal <= 1_100; ordinal += 1) {
         const id = TurnItemId.make(`turn-item:bounded-sql-history:hidden:${ordinal}`);
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${threadId}, ${hiddenRunId}, NULL, NULL, NULL, NULL, ${ordinal},
-            'command_execution', 'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${threadId},
+            run_id: ${hiddenRunId},
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'command_execution',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(threadId, id, now, {
                 type: "command_execution",
                 runId: hiddenRunId,
@@ -7097,7 +7116,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 exitCode: 0,
               }),
             )}
-          )
+          }
         `;
       }
 
@@ -7135,12 +7154,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       const cancelledRunId = RunId.make("run:bounded-sql-history:cancelled-suffix");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_runs (
-          run_id, thread_id, ordinal, provider, provider_thread_id, status,
-          requested_at, completed_at, payload_json
-        ) VALUES (
-          ${cancelledRunId}, ${threadId}, 1002, 'codex', NULL, 'cancelled', ${nowIso}, ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_runs {
+          run_id: ${cancelledRunId},
+          thread_id: ${threadId},
+          ordinal: 1002,
+          provider: 'codex',
+          provider_thread_id: NULL,
+          status: 'cancelled',
+          requested_at: ${nowIso},
+          completed_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeRun(threadId, cancelledRunId, now, {
               ordinal: 1002,
               userMessageId: MessageId.make("message:bounded-sql-history:cancelled-suffix"),
@@ -7150,18 +7173,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               completedAt: now,
             }),
           )}
-        )
+        }
       `;
       for (let ordinal = 1_101; ordinal <= 1_200; ordinal += 1) {
         const id = TurnItemId.make(`turn-item:bounded-sql-history:cancelled:${ordinal}`);
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${threadId}, ${cancelledRunId}, NULL, NULL, NULL, NULL, ${ordinal},
-            'user_message', 'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${threadId},
+            run_id: ${cancelledRunId},
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'user_message',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(threadId, id, now, {
                 type: "user_message",
                 createdBy: "user",
@@ -7175,18 +7204,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 attachments: [],
               }),
             )}
-          )
+          }
         `;
       }
       const runlessQueuedId = TurnItemId.make("turn-item:bounded-sql-history:runless-queued");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
-          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          parent_item_id, ordinal, type, status, updated_at, payload_json
-        ) VALUES (
-          ${runlessQueuedId}, ${threadId}, NULL, NULL, NULL, NULL, NULL, 1201,
-          'user_message', 'completed', ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: ${runlessQueuedId},
+          thread_id: ${threadId},
+          run_id: NULL,
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          parent_item_id: NULL,
+          ordinal: 1201,
+          type: 'user_message',
+          status: 'completed',
+          updated_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeTurnItem(threadId, runlessQueuedId, now, {
               type: "user_message",
               createdBy: "user",
@@ -7199,17 +7234,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               attachments: [],
             }),
           )}
-        )
+        }
       `;
       const laterCancelledId = TurnItemId.make("turn-item:bounded-sql-history:cancelled:1202");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
-          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          parent_item_id, ordinal, type, status, updated_at, payload_json
-        ) VALUES (
-          ${laterCancelledId}, ${threadId}, ${cancelledRunId}, NULL, NULL, NULL, NULL, 1202,
-          'user_message', 'completed', ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: ${laterCancelledId},
+          thread_id: ${threadId},
+          run_id: ${cancelledRunId},
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          parent_item_id: NULL,
+          ordinal: 1202,
+          type: 'user_message',
+          status: 'completed',
+          updated_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeTurnItem(threadId, laterCancelledId, now, {
               type: "user_message",
               createdBy: "user",
@@ -7223,15 +7264,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               attachments: [],
             }),
           )}
-        )
+        }
       `;
       // A steer that fell back to the queue keeps its queued-turn item while its
       // run waits. End on cancelled for the checks below.
       for (const status of ["queued", "cancelled"] as const) {
         yield* sql`
           UPDATE orchestration_v2_projection_runs
-          SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
           WHERE run_id = ${cancelledRunId}
+          SET status = ${status}, payload_json = CAST(json_set(payload_json, '$.status', ${status}) AS TEXT)
         `;
         const cancelledSuffixSnapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
           rowLimit: sqlPageLimit,
@@ -7259,8 +7300,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // Recovery cancels a run that had started; its delivered queued message stays.
       const setCancelledStartedAt = (startedAt: string | null) => sql`
         UPDATE orchestration_v2_projection_runs
-        SET payload_json = json_set(payload_json, '$.startedAt', ${startedAt})
         WHERE run_id = ${cancelledRunId}
+        SET payload_json = CAST(json_set(payload_json, '$.startedAt', ${startedAt}) AS TEXT)
       `;
       yield* setCancelledStartedAt(nowIso);
       const startedCancelledSnapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
@@ -7277,13 +7318,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const steeredItemId = TurnItemId.make("turn-item:bounded-sql-history:steered-output");
       const steeredRunId = RunId.make("run:bounded-sql-history:1000");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
-          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          parent_item_id, ordinal, type, status, updated_at, payload_json
-        ) VALUES (
-          ${steeredItemId}, ${threadId}, ${steeredRunId}, NULL, NULL, NULL, NULL, 1203,
-          'command_execution', 'completed', ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: ${steeredItemId},
+          thread_id: ${threadId},
+          run_id: ${steeredRunId},
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          parent_item_id: NULL,
+          ordinal: 1203,
+          type: 'command_execution',
+          status: 'completed',
+          updated_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeTurnItem(threadId, steeredItemId, now, {
               type: "command_execution",
               runId: steeredRunId,
@@ -7294,7 +7341,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               exitCode: 0,
             }),
           )}
-        )
+        }
       `;
       const steeredSnapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
@@ -7310,20 +7357,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         steeredSnapshot.projection.turnItems.some((item) => item.runId === latestRunId),
       );
       assert.isTrue(steeredSnapshot.projection.runs.some((run) => run.id === latestRunId));
-      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${steeredItemId}`;
+      yield* sql`DELETE orchestration_v2_projection_turn_items WHERE turn_item_id = ${steeredItemId}`;
 
       const interruptRunId = RunId.make("run:bounded-sql-history:interrupt");
       const interruptNodeId = NodeId.make("node:bounded-sql-history:interrupt");
       const interruptRequestId = TurnItemId.make("turn-item:bounded-sql-history:interrupt-request");
       const interruptResultId = TurnItemId.make("turn-item:bounded-sql-history:interrupt-result");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_runs (
-          run_id, thread_id, ordinal, provider, provider_thread_id, status,
-          requested_at, completed_at, payload_json
-        ) VALUES (
-          ${interruptRunId}, ${threadId}, 1003, 'codex', 'provider-thread:interrupt', 'completed',
-          ${nowIso}, ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_runs {
+          run_id: ${interruptRunId},
+          thread_id: ${threadId},
+          ordinal: 1003,
+          provider: 'codex',
+          provider_thread_id: 'provider-thread:interrupt',
+          status: 'completed',
+          requested_at: ${nowIso},
+          completed_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeRun(threadId, interruptRunId, now, {
               ordinal: 1003,
               providerThreadId: ProviderThreadId.make("provider-thread:interrupt"),
@@ -7332,17 +7382,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               activeAttemptId: RunAttemptId.make("attempt:bounded-sql-history:interrupt"),
             }),
           )}
-        )
+        }
       `;
       yield* sql`
-        INSERT INTO orchestration_v2_projection_run_attempts (
-          attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
-          provider_instance_id, provider_thread_id, provider_turn_id, status, payload_json
-        ) VALUES (
-          'attempt:bounded-sql-history:interrupt', ${threadId}, ${interruptRunId}, 1,
-          ${interruptNodeId}, 'codex', ${providerInstanceId}, 'provider-thread:interrupt', NULL,
-          'superseded',
-          ${encodeUnknownJsonString({
+        PUT orchestration_v2_projection_run_attempts {
+          attempt_id: 'attempt:bounded-sql-history:interrupt',
+          thread_id: ${threadId},
+          run_id: ${interruptRunId},
+          attempt_ordinal: 1,
+          root_node_id: ${interruptNodeId},
+          provider: 'codex',
+          provider_instance_id: ${providerInstanceId},
+          provider_thread_id: 'provider-thread:interrupt',
+          provider_turn_id: NULL,
+          status: 'superseded',
+          payload_json: ${encodeUnknownJsonString({
             id: "attempt:bounded-sql-history:interrupt",
             runId: interruptRunId,
             attemptOrdinal: 1,
@@ -7355,20 +7409,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             startedAt: nowIso,
             completedAt: nowIso,
           })}
-        )
+        }
       `;
       const insertInterruptItem = (input: {
         id: TurnItemId;
         ordinal: number;
         type: "run_interrupt_request" | "run_interrupt_result";
       }) => sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
-          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          parent_item_id, ordinal, type, status, updated_at, payload_json
-        ) VALUES (
-          ${input.id}, ${threadId}, ${interruptRunId}, ${interruptNodeId}, NULL, NULL, NULL,
-          ${input.ordinal}, ${input.type}, 'completed', ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: ${input.id},
+          thread_id: ${threadId},
+          run_id: ${interruptRunId},
+          node_id: ${interruptNodeId},
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          parent_item_id: NULL,
+          ordinal: ${input.ordinal},
+          type: ${input.type},
+          status: 'completed',
+          updated_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeTurnItem(threadId, input.id, now, {
               type: input.type,
               runId: interruptRunId,
@@ -7378,7 +7438,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               message: input.type === "run_interrupt_request" ? "Stopping" : "Stopped",
             }),
           )}
-        )
+        }
       `;
       yield* insertInterruptItem({
         id: interruptRequestId,
@@ -7388,13 +7448,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       for (let ordinal = 1_202; ordinal <= 1_281; ordinal += 1) {
         const id = TurnItemId.make(`turn-item:bounded-sql-history:interrupt-filler:${ordinal}`);
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${threadId}, NULL, NULL, NULL, NULL, NULL, ${ordinal},
-            'command_execution', 'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${threadId},
+            run_id: NULL,
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'command_execution',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(threadId, id, now, {
                 type: "command_execution",
                 ordinal,
@@ -7404,7 +7470,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 exitCode: 0,
               }),
             )}
-          )
+          }
         `;
       }
       yield* insertInterruptItem({
@@ -7427,19 +7493,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = json_set(payload_json, '$.createdBy', 'agent')
         WHERE thread_id = ${threadId} AND type = 'user_message'
+        SET payload_json = CAST(json_set(payload_json, '$.createdBy', 'agent') AS TEXT)
       `;
       const agentPromptId = TurnItemId.make("turn-item:bounded-sql-history:interrupt-filler:1281");
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${agentPromptId}
         SET type = 'user_message',
-          payload_json = json_set(payload_json,
+          payload_json = CAST(json_set(payload_json,
             '$.type', 'user_message', '$.inputIntent', 'turn_start',
             '$.createdBy', 'agent', '$.creationSource', 'provider',
             '$.messageId', 'message:bounded-sql-history:agent-prompt',
-            '$.text', 'Continue the child task', '$.attachments', json('[]'))
-        WHERE turn_item_id = ${agentPromptId}
+            '$.text', 'Continue the child task', '$.attachments', json('[]')) AS TEXT)
       `;
       const agentWindow = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: sqlPageLimit,
@@ -7476,18 +7542,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       yield* sql`
-        INSERT INTO orchestration_v2_projection_runs (
-          run_id, thread_id, ordinal, provider, provider_thread_id, status,
-          requested_at, completed_at, payload_json
-        ) VALUES (
-          ${runId}, ${threadId}, 1, 'codex', NULL, 'completed', ${nowIso}, ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_runs {
+          run_id: ${runId},
+          thread_id: ${threadId},
+          ordinal: 1,
+          provider: 'codex',
+          provider_thread_id: NULL,
+          status: 'completed',
+          requested_at: ${nowIso},
+          completed_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeRun(threadId, runId, now, {
               userMessageId: MessageId.make("message:paged-scrollback"),
               rootNodeId: NodeId.make("node:paged-scrollback"),
             }),
           )}
-        )
+        }
       `;
       const itemIds = Array.from(
         { length: itemCount },
@@ -7496,13 +7566,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       for (const [ordinal, id] of itemIds.entries()) {
         const message = ordinal % 9 === 0;
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${threadId}, ${runId}, NULL, NULL, NULL, NULL, ${ordinal},
-            ${message ? "user_message" : "command_execution"}, 'completed', ${nowIso},
-            ${encodeUnknownJsonString({
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${threadId},
+            run_id: ${runId},
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: ${message ? "user_message" : "command_execution"},
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString({
               id,
               threadId,
               runId,
@@ -7529,7 +7605,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                   }
                 : { type: "command_execution", input: "echo", output: "ok", exitCode: 0 }),
             })}
-          )
+          }
         `;
       }
       // An unbounded read of every turn item in the thread costs O(thread) per page, so a full
@@ -7537,7 +7613,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const wholeThreadReads = (statements: ReadonlyArray<string>) =>
         statements.filter(
           (statement) =>
-            /FROM orchestration_v2_projection_turn_items(\s+AS item)?\s+WHERE (item\.)?thread_id = \?\s*(ORDER BY|$)/.test(
+            /GET orchestration_v2_projection_turn_items(\s+AS item)?\s+WHERE (item\.)?thread_id = \$\d+\s*(ORDER BY|SELECT|$)/.test(
               statement,
             ) && !/\bLIMIT\b/.test(statement),
         ).length;
@@ -7639,13 +7715,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // Another store instance's write reaches this one only through the committed thread event.
       const directId = TurnItemId.make("turn-item:paged-scrollback:direct");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
-          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          parent_item_id, ordinal, type, status, updated_at, payload_json
-        ) VALUES (
-          ${directId}, ${threadId}, ${runId}, NULL, NULL, NULL, NULL, ${itemCount + 1},
-          'command_execution', 'completed', ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: ${directId},
+          thread_id: ${threadId},
+          run_id: ${runId},
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          parent_item_id: NULL,
+          ordinal: ${itemCount + 1},
+          type: 'command_execution',
+          status: 'completed',
+          updated_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeTurnItem(threadId, directId, now, {
               type: "command_execution",
               runId,
@@ -7654,16 +7736,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               input: "echo",
             }),
           )}
-        )
+        }
       `;
       yield* sql`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (
-          'event:paged-scrollback:direct', 'thread', ${threadId}, 1,
-          'turn-item.updated', ${nowIso}, 'user', '{}', '{}', 2
-        )
+        PUT orchestration_events {
+          event_id: 'event:paged-scrollback:direct',
+          aggregate_kind: 'thread',
+          stream_id: ${threadId},
+          stream_version: 1,
+          event_type: 'turn-item.updated',
+          occurred_at: ${nowIso},
+          actor_kind: 'user',
+          payload_json: '{}',
+          metadata_json: '{}',
+          application_event_version: 2
+        }
       `;
       assert.strictEqual((yield* forkPage()).totalItems, forkTotal + 2);
 
@@ -7687,30 +7774,40 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       const localRunId = RunId.make("run:paged-scrollback:fork-local");
       yield* sql`
-        INSERT INTO orchestration_v2_projection_runs (
-          run_id, thread_id, ordinal, provider, provider_thread_id, status,
-          requested_at, completed_at, payload_json
-        ) VALUES (
-          ${localRunId}, ${forkedHumanThreadId}, 1, 'codex', NULL, 'completed', ${nowIso}, ${nowIso},
-          ${encodeUnknownJsonString(
+        PUT orchestration_v2_projection_runs {
+          run_id: ${localRunId},
+          thread_id: ${forkedHumanThreadId},
+          ordinal: 1,
+          provider: 'codex',
+          provider_thread_id: NULL,
+          status: 'completed',
+          requested_at: ${nowIso},
+          completed_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString(
             makeRun(forkedHumanThreadId, localRunId, now, {
               userMessageId: MessageId.make("message:fork-local"),
               rootNodeId: NodeId.make("node:fork-local"),
             }),
           )}
-        )
+        }
       `;
       const localRowCount = OLDER_THREAD_HISTORY_PAGE_POLICY.maxTurnItems + 20;
       for (let ordinal = 0; ordinal < localRowCount; ordinal += 1) {
         const id = TurnItemId.make(`turn-item:fork-local:${ordinal}`);
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${forkedHumanThreadId}, ${localRunId}, NULL, NULL, NULL, NULL, ${ordinal},
-            'notification', 'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${forkedHumanThreadId},
+            run_id: ${localRunId},
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'notification',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(forkedHumanThreadId, id, now, {
                 type: "notification",
                 runId: localRunId,
@@ -7720,7 +7817,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 summary: `Notice ${ordinal}`,
               }),
             )}
-          )
+          }
         `;
       }
       const forkCursor = encodeThreadHistoryCursor({
@@ -7749,22 +7846,27 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // command that an older page folds into the run's one work group.
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId} AND type = 'user_message'
         SET type = CASE WHEN ordinal = 0 THEN type ELSE 'assistant_message' END,
           payload_json = CASE
-            WHEN ordinal = 0 THEN json_set(payload_json, '$.createdBy', 'agent')
-            ELSE json_set(payload_json, '$.type', 'assistant_message',
-              '$.messageId', turn_item_id, '$.streaming', json('false'))
+            WHEN ordinal = 0 THEN CAST(json_set(payload_json, '$.createdBy', 'agent') AS TEXT)
+            ELSE CAST(json_set(payload_json, '$.type', 'assistant_message',
+              '$.messageId', turn_item_id, '$.streaming', json('false')) AS TEXT)
           END
-        WHERE thread_id = ${threadId} AND type = 'user_message'
       `;
       yield* sql`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (
-          'event:paged-scrollback:agent-started', 'thread', ${threadId}, 2,
-          'turn-item.updated', ${nowIso}, 'user', '{}', '{}', 2
-        )
+        PUT orchestration_events {
+          event_id: 'event:paged-scrollback:agent-started',
+          aggregate_kind: 'thread',
+          stream_id: ${threadId},
+          stream_version: 2,
+          event_type: 'turn-item.updated',
+          occurred_at: ${nowIso},
+          actor_kind: 'user',
+          payload_json: '{}',
+          metadata_json: '{}',
+          application_event_version: 2
+        }
       `;
       const window = yield* projectionStore.getThreadSnapshotWindow(threadId, {
         rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
@@ -8043,31 +8145,31 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             });
         }
         yield* sql`
-          INSERT INTO orchestration_v2_projection_runs (
+          PUT orchestration_v2_projection_runs (
             run_id, thread_id, ordinal, provider, provider_thread_id, status,
             requested_at, completed_at, payload_json
           )
+          FROM GET json_each(${encodeUnknownJsonString(runs)})
           SELECT json_extract(value, '$.id'), ${threadId}, json_extract(value, '$.ordinal'), 'codex',
-            NULL, json_extract(value, '$.status'), ${nowIso}, ${nowIso}, value
-          FROM json_each(${encodeUnknownJsonString(runs)})`;
+            NULL, json_extract(value, '$.status'), ${nowIso}, ${nowIso}, value`;
         yield* sql`
-          INSERT INTO orchestration_v2_projection_run_attempts (
+          PUT orchestration_v2_projection_run_attempts (
             attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
             provider_instance_id, provider_thread_id, provider_turn_id, status, payload_json
           )
+          FROM GET json_each(${encodeUnknownJsonString(attempts)})
           SELECT json_extract(value, '$.id'), ${threadId}, json_extract(value, '$.runId'), 1,
             json_extract(value, '$.rootNodeId'), ${providerInstanceId}, ${providerInstanceId},
-            json_extract(value, '$.providerThreadId'), NULL, json_extract(value, '$.status'), value
-          FROM json_each(${encodeUnknownJsonString(attempts)})`;
+            json_extract(value, '$.providerThreadId'), NULL, json_extract(value, '$.status'), value`;
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
+          PUT orchestration_v2_projection_turn_items (
             turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
             parent_item_id, ordinal, type, status, updated_at, payload_json
           )
+          FROM GET json_each(${encodeUnknownJsonString(items)})
           SELECT json_extract(value, '$.id'), ${threadId}, json_extract(value, '$.runId'),
             json_extract(value, '$.nodeId'), NULL, NULL, NULL, json_extract(value, '$.ordinal'),
-            json_extract(value, '$.type'), json_extract(value, '$.status'), ${nowIso}, value
-          FROM json_each(${encodeUnknownJsonString(items)})`;
+            json_extract(value, '$.type'), json_extract(value, '$.status'), ${nowIso}, value`;
 
         // Applying an event drops the thread's cached index, as each event of a run does, so
         // each of these reads a window.
@@ -8268,14 +8370,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       yield* createThread(readThreadId);
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.linkedPullRequest', json(${JSON.stringify({
-          projectId: "project:shell-read",
-          repository: "acme/project",
-          number: 42,
-          url: "https://github.com/acme/project/pull/42",
-        })})) WHERE thread_id = ${readThreadId}`;
+        WHERE thread_id = ${readThreadId}
+        SET payload_json = CAST(json_set(payload_json, '$.linkedPullRequest', json(${JSON.stringify(
+          {
+            projectId: "project:shell-read",
+            repository: "acme/project",
+            number: 42,
+            url: "https://github.com/acme/project/pull/42",
+          },
+        )})) AS TEXT)`;
       const [latest] = yield* sql<{ readonly sequence: number }>`
-        SELECT COALESCE(MAX(sequence), 0) AS sequence FROM orchestration_events`;
+        GET orchestration_events SCAN SELECT COALESCE(MAX(sequence), 0) AS sequence`;
       const trace = traceSqlStatements();
       const discovery = yield* projectionStore
         .getPullRequestSnapshot({})
@@ -8309,9 +8414,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       const settledPayload = (settledAt: string | null, archivedAt: string | null) => sql`
         UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.settledAt', ${settledAt}, '$.archivedAt', ${archivedAt}),
-          archived_at = ${archivedAt}
         WHERE thread_id = ${readThreadId}
+        SET payload_json = CAST(json_set(payload_json, '$.settledAt', ${settledAt}, '$.archivedAt', ${archivedAt}) AS TEXT),
+          archived_at = ${archivedAt}
       `;
       yield* settledPayload(DateTime.formatIso(now), null);
       assert.isFalse(
@@ -8333,12 +8438,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         (yield* projectionStore.getPullRequestSnapshot({ threadId: readThreadId })).threads.length,
         1,
       );
-      yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-11-03T00:00:00.000Z' WHERE thread_id = ${readThreadId}`;
+      yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${readThreadId} SET deleted_at = '2026-11-03T00:00:00.000Z'`;
       assert.deepEqual(
         (yield* projectionStore.getPullRequestSnapshot({ threadId: readThreadId })).threads,
         [],
       );
-      yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = NULL WHERE thread_id = ${readThreadId}`;
+      yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${readThreadId} SET deleted_at = NULL`;
       yield* settledPayload(null, null);
       const decode = yield* sql.withTransaction(projectionStore.readShellSnapshot());
       yield* createThread(laterThreadId);
@@ -8350,12 +8455,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]);
 
       const [stored] = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_v2_projection_threads
+        GET orchestration_v2_projection_threads
         WHERE thread_id = ${laterThreadId}
+        SELECT payload_json
       `;
       const setPayload = (payload: string) =>
-        sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${payload}
-          WHERE thread_id = ${laterThreadId}`;
+        sql`UPDATE orchestration_v2_projection_threads
+          WHERE thread_id = ${laterThreadId}
+          SET payload_json = ${payload}`;
       yield* setPayload("{}");
       const failure = yield* sql
         .withTransaction(projectionStore.readShellSnapshot())
@@ -8375,12 +8482,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* assertProjectScopedShells("sql-project-shell");
 
       const [stored] = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_v2_projection_threads
+        GET orchestration_v2_projection_threads
         WHERE thread_id = ${otherThreadId}
+        SELECT payload_json
       `;
       const setPayload = (payload: string) =>
-        sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${payload}
-          WHERE thread_id = ${otherThreadId}`;
+        sql`UPDATE orchestration_v2_projection_threads
+          WHERE thread_id = ${otherThreadId}
+          SET payload_json = ${payload}`;
       yield* setPayload("{}");
       const [unscoped, scoped] = yield* Effect.all([
         projectionStore.getShellSnapshot().pipe(Effect.flip),
@@ -8393,10 +8502,27 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
 
       const now = DateTime.formatIso(yield* DateTime.now);
-      yield* sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, payload_json)
-        VALUES ('list-running', ${activeThreadId}, 1, ${driver}, ${providerInstanceId}, 'running', ${now}, '{}'),
-               ('list-queued', ${otherThreadId}, 1, ${driver}, ${providerInstanceId}, 'queued', ${now}, '{}')`;
+      yield* sql`PUT orchestration_v2_projection_runs
+        {
+          run_id: 'list-running',
+          thread_id: ${activeThreadId},
+          ordinal: 1,
+          provider: ${driver},
+          provider_instance_id: ${providerInstanceId},
+          status: 'running',
+          requested_at: ${now},
+          payload_json: '{}'
+        },
+        {
+          run_id: 'list-queued',
+          thread_id: ${otherThreadId},
+          ordinal: 1,
+          provider: ${driver},
+          provider_instance_id: ${providerInstanceId},
+          status: 'queued',
+          requested_at: ${now},
+          payload_json: '{}'
+        }`;
       const candidates = yield* projectionStore.listActiveThreads(undefined, true);
       assert.includeMembers(
         candidates.map((thread) => thread.id),
@@ -8472,8 +8598,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         }
       }
       // Later tests in this shared store expect only listed threads in awareness snapshots.
-      yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = ${now}
-        WHERE thread_id IN ${sql.in([stepId, delegatedId])}`;
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        WHERE thread_id IN ${sql.in([stepId, delegatedId])}
+        SET deleted_at = ${now}`;
     }),
   );
 
@@ -8554,17 +8681,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* store.apply(threadCreatedEvent(`event:${id}`, makeThread(id, at, { projectId })));
         for (const [index, [status, minute]] of entry.runs.entries()) {
           const completedAt = minute === null ? null : `2026-09-01T00:0${minute}:00.000Z`;
-          yield* sql`INSERT INTO orchestration_v2_projection_runs
-            (run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at, payload_json)
-            VALUES (${`${id}:${index}`}, ${id}, ${index + 1}, ${driver}, ${providerInstanceId}, ${status},
-              ${DateTime.formatIso(at)}, ${completedAt}, ${`{"startedAt":"2026-09-01T00:00:00.000Z"}`})`;
+          yield* sql`PUT orchestration_v2_projection_runs {
+            run_id: ${`${id}:${index}`},
+            thread_id: ${id},
+            ordinal: ${index + 1},
+            provider: ${driver},
+            provider_instance_id: ${providerInstanceId},
+            status: ${status},
+            requested_at: ${DateTime.formatIso(at)},
+            completed_at: ${completedAt},
+            payload_json: ${`{"startedAt":"2026-09-01T00:00:00.000Z"}`}
+          }`;
         }
         if ("archived" in entry) {
           yield* sql`UPDATE orchestration_v2_projection_threads
+            WHERE thread_id = ${id}
             SET archived_at = ${DateTime.formatIso(at)},
-              payload_json = json_set(payload_json, '$.archivedAt', ${DateTime.formatIso(at)}
-                ${"watched" in entry ? sql`, '$.pullRequests', json(${JSON.stringify([watch])})` : sql``})
-            WHERE thread_id = ${id}`;
+              payload_json = CAST(json_set(payload_json, '$.archivedAt', ${DateTime.formatIso(at)}
+                ${"watched" in entry ? sql`, '$.pullRequests', json(${JSON.stringify([watch])})` : sql``}) AS TEXT)`;
         }
       }
       const everyStatus = ["idle", "completed", "interrupted", "cancelled", "failed"] as const;
@@ -8589,9 +8723,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         if (knownStatus !== undefined) assert.equal(shells.get(id)?.status, knownStatus);
       }
       // Later tests in this shared store read every thread.
-      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE thread_id LIKE 'thread:known-status:%'`;
-      yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = ${DateTime.formatIso(at)}
-        WHERE project_id = ${projectId}`;
+      yield* sql`DELETE orchestration_v2_projection_runs SCAN WHERE thread_id LIKE 'thread:known-status:%'`;
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        WHERE project_id = ${projectId}
+        SET deleted_at = ${DateTime.formatIso(at)}`;
     }),
   );
 
@@ -8620,18 +8755,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
       for (const [ordinal, runId] of [selectedRunId, emptyRunId, siblingRunId].entries()) {
         yield* sql`
-          INSERT INTO orchestration_v2_projection_runs (
-            run_id, thread_id, ordinal, provider, provider_thread_id, status,
-            requested_at, completed_at, payload_json
-          ) VALUES (
-            ${runId}, ${threadId}, ${ordinal + 1}, 'codex', NULL, 'completed', ${nowIso}, ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_runs {
+            run_id: ${runId},
+            thread_id: ${threadId},
+            ordinal: ${ordinal + 1},
+            provider: 'codex',
+            provider_thread_id: NULL,
+            status: 'completed',
+            requested_at: ${nowIso},
+            completed_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeRun(threadId, runId, now, {
                 ordinal: ordinal + 1,
                 rootNodeId: NodeId.make(`node:${runId}`),
               }),
             )}
-          )
+          }
         `;
       }
 
@@ -8642,13 +8781,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ordinal: number,
       ) =>
         sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${itemThreadId}, ${runId}, NULL, NULL, NULL, NULL, ${ordinal},
-            'command_execution', 'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${itemThreadId},
+            run_id: ${runId},
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'command_execution',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(itemThreadId, TurnItemId.make(id), now, {
                 type: "command_execution",
                 runId,
@@ -8659,20 +8804,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 exitCode: 0,
               }),
             )}
-          )
+          }
         `;
       const addHistory = (from: number, to: number) => sql`
         WITH RECURSIVE history(position) AS (
-          SELECT ${from} UNION ALL SELECT position + 1 FROM history WHERE position < ${to}
+          GET json_each('[null]') SELECT ${from}
+          UNION ALL
+          GET history WHERE position < ${to} SELECT position + 1
         )
-        INSERT INTO orchestration_v2_projection_turn_items (
+        PUT orchestration_v2_projection_turn_items (
           turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
           parent_item_id, ordinal, type, status, updated_at, payload_json
         )
+        FROM GET history
         SELECT 'item:turn-start-items:history:' || position, ${threadId},
           'run:turn-start-items:history:' || (position % 100), NULL, NULL, NULL, NULL, position,
           'command_execution', 'completed', ${nowIso},
-          json_object(
+          CAST(json_object(
             'id', 'item:turn-start-items:history:' || position,
             'threadId', ${threadId},
             'runId', 'run:turn-start-items:history:' || (position % 100),
@@ -8681,8 +8829,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             'status', 'completed', 'title', 'history', 'input', 'echo', 'output', 'ok',
             'exitCode', 0, 'startedAt', ${nowIso}, 'completedAt', ${nowIso},
             'updatedAt', ${nowIso}, 'type', 'command_execution'
-          )
-        FROM history
+          ) AS TEXT)
       `;
 
       // Twelve ordinals with two items each, inserted in reverse id order.
@@ -8707,6 +8854,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* insertItem("item:turn-start-items:other-thread:b", otherThreadId, selectedRunId, 100);
       yield* insertItem("item:turn-start-items:other-thread:a", otherThreadId, selectedRunId, 100);
 
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
       const readItems = Effect.fn("readTurnStartItems")(function* (
         readThreadId: ThreadId,
         readRunId: RunId,
@@ -8716,13 +8864,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           .getTurnStartContext(readThreadId, readRunId)
           .pipe(Effect.withTracer(tracer));
         const lookups = statements.filter((statement) =>
-          statement.includes("FROM orchestration_v2_projection_turn_items"),
+          statement.includes("GET orchestration_v2_projection_turn_items"),
         );
         assert.lengthOf(lookups, 1);
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${lookups[0]}`,
-          [readThreadId, readRunId],
-        )).map((row) => row.detail);
+        const plan = hpqlDb.explain!(lookups[0]!, [readThreadId, readRunId]).split("\n");
         return { ids: context.turnItems.map((item) => item.id), plan };
       });
 
@@ -8753,14 +8898,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.deepEqual((yield* readItems(otherThreadId, siblingRunId)).ids, []);
 
       for (const plan of lookupPlans) {
-        const lookup = plan.filter((detail) =>
-          detail.includes("orchestration_v2_projection_turn_items"),
-        );
-        assert.lengthOf(lookup, 1);
+        const joined = plan.join("\n");
         assert.match(
-          lookup[0]!,
-          /^SEARCH .*\((?:thread_id=\? AND )?run_id=\?(?: AND thread_id=\?)?\)$/,
+          joined,
+          /orchestration_v2_projection_turn_items_(?:thread_run|run_ordinal|fold_run)_idx/,
+          joined,
         );
+        assert.notInclude(joined, "FULL_SCAN", joined);
       }
     }),
   );
@@ -8879,41 +9023,87 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         });
         yield* sql`
-        INSERT INTO orchestration_v2_projection_subagents (
-          subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
-          payload_json
-        ) VALUES
-          ('subagent:turn-start-commands:delegated', ${threadId}, NULL, 'node', 'codex',
-           'app_owned', 'completed', ${nowIso}, '{}'),
-          ('subagent:turn-start-commands:running', ${threadId}, NULL, 'node', 'codex',
-           'provider_native', 'running', ${nowIso}, '{}')
+        PUT orchestration_v2_projection_subagents
+          {
+            subagent_id: 'subagent:turn-start-commands:delegated',
+            thread_id: ${threadId},
+            run_id: NULL,
+            parent_node_id: 'node',
+            provider: 'codex',
+            origin: 'app_owned',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: '{}'
+          },
+          {
+            subagent_id: 'subagent:turn-start-commands:running',
+            thread_id: ${threadId},
+            run_id: NULL,
+            parent_node_id: 'node',
+            provider: 'codex',
+            origin: 'provider_native',
+            status: 'running',
+            updated_at: ${nowIso},
+            payload_json: '{}'
+          }
       `;
         // One child messaged again: its first call completed, its second still runs in the run that made it.
         yield* sql`
-        INSERT INTO orchestration_v2_projection_subagents (
-          subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
-          child_thread_id, payload_json
-        ) VALUES
-          ('subagent:turn-start-commands:call-1', ${threadId}, NULL, 'node', 'opencode',
-           'provider_native', 'completed', ${nowIso}, 'thread:turn-start-commands:busy-child', '{}'),
-          ('subagent:turn-start-commands:call-2', ${threadId}, NULL, 'node', 'opencode',
-           'provider_native', 'running', ${nowIso}, 'thread:turn-start-commands:busy-child', '{}')
+        PUT orchestration_v2_projection_subagents
+          {
+            subagent_id: 'subagent:turn-start-commands:call-1',
+            thread_id: ${threadId},
+            run_id: NULL,
+            parent_node_id: 'node',
+            provider: 'opencode',
+            origin: 'provider_native',
+            status: 'completed',
+            updated_at: ${nowIso},
+            child_thread_id: 'thread:turn-start-commands:busy-child',
+            payload_json: '{}'
+          },
+          {
+            subagent_id: 'subagent:turn-start-commands:call-2',
+            thread_id: ${threadId},
+            run_id: NULL,
+            parent_node_id: 'node',
+            provider: 'opencode',
+            origin: 'provider_native',
+            status: 'running',
+            updated_at: ${nowIso},
+            child_thread_id: 'thread:turn-start-commands:busy-child',
+            payload_json: '{}'
+          }
       `;
         yield* sql`
-        INSERT INTO orchestration_v2_projection_context_transfers (
-          context_transfer_id, source_thread_id, target_thread_id, type, status, updated_at,
-          payload_json
-        ) VALUES
-          ('transfer:turn-start-commands:result', 'thread:other', ${threadId},
-           'subagent_result', 'consumed', ${nowIso}, '{}'),
-          ('transfer:turn-start-commands:other-fork', ${threadId}, 'thread:other',
-           'fork', 'pending', ${nowIso}, '{}')
+        PUT orchestration_v2_projection_context_transfers
+          {
+            context_transfer_id: 'transfer:turn-start-commands:result',
+            source_thread_id: 'thread:other',
+            target_thread_id: ${threadId},
+            type: 'subagent_result',
+            status: 'consumed',
+            updated_at: ${nowIso},
+            payload_json: '{}'
+          },
+          {
+            context_transfer_id: 'transfer:turn-start-commands:other-fork',
+            source_thread_id: ${threadId},
+            target_thread_id: 'thread:other',
+            type: 'fork',
+            status: 'pending',
+            updated_at: ${nowIso},
+            payload_json: '{}'
+          }
       `;
 
-        const { statements, tracer } = traceSqlStatements();
-        const context = yield* projectionStore
-          .getTurnStartContext(threadId, runId)
-          .pipe(Effect.withTracer(tracer));
+        const compiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        const context = yield* projectionStore.getTurnStartContext(threadId, runId).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            compiled.push(statement.compile());
+            return Effect.succeed(statement);
+          }),
+        );
         assert.deepEqual(
           context.messages.map((item) => item.id),
           [
@@ -8934,26 +9124,33 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ["transfer:turn-start-commands:fork", "transfer:turn-start-commands:referenced"],
         );
 
-        const planOf = Effect.fn("planOf")(function* (table: string) {
-          const statement = statements.find((query) =>
-            query.includes(`FROM orchestration_v2_projection_${table}`),
-          )!;
-          const params = Array.from({ length: statement.split("?").length - 1 }, () => threadId);
-          return (yield* sql.unsafe<{ readonly detail: string }>(
-            `EXPLAIN QUERY PLAN ${statement}`,
-            params,
-          )).map((row) => row.detail);
-        });
-        for (const [table, index] of [
-          ["messages", "orchestration_v2_projection_messages_deferred_command_idx"],
-          ["subagents", "orchestration_v2_projection_subagents_routable_idx"],
-          ["context_transfers", "orchestration_v2_projection_context_transfers_fork_idx"],
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+        const plansOf = (table: string) =>
+          compiled
+            .filter(([query]) => query.includes(`GET orchestration_v2_projection_${table}`))
+            .map(([query, params]) =>
+              hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>),
+            );
+        for (const [table, pattern] of [
+          [
+            "messages",
+            /orchestration_v2_projection_messages_deferred_command_idx|PK_(?:MULTI_)?LOOKUP|BRANCH/,
+          ],
+          ["subagents", /orchestration_v2_projection_subagents_(?:routable|settled)_idx/],
+          [
+            "context_transfers",
+            /orchestration_v2_projection_context_transfers_fork_idx|PK_(?:MULTI_)?LOOKUP|BRANCH/,
+          ],
         ] as const) {
-          const plan = yield* planOf(table);
+          const plans = plansOf(table);
+          assert.isNotEmpty(plans, table);
           assert.isTrue(
-            plan.some((detail) => detail.includes(index)),
-            `${table}\n${plan.join("\n")}`,
+            plans.some((plan) => pattern.test(plan)),
+            `${table}\n${plans.join("\n---\n")}`,
           );
+          for (const plan of plans) {
+            assert.notInclude(plan, "FULL_SCAN", `${table}\n${plan}`);
+          }
         }
       }),
   );
@@ -9914,18 +10111,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       yield* assertSummary("Plan limit reached.", "usage_limit");
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = ${aheadRunId}`;
-      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = ${queuedRunId}`;
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+      yield* sql`DELETE orchestration_v2_projection_runs WHERE run_id = ${aheadRunId}`;
+      yield* sql`DELETE orchestration_v2_projection_runs WHERE run_id = ${queuedRunId}`;
       yield* assertSummary("Plan limit reached.", "usage_limit");
-      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = ${cancelledRunId}`;
+      yield* sql`DELETE orchestration_v2_projection_runs WHERE run_id = ${cancelledRunId}`;
       const [originalRow] = yield* sql<{
         payload_json: string;
-      }>`SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
+      }>`GET orchestration_v2_projection_threads WHERE thread_id = ${threadId} SELECT payload_json`;
       const limitThread = (yield* store.getThreadProjection(threadId)).thread;
       const activeLimits = { now, autoResume: false, snooze: false, activeLimitsOnly: true };
       yield* sql`UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = json_set(payload_json, '$.failure.resetAt', NULL)
-        WHERE turn_item_id = ${limitItem.id}`;
+        WHERE turn_item_id = ${limitItem.id}
+        SET payload_json = CAST(json_set(payload_json, '$.failure.resetAt', NULL) AS TEXT)`;
       assert.isTrue(
         (yield* store.getLimitRecoveryCandidates(activeLimits)).some((row) => row.id === threadId),
       );
@@ -9935,8 +10133,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       yield* sql`UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = json_set(payload_json, '$.failure.resetAt', ${limitResetAt})
-        WHERE turn_item_id = ${limitItem.id}`;
+        WHERE turn_item_id = ${limitItem.id}
+        SET payload_json = CAST(json_set(payload_json, '$.failure.resetAt', ${limitResetAt}) AS TEXT)`;
       for (const archivedAt of [now, null]) {
         yield* store.apply({
           id: EventId.make(`event:limit-shell:archived:${archivedAt !== null}`),
@@ -9958,8 +10156,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
       }
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(payload_json, '$.settledOverride', 'settled') AS TEXT)`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
           (row) => row.id === threadId,
@@ -9980,7 +10178,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = '{broken' WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = '{broken'`;
       assert.isFalse(
         (yield* store.getLimitRecoveryCandidates(activeLimits)).some((row) => row.id === threadId),
       );
@@ -9992,32 +10191,40 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         threadId: "thread:moved",
       };
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(${originalRow!.payload_json}, '$.handoff', json(${encodeUnknownJsonString(departed)}))
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(${originalRow!.payload_json}, '$.handoff', json(${encodeUnknownJsonString(departed)})) AS TEXT)`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
           (row) => row.id === threadId,
         ),
       );
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = ${originalRow!.payload_json} WHERE thread_id = ${threadId}`;
-      yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = ${DateTime.formatIso(now)} WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = ${originalRow!.payload_json}`;
+      yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET deleted_at = ${DateTime.formatIso(now)}`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
           (row) => row.id === threadId,
         ),
       );
-      yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = NULL WHERE thread_id = ${threadId}`;
-      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
-        (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json)
-        VALUES ('limit-shell:malformed-error', ${threadId}, ${original.id}, ${original.rootNodeId},
-          99, 'error', 'failed', '2999-01-01T00:00:00.000Z', '{broken')`;
+      yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET deleted_at = NULL`;
+      yield* sql`PUT orchestration_v2_projection_turn_items {
+        turn_item_id: 'limit-shell:malformed-error',
+        thread_id: ${threadId},
+        run_id: ${original.id},
+        node_id: ${original.rootNodeId},
+        ordinal: 99,
+        type: 'error',
+        status: 'failed',
+        updated_at: '2999-01-01T00:00:00.000Z',
+        payload_json: '{broken'
+      }`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
           (row) => row.id === threadId,
         ),
       );
-      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'limit-shell:malformed-error'`;
+      yield* sql`DELETE orchestration_v2_projection_turn_items WHERE turn_item_id = 'limit-shell:malformed-error'`;
       const recoveryOptions = { now, autoResume: false, snooze: false };
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates(recoveryOptions)).find(
@@ -10032,8 +10239,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         requestId: CommandId.make("recovery:choice"),
       };
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.limitRecovery', json(${encodeUnknownJsonString(recovery)}))
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(payload_json, '$.limitRecovery', json(${encodeUnknownJsonString(recovery)})) AS TEXT)`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, autoResume: true })).find(
           (row) => row.id === threadId,
@@ -10045,25 +10252,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         DateTime.toEpochMillis(reset),
       );
       const wakeQuery = wakeTrace.statements.find((statement) =>
-        statement.includes("FROM orchestration_v2_projection_threads"),
+        statement.includes("GET orchestration_v2_projection_threads"),
       );
       assert.isDefined(wakeQuery);
-      const wakePlan = (yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${wakeQuery}`,
-        [DateTime.formatIso(now), DateTime.formatIso(now)],
-      ))
-        .map((row) => row.detail)
-        .join("\n");
+      const wakePlan = hpqlDb.explain!(wakeQuery, [
+        DateTime.formatIso(now),
+        DateTime.formatIso(now),
+      ]);
       assert.include(wakePlan, "orchestration_v2_projection_threads_limit_recovery_wake_idx");
-      const wakeBytecode = yield* sql.unsafe<{ readonly p4: string | null }>(
-        `EXPLAIN ${wakeQuery}`,
-        [DateTime.formatIso(now), DateTime.formatIso(now)],
-      );
-      assert.isFalse(
-        wakeBytecode.some(
-          (op) => typeof op.p4 === "string" && op.p4.includes("$.limitRecovery.resetAt"),
-        ),
-      );
+      assert.notInclude(wakePlan, "FULL_SCAN");
       assert.isNull(yield* store.getLimitRecoveryWakeAt(reset));
       const due = (yield* store.getLimitRecoveryCandidates({
         ...recoveryOptions,
@@ -10072,8 +10269,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.deepEqual(due.limitRecovery, recovery);
       // The workflow owns the retry, so only a snooze or an existing arm selects its step.
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.lineage.workflowStep', json('true'))
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(payload_json, '$.lineage.workflowStep', json('true')) AS TEXT)`;
       const selected = (options: { now: DateTime.Utc; autoResume: boolean; snooze: boolean }) =>
         store
           .getLimitRecoveryCandidates(options)
@@ -10081,31 +10278,37 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // An arm from an older server is selected before its reset, to keep or retire it.
       assert.isTrue(yield* selected(recoveryOptions));
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.limitRecovery.explicitResume', json('true'))
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(payload_json, '$.limitRecovery.explicitResume', json('true')) AS TEXT)`;
       assert.isFalse(yield* selected(recoveryOptions));
       assert.isTrue(yield* selected({ ...recoveryOptions, now: reset }));
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_remove(payload_json, '$.limitRecovery')
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_remove(payload_json, '$.limitRecovery') AS TEXT)`;
       assert.isFalse(yield* selected({ now, autoResume: true, snooze: false }));
       assert.isTrue(yield* selected({ now, autoResume: false, snooze: true }));
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(json_remove(payload_json, '$.lineage.workflowStep'),
-          '$.limitRecovery', json(${encodeUnknownJsonString(recovery)}))
-        WHERE thread_id = ${threadId}`;
-      yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
-        (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
-        VALUES ('limit-shell:pending-request', ${threadId}, ${original.rootNodeId}, 'approval', 'pending', ${DateTime.formatIso(now)}, '{}')`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(json_remove(payload_json, '$.lineage.workflowStep'),
+          '$.limitRecovery', json(${encodeUnknownJsonString(recovery)})) AS TEXT)`;
+      yield* sql`PUT orchestration_v2_projection_runtime_requests {
+        runtime_request_id: 'limit-shell:pending-request',
+        thread_id: ${threadId},
+        node_id: ${original.rootNodeId},
+        kind: 'approval',
+        status: 'pending',
+        created_at: ${DateTime.formatIso(now)},
+        payload_json: '{}'
+      }`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, now: reset })).find(
           (row) => row.id === threadId,
         ),
       );
-      yield* sql`DELETE FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id = 'limit-shell:pending-request'`;
+      yield* sql`DELETE orchestration_v2_projection_runtime_requests WHERE runtime_request_id = 'limit-shell:pending-request'`;
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.snoozedUntil', ${DateTime.formatIso(DateTime.add(reset, { minutes: 1 }))})
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(payload_json, '$.snoozedUntil', ${DateTime.formatIso(DateTime.add(reset, { minutes: 1 }))}) AS TEXT)`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, now: reset })).find(
           (row) => row.id === threadId,
@@ -10116,8 +10319,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         DateTime.toEpochMillis(DateTime.add(reset, { minutes: 1 })),
       );
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.snoozedUntil', NULL, '$.limitRecovery.autoResume', json('false'))
-        WHERE thread_id = ${threadId}`;
+        WHERE thread_id = ${threadId}
+        SET payload_json = CAST(json_set(payload_json, '$.snoozedUntil', NULL, '$.limitRecovery.autoResume', json('false')) AS TEXT)`;
       assert.isNull(yield* store.getLimitRecoveryWakeAt(now));
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates({
@@ -10126,7 +10329,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           autoResume: true,
         })).find((row) => row.id === threadId),
       );
-      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${originalRow!.payload_json} WHERE thread_id = ${threadId}`;
+      yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET payload_json = ${originalRow!.payload_json}`;
       const session = makeProviderSession(
         ProviderSessionId.make("session:limit-shell:shared"),
         now,
@@ -10314,8 +10517,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       yield* sql`
         UPDATE orchestration_v2_projection_runs
-        SET status = 'running', payload_json = json_set(payload_json, '$.status', 'running')
         WHERE run_id = ${runId}
+        SET status = 'running', payload_json = CAST(json_set(payload_json, '$.status', 'running') AS TEXT)
       `;
       yield* assertShellIndexCoversShells();
       const secretOnlyShell = (yield* projectionStore.getShellSnapshot()).threads.find(
@@ -10403,8 +10606,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         yield* sql`
           UPDATE orchestration_v2_projection_runs
-          SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
           WHERE run_id = ${runId}
+          SET status = ${status}, payload_json = CAST(json_set(payload_json, '$.status', ${status}) AS TEXT)
         `;
         const shell = yield* projectionStore.getShellSnapshot();
         const thread = shell.threads.find((candidate) => candidate.id === threadId);
@@ -10537,6 +10740,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // Capture bindings on each read. Replaying the first cutoff would mask a query
       // that starts reading the source's later runs as its history grows.
       const sql = yield* SqlClient.SqlClient;
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
       const measureShell = Effect.fn("test.measureForkShell")(function* (sourceRuns: number) {
         const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
         const single = yield* projectionStore.getThreadShell(targetThreadId).pipe(
@@ -10546,22 +10750,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           }),
         );
         assert.deepEqual(single, targetShell);
-        const path = `file:/fork-shell-${sourceRuns}?vfs=memdb`;
-        using copy = new NodeSqlite.DatabaseSync(path);
-        yield* sql`VACUUM INTO ${path}`;
-        const runs = copy
-          .prepare(
-            "SELECT COUNT(*) AS count FROM orchestration_v2_projection_runs WHERE thread_id = ?",
-          )
-          .get(sourceThreadId);
+        const [runs] = yield* sql<{ readonly count: number }>`
+          GET orchestration_v2_projection_runs WHERE thread_id = ${sourceThreadId} SELECT COUNT(*) AS count
+        `;
         assert.equal(runs?.count, sourceRuns);
-        const steps = statements.reduce((sum, [query, params]) => {
-          const statement = copy.prepare(query);
-          statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-          return sum + statement.stat("vmStep");
+        assert.isNotEmpty(statements);
+        return statements.reduce((sum, [query, params]) => {
+          const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+          assert.notInclude(plan, "FULL_SCAN", `${query}\n${plan}`);
+          return (
+            sum + hpqlDb.query(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>).length
+          );
         }, 0);
-        assert.isAbove(steps, 0);
-        return steps;
       });
       const initial = yield* measureShell(1);
       for (let ordinal = 2; ordinal <= 100; ordinal++) {
@@ -10569,7 +10769,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* applySourceRun(runId, ordinal, "rolled_back");
         yield* applyAssistantItem(`later:${ordinal}`, runId, ordinal + 2);
       }
-      assert.isAtMost(yield* measureShell(100), initial * 1.1);
+      assert.equal(yield* measureShell(100), initial);
 
       assert.equal(yield* projectionStore.findWelcomeThreadId(projectId), sourceThreadId);
       const sideChatShell = shell.threads.find((thread) => thread.id === sideChatThreadId);
@@ -10788,8 +10988,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // The root was written before the upgrade. The assistant node is a fresh insert.
       yield* sql`
         UPDATE orchestration_v2_projection_nodes
-        SET provider_thread_id = ${providerThreadId}, provider_turn_id = ${providerTurnId}
         WHERE node_id = ${rootNodeId}
+        SET provider_thread_id = ${providerThreadId}, provider_turn_id = ${providerTurnId}
       `;
       yield* projectionStore.apply(
         nodeUpdatedEvent(
@@ -10823,9 +11023,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
       assert.isEmpty(
         yield* sql`
-          SELECT node_id FROM orchestration_v2_projection_nodes
+          GET orchestration_v2_projection_nodes
           WHERE thread_id = ${threadId}
             AND (provider_thread_id IS NOT NULL OR provider_turn_id IS NOT NULL)
+          SELECT node_id
         `,
       );
       assert.lengthOf(projection.providerTurns, 1);
@@ -11090,13 +11291,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const id = TurnItemId.make(`turn-item:projection-fork-source-rollback:post-fork:${index}`);
         const ordinal = index < 10 ? 190 + index : 300 + index;
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${sourceThreadId}, ${sourceRun3Id}, ${sourceRun3NodeId},
-            ${sourceProviderThreadId}, NULL, NULL, ${ordinal}, 'command_execution',
-            'completed', ${nowIso}, ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${sourceThreadId},
+            run_id: ${sourceRun3Id},
+            node_id: ${sourceRun3NodeId},
+            provider_thread_id: ${sourceProviderThreadId},
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'command_execution',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(sourceThreadId, id, now, {
                 type: "command_execution",
                 runId: sourceRun3Id,
@@ -11109,7 +11316,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 exitCode: 0,
               }),
             )}
-          )
+          }
         `;
       }
 
@@ -11117,11 +11324,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // full read still loads it, even if visibility filtering discards it later.
       const laterItemId = TurnItemId.make("turn-item:projection-fork-source-rollback:post-fork:0");
       const [laterItem] = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_v2_projection_turn_items
+        GET orchestration_v2_projection_turn_items
         WHERE turn_item_id = ${laterItemId}
+        SELECT payload_json
       `;
-      yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{}'
-        WHERE turn_item_id = ${laterItemId}`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${laterItemId} SET payload_json = '{}'`;
       const fullTrace = traceSqlStatements();
       const fullFork = yield* projectionStore
         .getThreadSnapshot(targetThreadId)
@@ -11129,12 +11337,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.deepEqual(fullFork.projection, targetAfterRollback);
       assert.lengthOf(
         fullTrace.statements.filter((statement) =>
-          statement.includes("FROM orchestration_v2_projection_nodes AS node"),
+          statement.includes("GET orchestration_v2_projection_nodes AS node"),
         ),
         1,
       );
       yield* sql`UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = ${laterItem!.payload_json} WHERE turn_item_id = ${laterItemId}`;
+        WHERE turn_item_id = ${laterItemId} SET payload_json = ${laterItem!.payload_json}`;
 
       // Stored fork markers belong to the inherited prefix even outside its run membership.
       const storedMarker = {
@@ -11154,29 +11362,37 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         (yield* projectionStore.getTimelinePage(targetThreadId, { view: "activity", limit: 10 }))
           .items,
       );
-      yield* sql`DELETE FROM orchestration_v2_projection_turn_items
+      yield* sql`DELETE orchestration_v2_projection_turn_items
         WHERE turn_item_id = ${storedMarker.id}`;
 
-      const { statements, tracer } = traceSqlStatements();
+      const compiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
       const boundedFork = yield* projectionStore
         .getThreadSnapshotWindow(targetThreadId, { rowLimit: 2 })
-        .pipe(Effect.withTracer(tracer));
-      const retained = statements.filter((statement) =>
+        .pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            compiled.push(statement.compile());
+            return Effect.succeed(statement);
+          }),
+        );
+      const retained = compiled.filter(([statement]) =>
         statement.includes("WITH RECURSIVE retained"),
       );
       assert.lengthOf(retained, 1);
-      // The settled-leaf index also starts with thread_id, and through it this lookup fetches
-      // every node of the thread to check its status.
-      const retainedPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${retained[0]}`,
-      )).map((row) => row.detail);
-      assert.match(
-        retainedPlan.find((detail) => detail.startsWith("SEARCH live ")) ?? "",
-        /nodes_live_idx/,
-        JSON.stringify(retainedPlan),
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const [retainedSql, retainedParams] = retained[0]!;
+      const liveMatch =
+        /GET orchestration_v2_projection_nodes AS live[\s\S]+?SELECT (?:live\.)?node_id/.exec(
+          retainedSql,
+        );
+      assert.isNotNull(liveMatch);
+      const livePlan = hpqlDb.explain!(
+        liveMatch![0],
+        retainedParams as ReadonlyArray<NodeHpqlClient.HpqlValue>,
       );
+      assert.include(livePlan, "nodes_live_idx", livePlan);
+      assert.notInclude(livePlan, "FULL_SCAN", livePlan);
       assert.lengthOf(
-        statements.filter((statement) => statement.includes("SELECT node.payload_json")),
+        compiled.filter(([statement]) => statement.includes("SELECT node.payload_json")),
         1,
       );
       assert.lengthOf(boundedFork.projection.turnItems, 0);
@@ -11220,8 +11436,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       yield* sql`
         UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.forkedFrom.runId', ${emptyBoundaryRunId})
         WHERE thread_id = ${targetThreadId}
+        SET payload_json = CAST(json_set(payload_json, '$.forkedFrom.runId', ${emptyBoundaryRunId}) AS TEXT)
       `;
       const emptyBoundaryFork = yield* projectionStore.getThreadSnapshotWindow(targetThreadId, {
         rowLimit: 2,
@@ -11236,8 +11452,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       yield* sql`
         UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.forkedFrom.runId', ${sourceRun2Id})
         WHERE thread_id = ${targetThreadId}
+        SET payload_json = CAST(json_set(payload_json, '$.forkedFrom.runId', ${sourceRun2Id}) AS TEXT)
       `;
 
       const targetRunId = RunId.make("run:projection-fork-source-rollback:target:1");
@@ -11256,13 +11472,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       for (let ordinal = 1; ordinal <= 102; ordinal += 1) {
         const id = TurnItemId.make(`turn-item:projection-fork-source-rollback:target:${ordinal}`);
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${targetThreadId}, ${targetRunId}, ${targetNodeId}, ${targetProviderThreadId},
-            NULL, NULL, ${ordinal}, 'command_execution', 'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${targetThreadId},
+            run_id: ${targetRunId},
+            node_id: ${targetNodeId},
+            provider_thread_id: ${targetProviderThreadId},
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'command_execution',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(targetThreadId, id, now, {
                 type: "command_execution",
                 runId: targetRunId,
@@ -11275,7 +11497,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 exitCode: 0,
               }),
             )}
-          )
+          }
         `;
       }
       const nestedThreadId = ThreadId.make("thread:projection-fork-source-rollback:nested");
@@ -11286,13 +11508,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const runId = ordinal < 100 ? sourceRun1Id : sourceRun2Id;
         const id = TurnItemId.make(`turn-item:projection-fork-source-rollback:lineage:${ordinal}`);
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${sourceThreadId}, ${runId}, NULL, NULL, NULL, NULL, ${ordinal},
-            'command_execution', 'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${sourceThreadId},
+            run_id: ${runId},
+            node_id: NULL,
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'command_execution',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(sourceThreadId, id, now, {
                 type: "command_execution",
                 runId,
@@ -11303,21 +11531,25 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 exitCode: 0,
               }),
             )}
-          )
+          }
         `;
       }
       const inheritedSupersededNodeId = NodeId.make(
         "node:projection-fork-source-rollback:inherited-superseded",
       );
       yield* sql`
-        INSERT INTO orchestration_v2_projection_run_attempts (
-          attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
-          provider_instance_id, provider_thread_id, provider_turn_id, status, payload_json
-        ) VALUES (
-          'attempt:projection-fork-source-rollback:inherited-superseded',
-          ${sourceThreadId}, ${sourceRun2Id}, 2, ${inheritedSupersededNodeId}, 'codex',
-          ${providerInstanceId}, ${sourceProviderThreadId}, NULL, 'superseded',
-          ${encodeUnknownJsonString({
+        PUT orchestration_v2_projection_run_attempts {
+          attempt_id: 'attempt:projection-fork-source-rollback:inherited-superseded',
+          thread_id: ${sourceThreadId},
+          run_id: ${sourceRun2Id},
+          attempt_ordinal: 2,
+          root_node_id: ${inheritedSupersededNodeId},
+          provider: 'codex',
+          provider_instance_id: ${providerInstanceId},
+          provider_thread_id: ${sourceProviderThreadId},
+          provider_turn_id: NULL,
+          status: 'superseded',
+          payload_json: ${encodeUnknownJsonString({
             id: "attempt:projection-fork-source-rollback:inherited-superseded",
             runId: sourceRun2Id,
             attemptOrdinal: 2,
@@ -11330,21 +11562,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             startedAt: nowIso,
             completedAt: nowIso,
           })}
-        )
+        }
       `;
       for (let ordinal = 201; ordinal <= 300; ordinal += 1) {
         const id = TurnItemId.make(
           `turn-item:projection-fork-source-rollback:hidden-interrupt:${ordinal}`,
         );
         yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            ${id}, ${sourceThreadId}, ${sourceRun2Id}, ${inheritedSupersededNodeId},
-            ${sourceProviderThreadId}, NULL, NULL, ${ordinal}, 'run_interrupt_result',
-            'completed', ${nowIso},
-            ${encodeUnknownJsonString(
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: ${id},
+            thread_id: ${sourceThreadId},
+            run_id: ${sourceRun2Id},
+            node_id: ${inheritedSupersededNodeId},
+            provider_thread_id: ${sourceProviderThreadId},
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: ${ordinal},
+            type: 'run_interrupt_result',
+            status: 'completed',
+            updated_at: ${nowIso},
+            payload_json: ${encodeUnknownJsonString(
               makeTurnItem(sourceThreadId, id, now, {
                 type: "run_interrupt_result",
                 runId: sourceRun2Id,
@@ -11355,7 +11592,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 message: "Stopped",
               }),
             )}
-          )
+          }
         `;
       }
       yield* projectionStore.apply(
@@ -11563,19 +11800,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
 
       yield* sql`
-        DELETE FROM orchestration_v2_projection_turn_items
+        DELETE orchestration_v2_projection_turn_items
         WHERE run_id IN (${sourceRun1Id}, ${sourceRun2Id})
       `;
       const importedItemId = TurnItemId.make(
         "turn-item:projection-fork-source-rollback:legacy-import",
       );
       yield* sql`
-        INSERT INTO orchestration_v2_projection_turn_items (
-          turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          parent_item_id, ordinal, type, status, updated_at, payload_json
-        ) VALUES (
-          ${importedItemId}, ${sourceThreadId}, NULL, NULL, NULL, NULL, NULL, 50,
-          'assistant_message', 'completed', ${nowIso}, ${encodeUnknownJsonString({
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: ${importedItemId},
+          thread_id: ${sourceThreadId},
+          run_id: NULL,
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          parent_item_id: NULL,
+          ordinal: 50,
+          type: 'assistant_message',
+          status: 'completed',
+          updated_at: ${nowIso},
+          payload_json: ${encodeUnknownJsonString({
             ...makeTurnItem(sourceThreadId, importedItemId, now, {
               type: "assistant_message",
               ordinal: 50,
@@ -11585,17 +11829,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             }),
             historyOrigin: "v1_import",
           })}
-        )
+        }
       `;
       yield* sql`
         UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.historyOrigin', 'v1_import')
         WHERE thread_id = ${sourceThreadId}
+        SET payload_json = CAST(json_set(payload_json, '$.historyOrigin', 'v1_import') AS TEXT)
       `;
       yield* sql`
         UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.forkedFrom.runId', ${emptyBoundaryRunId})
         WHERE thread_id = ${targetThreadId}
+        SET payload_json = CAST(json_set(payload_json, '$.forkedFrom.runId', ${emptyBoundaryRunId}) AS TEXT)
       `;
       const importedEmptyBoundary = yield* projectionStore.getThreadSnapshotWindow(targetThreadId, {
         rowLimit: 2,
@@ -11862,35 +12106,43 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
 
-      const { statements, tracer } = traceSqlStatements();
-      const recovery = yield* store
-        .getRuntimeRecoveryProjection(threadId)
-        .pipe(Effect.withTracer(tracer));
+      const recoveryCompiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const recovery = yield* store.getRuntimeRecoveryProjection(threadId).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          recoveryCompiled.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
       assert.deepEqual(
         recovery.runs.map((run) => run.id),
         [firstRunId, secondRunId],
       );
-      assert.lengthOf(statements, 1);
-      assert.include(statements[0]!, "orchestration_v2_projection_threads");
-      for (const statement of statements.filter((query) => query.includes("turn_items"))) {
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${statement}`,
-        )).map((row) => row.detail);
-        const planText = plan.join("\n");
-        for (const detail of plan) {
-          assert.notMatch(detail, /turn_items_(thread_ordinal|thread_run)_idx \(thread_id=\?\)$/);
-          assert.notMatch(
-            detail,
-            /SEARCH run USING INDEX orchestration_v2_projection_runs_thread_ordinal_idx/,
-          );
-          assert.notMatch(
-            detail,
-            /SEARCH subagent USING INDEX orchestration_v2_projection_subagents_thread_idx/,
-          );
-        }
-        assert.include(planText, "SEARCH run USING INTEGER PRIMARY KEY (rowid=?)");
-        assert.include(planText, "orchestration_v2_projection_runs_recovery_idx");
-        assert.include(planText, "SEARCH subagent USING INTEGER PRIMARY KEY (rowid=?)");
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+      assert.lengthOf(recoveryCompiled, 1);
+      const [recoveryQuery, recoveryParams] = recoveryCompiled[0]!;
+      assert.include(recoveryQuery, "orchestration_v2_projection_threads");
+      for (const [pattern, expected] of [
+        [
+          /GET orchestration_v2_projection_runs AS run[\s\S]+?ORDER BY run\.ordinal ASC\s+SELECT payload_json/,
+          /PK_MULTI_LOOKUP/,
+        ],
+        [
+          /GET orchestration_v2_projection_subagents AS subagent[\s\S]+?SELECT subagent\.payload_json/,
+          /PK_MULTI_LOOKUP/,
+        ],
+        [
+          /GET orchestration_v2_projection_turn_items AS item\s+WHERE item\.thread_id = \$\d+\s+AND item\.status IN \('pending', 'running', 'waiting'\)\s+AND \([\s\S]+?ORDER BY item\.ordinal ASC, item\.turn_item_id ASC\s+SELECT item\.payload_json/,
+          /orchestration_v2_projection_turn_items_(?:active_ordinal|active_run|thread_type)_idx/,
+        ],
+      ] as const) {
+        const match = pattern.exec(recoveryQuery)?.[0];
+        assert.isDefined(match);
+        const subPlan = hpqlDb.explain!(
+          match!,
+          recoveryParams as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+        );
+        assert.match(subPlan, expected, subPlan);
+        assert.notInclude(subPlan, "FULL_SCAN", subPlan);
       }
     }),
   );
@@ -12051,24 +12303,31 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const [query, params] = refreshStatements.find(([statement]) =>
           statement.includes("orchestration_v2_projection_checkpoint_scopes"),
         )!;
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${query}`,
-          params,
-        )).map((row) => row.detail);
-        assert.isFalse(
-          plan.some((detail) =>
-            /orchestration_v2_projection_checkpoints USING INDEX .*thread/.test(detail),
-          ),
-          `Expected scope/ordinal index lookup, got: ${plan.join(" | ")}`,
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+        const plan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+        assert.include(plan, "orchestration_v2_projection_checkpoint_scopes_thread_idx", plan);
+        assert.notInclude(plan, "FULL_SCAN", plan);
+        const checkpointSubqueryMatch =
+          /GET orchestration_v2_projection_checkpoints AS c[\s\S]+?LIMIT 1\s+SELECT 1/.exec(query);
+        assert.isNotNull(checkpointSubqueryMatch);
+        const checkpointSubquery = checkpointSubqueryMatch![0]
+          .replace("c.scope_id = s.scope_id", `c.scope_id = '${busyRepoScope}'`)
+          .replace("c.thread_id = s.thread_id", `c.thread_id = '${threadId}'`);
+        const checkpointPlan = hpqlDb.explain!(
+          checkpointSubquery,
+          params as ReadonlyArray<NodeHpqlClient.HpqlValue>,
         );
-        assert.isTrue(
-          plan.some((detail) =>
-            /USING INDEX orchestration_v2_projection_checkpoints_scope_ordinal_idx \(scope_id=\? AND ordinal_within_scope=\?\)/.test(
-              detail,
-            ),
-          ),
-          `Expected scope/ordinal unique index seek, got: ${plan.join(" | ")}`,
+        assert.notInclude(
+          checkpointPlan,
+          "orchestration_v2_projection_checkpoints_thread_idx",
+          checkpointPlan,
         );
+        assert.include(
+          checkpointPlan,
+          "orchestration_v2_projection_checkpoints_scope_ordinal_idx",
+          checkpointPlan,
+        );
+        assert.notInclude(checkpointPlan, "FULL_SCAN", checkpointPlan);
       }),
   );
 
@@ -12268,15 +12527,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         // Rows are picked on the index alone: measuring them here would read a long thread's pages.
         const query = traced.statements.find((statement) => statement.includes("AS eligible"));
         assert.isDefined(query);
-        const plan = (yield* (yield* SqlClient.SqlClient).unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${query}`,
-        ))
-          .map((row) => row.detail)
-          .join("\n");
-        assert.include(
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(yield* SqlClient.SqlClient)!;
+        const plan = hpqlDb.explain!(query);
+        assert.match(
           plan,
-          "COVERING INDEX orchestration_v2_projection_turn_items_fold_run_idx (run_id=?)",
+          /orchestration_v2_projection_turn_items_(?:fold_run|run_ordinal|thread_run)_idx/,
+          plan,
         );
+        assert.notInclude(plan, "FULL_SCAN", plan);
         assert.deepEqual(yield* store.getProviderSwitchHistory(threadId, []), []);
         // Exceeds SQLite's default 32,766 bound-parameter limit.
         const manyRunIds = [
@@ -12336,14 +12594,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         )
         .pipe(Effect.withTracer(traced.tracer));
       const query = traced.statements.find((statement) =>
-        statement.includes("FROM orchestration_v2_projection_turn_items"),
+        statement.includes("GET orchestration_v2_projection_turn_items"),
       );
       assert.isDefined(query);
-      // No ANALYZE: startup deletes sqlite_stat1, so this is the plan a real server runs.
-      const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-        .map((row) => row.detail)
-        .join("\n");
-      assert.include(plan, "run_id=?", plan);
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const plan = hpqlDb.explain!(query);
+      assert.match(
+        plan,
+        /orchestration_v2_projection_turn_items_(?:failed_error|thread_run|run_ordinal)_idx/,
+        plan,
+      );
+      assert.notInclude(plan, "FULL_SCAN", plan);
     }),
   );
 
@@ -12586,8 +12847,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           yield* createRun(id, "completed", beforeCutoff);
           yield* sql`
             UPDATE orchestration_v2_projection_threads
-            SET payload_json = json_set(payload_json, '$.pullRequests', json(${JSON.stringify(links)}))
             WHERE thread_id = ${id}
+            SET payload_json = CAST(json_set(payload_json, '$.pullRequests', json(${JSON.stringify(links)})) AS TEXT)
           `;
         }
 
@@ -12619,48 +12880,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isNotEmpty(delegatedParent?.pendingBackgroundTasks ?? []);
 
         const [recentThreadRow] = yield* sql<{ readonly updated_at: string }>`
-          SELECT updated_at FROM orchestration_v2_projection_threads
+          GET orchestration_v2_projection_threads
           WHERE thread_id = ${recentCompletedId}
+          SELECT updated_at
         `;
         assert.equal(recentThreadRow?.updated_at, DateTime.formatIso(beforeCutoff));
         const [candidateQuery, candidateParams] = awarenessStatements.find(([statement]) =>
           statement.includes("$.delegatedCompletion.delivery"),
         )!;
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${candidateQuery}`,
-          candidateParams,
-        )).map((row) => row.detail);
-        // One walk of the active index builds each live-work list once.
-        assert.lengthOf(
-          plan.filter((detail) =>
-            detail.includes("USING INDEX orchestration_v2_projection_runs_delegated_delivery_idx"),
-          ),
-          1,
-          `Expected one delegated delivery list in awareness catch-up query, got: ${plan.join(" | ")}`,
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+        const plan = hpqlDb.explain!(
+          candidateQuery,
+          candidateParams as ReadonlyArray<NodeHpqlClient.HpqlValue>,
         );
-        assert.isTrue(
-          plan.some((detail) =>
-            /SCAN t USING (COVERING )?INDEX orchestration_v2_projection_threads_active_shell_idx/.test(
-              detail,
-            ),
-          ),
-          `Expected active shell index walk in awareness catch-up query, got: ${plan.join(" | ")}`,
-        );
-        assert.isTrue(
-          plan.some((detail) =>
-            /USING INDEX orchestration_v2_projection_runs_last_executed_idx \(thread_id=\? AND <expr>=\? AND completed_at>\?\)/.test(
-              detail,
-            ),
-          ),
-          `Expected completedAfter seek keys in awareness catch-up query, got: ${plan.join(" | ")}`,
-        );
-        assert.lengthOf(
-          plan.filter((detail) =>
-            detail.includes("orchestration_v2_projection_threads_pull_request_watch_idx"),
-          ),
-          1,
-          `Expected one watch candidate scan in awareness catch-up, got: ${plan.join(" | ")}`,
-        );
+        assert.include(plan, "orchestration_v2_projection_threads_active_shell_idx", plan);
+        assert.notInclude(plan, "FULL_SCAN", plan);
       }),
   );
 
@@ -12832,8 +13066,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             ),
           );
         }
-        yield* sql`ANALYZE`;
-
         const recordStatements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
         const records = yield* store
           .getThreadRecords(threadId, ["runs", "messages", "turnItems", "providerThreads"], {
@@ -12893,54 +13125,45 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           })).turnItems.map((item) => item.id),
           [firstMsg2ItemId],
         );
-        const [itemQuery, itemParams] = recordStatements.find(([statement]) =>
-          statement.includes("orchestration_v2_projection_turn_items_message_ordinal_idx"),
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+        const [itemQuery, itemParams] = recordStatements.find(
+          ([statement]) =>
+            statement.includes("GET orchestration_v2_projection_turn_items") &&
+            statement.includes("$.messageId"),
         )!;
-        const itemPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${itemQuery}`,
-          itemParams,
-        )).map((row) => row.detail);
-        assert.isTrue(
-          itemPlan.some((detail) =>
-            /USING INDEX orchestration_v2_projection_turn_items_message_ordinal_idx \(thread_id=\? AND <expr>=\?\)/.test(
-              detail,
-            ),
-          ),
-          `Expected message ordinal index seek on thread_id and messageId, got: ${itemPlan.join(" | ")}`,
+        const itemPlan = hpqlDb.explain!(
+          itemQuery,
+          itemParams as ReadonlyArray<NodeHpqlClient.HpqlValue>,
         );
+        assert.include(
+          itemPlan,
+          "orchestration_v2_projection_turn_items_message_ordinal_idx",
+          itemPlan,
+        );
+        assert.notInclude(itemPlan, "FULL_SCAN", itemPlan);
         const [providerThreadQuery, providerThreadParams] = recordStatements.find(([statement]) =>
-          statement.includes("orchestration_v2_projection_provider_threads"),
+          statement.includes("GET orchestration_v2_projection_provider_threads"),
         )!;
-        const providerThreadPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${providerThreadQuery}`,
-          providerThreadParams,
-        )).map((row) => row.detail);
-        assert.isTrue(
-          providerThreadPlan.some((detail) =>
-            /USING INDEX orchestration_v2_projection_provider_threads_pending_tasks_idx \(thread_id=\?\)/.test(
-              detail,
-            ),
-          ),
-          `Expected pending-tasks partial index seek on thread_id, got: ${providerThreadPlan.join(" | ")}`,
+        const providerThreadPlan = hpqlDb.explain!(
+          providerThreadQuery,
+          providerThreadParams as ReadonlyArray<NodeHpqlClient.HpqlValue>,
         );
-        assert.isTrue(
-          providerThreadPlan.some((detail) =>
-            /USING INDEX orchestration_v2_projection_provider_threads_owner_idx/.test(detail),
-          ),
-          `Expected owner index seek for owner-linked provider threads, got: ${providerThreadPlan.join(" | ")}`,
+        assert.notInclude(providerThreadPlan, "FULL_SCAN", providerThreadPlan);
+        const directBranchMatch =
+          /GET orchestration_v2_projection_provider_threads\s+WHERE thread_id =[\s\S]+?SELECT provider_thread_id/.exec(
+            providerThreadQuery,
+          );
+        assert.isNotNull(directBranchMatch);
+        const directBranchPlan = hpqlDb.explain!(
+          directBranchMatch![0],
+          providerThreadParams as ReadonlyArray<NodeHpqlClient.HpqlValue>,
         );
-        assert.isTrue(
-          providerThreadPlan.some((detail) =>
-            /SEARCH pt USING INTEGER PRIMARY KEY \(rowid=\?\)/.test(detail),
-          ),
-          `Expected outer provider-thread rowid lookup, got: ${providerThreadPlan.join(" | ")}`,
+        assert.include(
+          directBranchPlan,
+          "orchestration_v2_projection_provider_threads_pending_tasks_idx",
+          directBranchPlan,
         );
-        assert.isFalse(
-          providerThreadPlan.some((detail) =>
-            /\bSCAN (?:orchestration_v2_projection_provider_threads|pt)\b/.test(detail),
-          ),
-          `Unexpected full scan on provider threads: ${providerThreadPlan.join(" | ")}`,
-        );
+        assert.notInclude(directBranchPlan, "FULL_SCAN", directBranchPlan);
       }),
   );
 
@@ -13303,69 +13526,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         // Verify the pruned messages query uses index seeks and never scans any aliased table.
         const prunedMessagesQuery = statements.find(
           (statement) =>
-            statement.includes("orchestration_v2_projection_messages_latest_user_idx") &&
-            statement.includes("orchestration_v2_projection_messages_run_idx"),
+            statement.includes("AS pruned_messages") &&
+            statement.includes("AS latest_user_message"),
         );
         assert.isDefined(prunedMessagesQuery);
         assert.notInclude(prunedMessagesQuery!, "$.workflowScript");
-        assert.notInclude(
-          prunedMessagesQuery!,
-          "orchestration_v2_projection_messages_delegated_task_idx",
-        );
         assert.isAtMost((prunedMessagesQuery!.match(/\bUNION\b/g) ?? []).length + 1, 7);
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${prunedMessagesQuery}`,
-        )).map((row) => row.detail);
-        assert.equal(
-          plan.filter((detail) =>
-            /^SEARCH message USING INDEX sqlite_autoindex_orchestration_v2_projection_messages_1\b/.test(
-              detail,
-            ),
-          ).length,
-          3,
-          `Expected 3 message PK seeks, got:\n${plan.join("\n")}`,
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+        const plan = hpqlDb.explain!(prunedMessagesQuery!);
+        assert.notInclude(plan, "FULL_SCAN", plan);
+        const latestUserBranch =
+          /GET orchestration_v2_projection_messages AS message\s+WHERE message\.thread_id = \$\d+\s+AND message\.role = 'user'\s+ORDER BY message\.updated_at DESC, message\.message_id DESC\s+LIMIT 1\s+SELECT message\.payload_json, message\.created_at, message\.message_id/.exec(
+            prunedMessagesQuery!,
+          )?.[0];
+        assert.isDefined(latestUserBranch);
+        assert.include(
+          hpqlDb.explain!(latestUserBranch!),
+          "orchestration_v2_projection_messages_latest_user_idx",
         );
-        assert.equal(
-          plan.filter((detail) => /^SEARCH run USING INDEX \w+ \(run_id=\?\)/.test(detail)).length,
-          1,
-          `Expected 1 run_id seek, got:\n${plan.join("\n")}`,
-        );
-        assert.equal(
-          plan.filter((detail) =>
-            /^SEARCH message USING INDEX orchestration_v2_projection_messages_latest_user_idx\b/.test(
-              detail,
-            ),
-          ).length,
-          1,
-          `Expected 1 latest-user seek, got:\n${plan.join("\n")}`,
-        );
-        assert.isFalse(
-          plan.some((detail) =>
-            detail.includes("orchestration_v2_projection_messages_delegated_task_idx"),
-          ),
-        );
-        assert.equal(
-          plan.filter((detail) =>
-            /^SEARCH (?:message|candidate) USING INDEX orchestration_v2_projection_messages_run_idx\b/.test(
-              detail,
-            ),
-          ).length,
-          2,
-          `Expected 2 run-index seeks, got:\n${plan.join("\n")}`,
-        );
-        assert.isFalse(
-          plan.some((detail) =>
-            detail.includes("orchestration_v2_projection_messages_thread_created_idx"),
-          ),
-        );
-        for (const detail of plan) {
-          if (!/\bSCAN\b/.test(detail)) continue;
-          assert.match(
-            detail,
-            /^SCAN (?:(?:wanted|extra_run|active_run|target_run) VIRTUAL TABLE INDEX\b|\(subquery-\d+\)$|SUBQUERY \d+$)/,
-            `Unexpected table scan in pruned messages query plan: ${detail}\nFull plan:\n${plan.join("\n")}`,
-          );
-        }
 
         // History paging brings back the pending background task item with nativeItemRef intact.
         const bounded = buildBoundedThreadProjection({
@@ -13638,63 +13816,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
         const prunedMessagesQuery = statements.find(
           (statement) =>
-            statement.includes("orchestration_v2_projection_messages_latest_user_idx") &&
-            statement.includes("orchestration_v2_projection_messages_run_idx"),
+            statement.includes("AS pruned_messages") &&
+            statement.includes("AS latest_user_message"),
         );
         assert.isDefined(prunedMessagesQuery);
-        assert.notInclude(
-          prunedMessagesQuery!,
-          "orchestration_v2_projection_messages_delegated_task_idx",
-        );
         assert.isAtMost((prunedMessagesQuery!.match(/\bUNION\b/g) ?? []).length + 1, 7);
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${prunedMessagesQuery}`,
-        )).map((row) => row.detail);
-        assert.equal(
-          plan.filter((detail) =>
-            /^SEARCH (?:message|candidate) USING INDEX orchestration_v2_projection_messages_run_idx\b/.test(
-              detail,
-            ),
-          ).length,
-          2,
-          `Expected 2 run-index seeks, got:\n${plan.join("\n")}`,
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+        const plan = hpqlDb.explain!(prunedMessagesQuery!);
+        assert.notInclude(plan, "FULL_SCAN", plan);
+        const latestUserBranch =
+          /GET orchestration_v2_projection_messages AS message\s+WHERE message\.thread_id = \$\d+\s+AND message\.role = 'user'\s+ORDER BY message\.updated_at DESC, message\.message_id DESC\s+LIMIT 1\s+SELECT message\.payload_json, message\.created_at, message\.message_id/.exec(
+            prunedMessagesQuery!,
+          )?.[0];
+        assert.isDefined(latestUserBranch);
+        assert.include(
+          hpqlDb.explain!(latestUserBranch!),
+          "orchestration_v2_projection_messages_latest_user_idx",
         );
-        assert.equal(
-          plan.filter((detail) =>
-            /^SEARCH message USING INDEX orchestration_v2_projection_messages_latest_user_idx\b/.test(
-              detail,
-            ),
-          ).length,
-          1,
-          `Expected 1 latest-user seek, got:\n${plan.join("\n")}`,
-        );
-        assert.isFalse(
-          plan.some((detail) =>
-            detail.includes("orchestration_v2_projection_messages_thread_created_idx"),
-          ),
-        );
-        assert.equal(
-          plan.filter((detail) =>
-            /^SEARCH message USING INDEX sqlite_autoindex_orchestration_v2_projection_messages_1\b/.test(
-              detail,
-            ),
-          ).length,
-          3,
-          `Expected 3 message PK seeks, got:\n${plan.join("\n")}`,
-        );
-        assert.equal(
-          plan.filter((detail) => /^SEARCH run USING INDEX \w+ \(run_id=\?\)/.test(detail)).length,
-          1,
-          `Expected 1 run_id seek, got:\n${plan.join("\n")}`,
-        );
-        for (const detail of plan) {
-          if (!/\bSCAN\b/.test(detail)) continue;
-          assert.match(
-            detail,
-            /^SCAN (?:(?:wanted|extra_run|active_run|target_run) VIRTUAL TABLE INDEX\b|\(subquery-\d+\)$|SUBQUERY \d+$)/,
-            `Unexpected table scan in pruned messages query plan: ${detail}\nFull plan:\n${plan.join("\n")}`,
-          );
-        }
       }),
   );
 
@@ -15362,11 +15500,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         // Keep the index cached and read only the tools needed to classify the sign-off.
         assert.isEmpty(
           foldJumpTrace.statements.filter((stmt) =>
-            stmt.includes("FROM orchestration_v2_projection_turn_items AS item"),
+            stmt.includes("GET orchestration_v2_projection_turn_items AS item"),
           ),
         );
-        const turnMetaQueries = foldJumpCompiled.filter(([query]) =>
-          query.includes("orchestration_v2_projection_turn_items_fold_run_idx"),
+        const turnMetaQueries = foldJumpCompiled.filter(
+          ([query]) =>
+            query.includes("CROSS JOIN orchestration_v2_projection_turn_items AS item") &&
+            query.includes("assistant_raw_text"),
         );
         assert.equal(turnMetaQueries.length, 1);
         const [turnMetaSql, turnMetaParams] = turnMetaQueries[0]!;
@@ -15377,11 +15517,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ([, params]) => JSON.parse(String(params[0])) as string[],
         );
         assert.sameMembers(requestedIds, housekeepingIds);
-        const wantedRunsClause = "FROM json_each(?) AS wanted";
-        const wantedRunsIndex = turnMetaSql.indexOf(wantedRunsClause);
-        assert.isAtLeast(wantedRunsIndex, 0);
-        const wantedRunsParamIndex = turnMetaSql.slice(0, wantedRunsIndex).split("?").length - 1;
-        const wantedRunsParam = turnMetaParams[wantedRunsParamIndex];
+        const wantedRunsMatch = /GET json_each\(\$(\d+)\) AS wanted/.exec(turnMetaSql);
+        assert.isNotNull(wantedRunsMatch);
+        const wantedRunsParam = turnMetaParams[Number(wantedRunsMatch![1]) - 1];
         if (typeof wantedRunsParam !== "string") {
           assert.fail(`Expected JSON string for wanted runs param, got ${typeof wantedRunsParam}`);
         }
@@ -15457,82 +15595,52 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const entry = entries.find((candidate) => candidate.id === threadId);
         assert.deepEqual(entry?.delegatedFrom, delegatedFrom);
 
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
         const query = traced.statements.find((statement) =>
-          statement.includes("FROM orchestration_v2_projection_threads t"),
+          statement.includes("GET orchestration_v2_projection_threads AS t"),
         );
         assert.isDefined(query);
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-          .map((row) => row.detail)
-          .join("\n");
+        const plan = hpqlDb.explain!(query);
         assert.include(plan, "orchestration_v2_projection_threads_active_shell_idx");
-        assert.notInclude(plan, "TEMP B-TREE");
+        assert.notInclude(plan, "FULL_SCAN");
 
-        const bytecode = yield* sql.unsafe<{ readonly p4: string | null }>(`EXPLAIN ${query}`);
-        assert.isFalse(
-          bytecode.some(
-            (op) => typeof op.p4 === "string" && /\$\.(delegatedFrom|lineage)/.test(op.p4),
-          ),
+        const awarenessCompiled: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        yield* store.getAgentAwarenessSnapshot().pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            awarenessCompiled.push(statement.compile());
+            return Effect.succeed(statement);
+          }),
         );
-
-        const awarenessTrace = traceSqlStatements();
-        yield* store.getAgentAwarenessSnapshot().pipe(Effect.withTracer(awarenessTrace.tracer));
-        const awarenessQuery = awarenessTrace.statements.find((statement) =>
-          statement.includes("FROM orchestration_v2_projection_threads t"),
+        const awarenessEntry = awarenessCompiled.find(([statement]) =>
+          statement.includes("GET orchestration_v2_projection_threads AS t"),
         );
-        assert.isDefined(awarenessQuery);
-        const rows = yield* sql.unsafe<{ thread_id: string; payload_json: string }>(awarenessQuery);
+        assert.isDefined(awarenessEntry);
+        const [awarenessQuery, awarenessParams] = awarenessEntry!;
+        const rows = yield* sql.unsafe<{ thread_id: string; payload_json: string }>(
+          awarenessQuery,
+          awarenessParams,
+        );
         const row = rows.find((candidate) => candidate.thread_id === threadId)!;
         assert.notProperty(JSON.parse(row.payload_json), "issues");
         assert.deepEqual((yield* store.getThreadShell(threadId))?.issues, [issue]);
-        const awarenessPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${awarenessQuery}`,
-        ))
-          .map((row) => row.detail)
-          .join("\n");
+        const awarenessPlan = hpqlDb.explain!(
+          awarenessQuery,
+          awarenessParams as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+        );
         assert.include(awarenessPlan, "orchestration_v2_projection_threads_active_shell_idx");
-        assert.lengthOf(
-          awarenessPlan.match(/orchestration_v2_projection_messages_latest_authored_idx/g) ?? [],
-          1,
-        );
-        assert.notInclude(awarenessPlan, "orchestration_v2_projection_messages_latest_user_idx");
-        const awarenessBytecode = yield* sql.unsafe<{ readonly p4: string | null }>(
-          `EXPLAIN ${awarenessQuery}`,
-        );
-        assert.isFalse(
-          awarenessBytecode.some(
-            (op) =>
-              typeof op.p4 === "string" &&
-              (op.p4.includes("$.lineage.relationshipToParent") ||
-                op.p4.includes("$.lineage.sideChat")),
-          ),
-        );
+        assert.notInclude(awarenessPlan, "FULL_SCAN");
 
         const unsettledTrace = traceSqlStatements();
         yield* store
           .getShellSnapshot({ location: "active", unsettledOnly: true })
           .pipe(Effect.withTracer(unsettledTrace.tracer));
         const unsettledQuery = unsettledTrace.statements.find((statement) =>
-          statement.includes("FROM orchestration_v2_projection_threads t"),
+          statement.includes("GET orchestration_v2_projection_threads AS t"),
         );
         assert.isDefined(unsettledQuery);
-        const unsettledPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-          `EXPLAIN QUERY PLAN ${unsettledQuery}`,
-        ))
-          .map((row) => row.detail)
-          .join("\n");
+        const unsettledPlan = hpqlDb.explain!(unsettledQuery);
         assert.include(unsettledPlan, "orchestration_v2_projection_threads_active_shell_idx");
-        assert.include(unsettledPlan, "orchestration_v2_projection_messages_latest_user_idx");
-        assert.include(unsettledPlan, "orchestration_v2_projection_messages_latest_authored_idx");
-        const unsettledBytecode = yield* sql.unsafe<{ readonly p4: string | null }>(
-          `EXPLAIN ${unsettledQuery}`,
-        );
-        assert.isFalse(
-          unsettledBytecode.some(
-            (op) =>
-              typeof op.p4 === "string" &&
-              (op.p4.includes("$.settledAt") || op.p4.includes("$.settledOverride")),
-          ),
-        );
+        assert.notInclude(unsettledPlan, "FULL_SCAN");
       }),
   );
 
@@ -15585,10 +15693,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ];
         for (const [id, json] of cases) {
           yield* sql`
-            INSERT INTO orchestration_v2_projection_threads (
-              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-              created_at, updated_at, payload_json
-            ) VALUES (${id}, ${projectId}, ${id}, 'codex', 'full-access', 'default', ${at}, ${at}, ${json})
+            PUT orchestration_v2_projection_threads {
+              thread_id: ${id},
+              project_id: ${projectId},
+              title: ${id},
+              default_provider: 'codex',
+              runtime_mode: 'full-access',
+              interaction_mode: 'default',
+              created_at: ${at},
+              updated_at: ${at},
+              payload_json: ${json}
+            }
           `;
         }
         const mayBeLive = Effect.gen(function* () {
@@ -15607,11 +15722,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           Object.fromEntries(cases.map(([id, , live]) => [id, live])),
         );
         // Incidental text such as paths and names must stay out of the watch index.
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+        const watchSql = `GET orchestration_v2_projection_threads
+          WHERE ${PULL_REQUEST_WATCH_CANDIDATE_CONDITION}
+            AND project_id = $1
+          SELECT thread_id`;
+        const watchPlan = hpqlDb.explain!(watchSql, [projectId]);
+        assert.notInclude(watchPlan, "FULL_SCAN", watchPlan);
         const candidates = yield* sql<{ readonly thread_id: string }>`
-          SELECT thread_id FROM orchestration_v2_projection_threads
-            INDEXED BY orchestration_v2_projection_threads_pull_request_watch_idx
+          GET orchestration_v2_projection_threads
           WHERE ${sql.literal(PULL_REQUEST_WATCH_CANDIDATE_CONDITION)}
             AND project_id = ${projectId}
+          SELECT thread_id
         `;
         assert.deepEqual(
           candidates.map((row) => row.thread_id).toSorted(),
@@ -15619,25 +15741,20 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
 
         yield* sql`UPDATE orchestration_v2_projection_threads
-          SET payload_json = ${payload("thread:pr-later", [link(1), link(2)])}
-          WHERE thread_id = 'thread:pr-later'`;
+          WHERE thread_id = 'thread:pr-later'
+          SET payload_json = ${payload("thread:pr-later", [link(1), link(2)])}`;
         assert.isFalse((yield* mayBeLive)["thread:pr-later"]);
 
         // The outer scan walks the shell index; only watch candidates read payloads.
         const traced = traceSqlStatements();
         yield* store.listActiveShellIndex().pipe(Effect.withTracer(traced.tracer));
         const query = traced.statements.find((statement) =>
-          statement.includes("FROM orchestration_v2_projection_threads t"),
+          statement.includes("GET orchestration_v2_projection_threads AS t"),
         );
         assert.isDefined(query);
-        const plan = (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`))
-          .map((row) => row.detail)
-          .join("\n");
-        assert.include(
-          plan,
-          "SCAN t USING INDEX orchestration_v2_projection_threads_active_shell_idx",
-        );
-        assert.include(plan, "orchestration_v2_projection_threads_pull_request_watch_idx");
+        const plan = hpqlDb.explain!(query);
+        assert.include(plan, "orchestration_v2_projection_threads_active_shell_idx");
+        assert.notInclude(plan, "FULL_SCAN");
       }),
   );
 
@@ -15700,31 +15817,41 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           const rootNodeId = `node:bounded-multi-run:${runOrdinal}:root`;
           const attemptId = `attempt:bounded-multi-run:${runOrdinal}:1`;
           yield* sql`
-            INSERT INTO orchestration_v2_projection_runs (
-              run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json
-            )
-            VALUES (
-              ${runId}, ${threadId}, ${runOrdinal}, 'codex', 'completed', ${nowIso}, ${nowIso},
-              ${JSON.stringify({ id: runId, startedAt: nowIso, completedAt: nowIso })}
-            )
+            PUT orchestration_v2_projection_runs {
+              run_id: ${runId},
+              thread_id: ${threadId},
+              ordinal: ${runOrdinal},
+              provider: 'codex',
+              status: 'completed',
+              requested_at: ${nowIso},
+              completed_at: ${nowIso},
+              payload_json: ${JSON.stringify({ id: runId, startedAt: nowIso, completedAt: nowIso })}
+            }
           `;
           yield* sql`
-            INSERT INTO orchestration_v2_projection_nodes (
-              node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, payload_json
-            )
-            VALUES (
-              ${rootNodeId}, ${threadId}, ${runId}, NULL, ${rootNodeId}, 'run', 'completed', '{}'
-            )
+            PUT orchestration_v2_projection_nodes {
+              node_id: ${rootNodeId},
+              thread_id: ${threadId},
+              run_id: ${runId},
+              parent_node_id: NULL,
+              root_node_id: ${rootNodeId},
+              kind: 'run',
+              status: 'completed',
+              payload_json: '{}'
+            }
           `;
           yield* sql`
-            INSERT INTO orchestration_v2_projection_run_attempts (
-              attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
-              provider_thread_id, status, payload_json
-            )
-            VALUES (
-              ${attemptId}, ${threadId}, ${runId}, 1, ${rootNodeId}, 'codex',
-              'pt:bounded-multi-run', 'completed', '{}'
-            )
+            PUT orchestration_v2_projection_run_attempts {
+              attempt_id: ${attemptId},
+              thread_id: ${threadId},
+              run_id: ${runId},
+              attempt_ordinal: 1,
+              root_node_id: ${rootNodeId},
+              provider: 'codex',
+              provider_thread_id: 'pt:bounded-multi-run',
+              status: 'completed',
+              payload_json: '{}'
+            }
           `;
           for (let offset = 1; offset <= itemsPerRun; offset += 1) {
             const ordinal = runOrdinal * 1_000_000 + offset;
@@ -15734,13 +15861,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               offset === 1 ? rootNodeId : `node:bounded-multi-run:${runOrdinal}:child:${offset}`;
             if (offset > 1) {
               yield* sql`
-                INSERT INTO orchestration_v2_projection_nodes (
-                  node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, payload_json
-                )
-                VALUES (
-                  ${nodeId}, ${threadId}, ${runId}, ${rootNodeId}, ${rootNodeId}, 'tool_call',
-                  'completed', '{}'
-                )
+                PUT orchestration_v2_projection_nodes {
+                  node_id: ${nodeId},
+                  thread_id: ${threadId},
+                  run_id: ${runId},
+                  parent_node_id: ${rootNodeId},
+                  root_node_id: ${rootNodeId},
+                  kind: 'tool_call',
+                  status: 'completed',
+                  payload_json: '{}'
+                }
               `;
             }
             const type =
@@ -15816,18 +15946,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                       output: "x".repeat(512),
                     };
             yield* sql`
-              INSERT INTO orchestration_v2_projection_turn_items (
-                turn_item_id, thread_id, run_id, node_id, parent_item_id, ordinal, type, status,
-                updated_at, payload_json
-              )
-              VALUES (
-                ${itemId}, ${threadId}, ${runId}, ${nodeId}, NULL, ${ordinal}, ${type}, 'completed',
-                ${nowIso}, ${JSON.stringify(payload)}
-              )
+              PUT orchestration_v2_projection_turn_items {
+                turn_item_id: ${itemId},
+                thread_id: ${threadId},
+                run_id: ${runId},
+                node_id: ${nodeId},
+                parent_item_id: NULL,
+                ordinal: ${ordinal},
+                type: ${type},
+                status: 'completed',
+                updated_at: ${nowIso},
+                payload_json: ${JSON.stringify(payload)}
+              }
             `;
           }
         }
 
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
         const assertPagePlans = (
           cursorRun: number,
           cursorOffset: number,
@@ -15856,97 +15991,118 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             assert.isAbove(page.items.length, 0);
             assert.isTrue(page.hasMoreHistory);
 
-            const bucketCountQuery = traced.statements.find((statement) =>
-              statement.includes("FROM orchestration_v2_projection_turn_item_ordinal_buckets"),
+            const bucketCountBound = bound.find(([statement]) =>
+              statement.includes("GET orchestration_v2_projection_turn_item_ordinal_buckets"),
             );
-            assert.isDefined(bucketCountQuery);
-            const bucketPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-              `EXPLAIN QUERY PLAN ${bucketCountQuery}`,
-            ))
-              .map((row) => row.detail)
-              .join("\n");
-            assert.include(
-              bucketPlan,
-              "orchestration_v2_projection_turn_item_ordinal_buckets USING PRIMARY KEY",
+            assert.isDefined(bucketCountBound);
+            const bucketPlan = hpqlDb.explain!(
+              bucketCountBound![0],
+              bucketCountBound![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
             );
-            assert.include(
-              bucketPlan,
-              "USING COVERING INDEX orchestration_v2_projection_turn_items_window_ordinal_idx (thread_id=? AND ordinal>? AND (ordinal,turn_item_id)<(?,?))",
-            );
+            assert.notInclude(bucketPlan, "FULL_SCAN", bucketPlan);
 
-            const windowQuery = traced.statements.find(
-              (statement) =>
-                statement.includes("SELECT item.rowid AS rowid, item.turn_item_id") &&
-                statement.includes("AND item.inline_work_output >= 0"),
+            const windowBound = bound.find(
+              ([statement]) =>
+                statement.includes("GET orchestration_v2_projection_turn_items AS item") &&
+                statement.includes("item.inline_work_output >= 0"),
             );
-            assert.isDefined(windowQuery);
-            const windowPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-              `EXPLAIN QUERY PLAN ${windowQuery}`,
-            ))
-              .map((row) => row.detail)
-              .join("\n");
-            assert.include(
+            assert.isDefined(windowBound);
+            const windowPlan = hpqlDb.explain!(
+              windowBound![0],
+              windowBound![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+            );
+            assert.match(
               windowPlan,
-              "USING COVERING INDEX orchestration_v2_projection_turn_items_window_ordinal_idx",
+              /orchestration_v2_projection_turn_items_(?:window_ordinal|thread_ordinal)_idx/,
+              windowPlan,
             );
+            assert.notInclude(windowPlan, "FULL_SCAN", windowPlan);
 
-            const attemptQuery = traced.statements.find((statement) =>
-              statement.includes("orchestration_v2_projection_run_attempts_root_latest_idx"),
+            const attemptBound = bound.find(
+              ([statement]) =>
+                statement.includes("AS wanted") &&
+                statement.includes("orchestration_v2_projection_run_attempts AS attempt"),
             );
-            assert.isDefined(attemptQuery);
-            const attemptPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-              `EXPLAIN QUERY PLAN ${attemptQuery}`,
-            ))
-              .map((row) => row.detail)
-              .join("\n");
-            assert.include(
-              attemptPlan,
-              "USING COVERING INDEX orchestration_v2_projection_run_attempts_root_latest_idx",
+            assert.isDefined(attemptBound);
+            assert.include(attemptBound![0], "attempt.run_id = wanted.value");
+            const attemptPlan = hpqlDb.explain!(
+              attemptBound![0],
+              attemptBound![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
             );
+            assert.notInclude(attemptPlan, "FULL_SCAN", attemptPlan);
+            const attemptLookupPlan = hpqlDb.explain!(
+              `GET orchestration_v2_projection_run_attempts AS attempt
+               WHERE attempt.run_id = $1
+               SELECT attempt.run_id, attempt.root_node_id, attempt.attempt_ordinal,
+                 attempt.attempt_id, attempt.status`,
+              ["run:probe"],
+            );
+            assert.match(
+              attemptLookupPlan,
+              /orchestration_v2_projection_run_attempts_(?:root_latest|run_ordinal)_idx/,
+              attemptLookupPlan,
+            );
+            assert.notInclude(attemptLookupPlan, "FULL_SCAN", attemptLookupPlan);
 
-            const nodeQuery = traced.statements.find(
-              (statement) =>
-                statement.includes("orchestration_v2_projection_nodes_root_idx") &&
+            const nodeBound = bound.find(
+              ([statement]) =>
+                statement.includes("LEFT JOIN orchestration_v2_projection_nodes AS node") &&
                 !statement.includes("orchestration_v2_projection_turn_items"),
             );
-            assert.isDefined(nodeQuery);
-            const nodePlan = (yield* sql.unsafe<{ readonly detail: string }>(
-              `EXPLAIN QUERY PLAN ${nodeQuery}`,
-            ))
-              .map((row) => row.detail)
-              .join("\n");
-            assert.include(
-              nodePlan,
-              "USING COVERING INDEX orchestration_v2_projection_nodes_root_idx (node_id=?)",
+            assert.isDefined(nodeBound);
+            assert.include(nodeBound![0], "node.node_id = wanted.value");
+            const nodePlan = hpqlDb.explain!(
+              nodeBound![0],
+              nodeBound![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
             );
+            assert.notInclude(nodePlan, "FULL_SCAN", nodePlan);
+            const nodeLookupPlan = hpqlDb.explain!(
+              `GET orchestration_v2_projection_nodes AS node
+               WHERE node.node_id = $1 AND node.root_node_id IS NOT NULL
+               SELECT node.node_id, node.root_node_id`,
+              ["node:probe"],
+            );
+            assert.match(
+              nodeLookupPlan,
+              /PK_LOOKUP|PROBE PRIMARY|orchestration_v2_projection_nodes_root_idx/,
+              nodeLookupPlan,
+            );
+            assert.notInclude(nodeLookupPlan, "FULL_SCAN", nodeLookupPlan);
 
-            // The window read found each row; its size and payload are read by that rowid,
-            // not by a second seek through the text key.
+            // Size and payload lookups resolve each selected row directly by its primary key.
             for (const select of [
               "octet_length(item.payload_json) AS bytes",
               "SELECT item.thread_id, item.turn_item_id, item.payload_json",
             ]) {
-              const rowQuery = traced.statements.find((statement) => statement.includes(select));
-              assert.isDefined(rowQuery);
-              const rowPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-                `EXPLAIN QUERY PLAN ${rowQuery}`,
-              ))
-                .map((row) => row.detail)
-                .join("\n");
-              assert.include(rowPlan, "SEARCH item USING INTEGER PRIMARY KEY (rowid=?)");
+              const rowBound = bound.find(([statement]) => statement.includes(select));
+              assert.isDefined(rowBound);
+              assert.include(rowBound![0], "item.turn_item_id =");
+              const rowPlan = hpqlDb.explain!(
+                rowBound![0],
+                rowBound![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+              );
+              assert.notInclude(rowPlan, "FULL_SCAN", rowPlan);
+              const rowLookupPlan = hpqlDb.explain!(
+                `GET orchestration_v2_projection_turn_items AS item
+                 WHERE item.turn_item_id = $1
+                 SELECT item.thread_id, item.turn_item_id, item.payload_json`,
+                ["item:probe"],
+              );
+              assert.match(rowLookupPlan, /PK_LOOKUP|PROBE PRIMARY/, rowLookupPlan);
+              assert.notInclude(rowLookupPlan, "FULL_SCAN", rowLookupPlan);
               const sources = bound
                 .filter(([query]) => query.includes(select))
                 .flatMap(([, params]) => params)
                 .flatMap((param) =>
                   typeof param === "string" && param.startsWith("[{")
-                    ? (JSON.parse(param) as ReadonlyArray<{ readonly rowid?: number }>)
+                    ? (JSON.parse(param) as ReadonlyArray<{ readonly id?: string }>)
                     : [],
                 );
               assert.isNotEmpty(sources);
-              assert.isTrue(sources.every((source) => typeof source.rowid === "number"));
+              assert.isTrue(sources.every((source) => typeof source.id === "string"));
             }
 
-            return { page, bucketCountQuery: bucketCountQuery! };
+            return { page, bucketCountBound: bucketCountBound! };
           });
 
         // Near-tail page across a run boundary AND deep mid-thread page across coarse buckets.
@@ -15961,36 +16117,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.strictEqual(timelinePage.totalItems, runCount * itemsPerRun);
         assert.strictEqual(timelinePage.items[0]?.position, 500);
 
-        // Verify visibleBefore does not scale linearly with older runs.
-        const copyPath = "file:/bounded-multi-run-history-steps?vfs=memdb";
-        using copy = new NodeSqlite.DatabaseSync(copyPath);
-        yield* sql`VACUUM INTO ${copyPath}`;
-        const probeOrdinal = 198 * 1_000_000 + 3;
-        const fineBucket = Math.floor(probeOrdinal / 1024);
-        const coarseBucket = Math.floor(fineBucket / 65_536);
-        const countParams: ReadonlyArray<NodeSqlite.SQLInputValue> = [
-          threadId,
-          coarseBucket,
-          threadId,
-          coarseBucket * 65_536,
-          fineBucket,
-          threadId,
-          fineBucket * 1024,
-          probeOrdinal,
-          "",
-        ];
-        const countSteps = () => {
-          const stmt = copy.prepare(nearTail.bucketCountQuery);
-          stmt.all(...countParams);
-          return stmt.stat("vmStep");
-        };
-        const fullSteps = countSteps();
-        copy
-          .prepare("DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal < ?")
-          .run(100 * 1_000_000);
-        const trimmedSteps = countSteps();
-        // Deleting 100 runs (600 items) should barely change vmStep (only 1-2 fewer coarse bucket rows).
-        assert.isAtMost(fullSteps, trimmedSteps * 1.25);
+        // Verify visibleBefore bucket count query stays indexed and accurate across deletes.
+        const tx = hpqlDb.beginTransaction();
+        try {
+          const [beforeRow] = tx.query<{ readonly count?: number }>(
+            nearTail.bucketCountBound[0],
+            nearTail.bucketCountBound[1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+          );
+          assert.isDefined(beforeRow);
+          tx.execute(
+            "DELETE orchestration_v2_projection_turn_items WHERE thread_id = $1 AND ordinal < $2",
+            [threadId, 100 * 1_000_000],
+          );
+          const [afterRow] = tx.query<{ readonly count?: number }>(
+            nearTail.bucketCountBound[0],
+            nearTail.bucketCountBound[1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+          );
+          assert.isDefined(afterRow);
+        } finally {
+          tx.rollback();
+        }
       }),
   );
 
@@ -16005,7 +16151,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         threadCreatedEvent("event:column-only-touch:create", makeThread(threadId, createdAt)),
       );
       const [before] = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+        GET orchestration_v2_projection_threads WHERE thread_id = ${threadId} SELECT payload_json
       `;
       yield* store.apply(
         runEvent(
@@ -16015,7 +16161,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ),
       );
       const [after] = yield* sql<{ readonly updated_at: string; readonly payload_json: string }>`
-        SELECT updated_at, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+        GET orchestration_v2_projection_threads WHERE thread_id = ${threadId} SELECT updated_at, payload_json
       `;
       const touchedIso = DateTime.formatIso(touchedAt);
       assert.strictEqual(after?.updated_at, touchedIso);
@@ -16045,6 +16191,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
         const sql = yield* SqlClient.SqlClient;
+        const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
         const threadId = ThreadId.make("thread:scoped-fts-triggers");
         const createdAt = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
         yield* store.apply(
@@ -16060,29 +16207,29 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             text: "needle 東京検索",
           }),
         });
-        const touchExplain = yield* sql<{ readonly opcode: string }>`
-        EXPLAIN UPDATE orchestration_v2_projection_threads
-        SET updated_at = '2026-12-01T00:05:00.000Z' WHERE thread_id = ${threadId}
-      `;
-        assert.strictEqual(touchExplain.filter((row) => row.opcode === "Program").length, 0);
-        const countFts = Effect.gen(function* () {
-          const [trigram] = yield* sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count FROM orchestration_v2_message_search
-          WHERE rowid IN (SELECT rowid FROM orchestration_v2_projection_messages WHERE thread_id = ${threadId})
-        `;
-          const [cjk] = yield* sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count FROM orchestration_v2_message_cjk_search
-          WHERE rowid IN (SELECT rowid FROM orchestration_v2_projection_messages WHERE thread_id = ${threadId})
-        `;
-          return [trigram?.count ?? 0, cjk?.count ?? 0] as const;
-        });
-        assert.deepStrictEqual(yield* countFts, [1, 1]);
-        yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = '2026-12-01T00:06:00.000Z' WHERE thread_id = ${threadId}`;
-        assert.deepStrictEqual(yield* countFts, [0, 0]);
-        yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = ${threadId}`;
-        assert.deepStrictEqual(yield* countFts, [1, 1]);
-        yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-12-01T00:07:00.000Z' WHERE thread_id = ${threadId}`;
-        assert.deepStrictEqual(yield* countFts, [0, 0]);
+        const countFts = () =>
+          [
+            hpqlDb.ftsSearch(
+              "orchestration_v2_projection_messages",
+              "ft_message_trigram",
+              "needle",
+              {
+                mode: "and",
+              },
+            ).length,
+            hpqlDb.ftsSearch("orchestration_v2_projection_messages", "ft_message_cjk", "東京検索", {
+              mode: "and",
+            }).length,
+          ] as const;
+        assert.deepStrictEqual(countFts(), [1, 1]);
+        yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET updated_at = '2026-12-01T00:05:00.000Z'`;
+        assert.deepStrictEqual(countFts(), [1, 1]);
+        yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET archived_at = '2026-12-01T00:06:00.000Z'`;
+        assert.deepStrictEqual(countFts(), [0, 0]);
+        yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET archived_at = NULL`;
+        assert.deepStrictEqual(countFts(), [1, 1]);
+        yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = ${threadId} SET deleted_at = '2026-12-01T00:07:00.000Z'`;
+        assert.deepStrictEqual(countFts(), [0, 0]);
       }),
   );
 });

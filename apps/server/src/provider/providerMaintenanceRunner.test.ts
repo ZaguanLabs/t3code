@@ -393,11 +393,17 @@ describe("providerMaintenanceRunner", () => {
       // Seeing the release starts its one-day wait.
       yield* sweep;
       yield* TestClock.adjust("1 day");
-      yield* sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-        VALUES ('run-1', 'thread-1', 1, 'codex', 'waiting', '2026-12-01', '{}')`;
+      yield* sql`PUT orchestration_v2_projection_runs {
+        run_id: 'run-1',
+        thread_id: 'thread-1',
+        ordinal: 1,
+        provider: 'codex',
+        status: 'waiting',
+        requested_at: '2026-12-01',
+        payload_json: '{}'
+      }`;
       yield* sweep;
-      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'`;
+      yield* sql`UPDATE orchestration_v2_projection_runs SCAN WHERE true SET status = 'completed'`;
       yield* settings.updateSettings({ enableProviderUpdateChecks: false });
       yield* sweep;
       yield* settings.updateSettings({ enableProviderUpdateChecks: true });

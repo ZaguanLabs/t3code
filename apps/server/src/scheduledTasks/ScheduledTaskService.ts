@@ -49,7 +49,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Exit from "effect/Exit";
 import * as FiberMap from "effect/FiberMap";
@@ -309,7 +309,7 @@ interface WebhookDeliverySummaryRow {
   readonly outcome: string;
   readonly signature_verified: number;
   readonly missing_fields_json: string;
-  readonly pending_window: number;
+  readonly pending_window: boolean | number;
   readonly error: string | null;
 }
 
@@ -551,11 +551,12 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<ScheduledTaskRow>`
-    SELECT * FROM scheduled_tasks
+    GET scheduled_tasks
     WHERE enabled = 1 AND next_run_at IS NOT NULL
       AND next_run_at <= ${iso(now)} AND last_run_status <> 'running'
     ORDER BY next_run_at ASC, task_id ASC
-  `.pipe(NodeSqliteClient.readOnly);
+    SELECT *
+  `.pipe(NodeHpqlClient.readOnly);
   const tasks: ScheduledTask[] = [];
   for (const row of rows) {
     const decoded = yield* Effect.result(decodeRow(row));
@@ -655,6 +656,10 @@ export const layer = Layer.effect(
 
     const selectAllRows = () =>
       sql<ScheduledTaskRow>`
+      GET scheduled_tasks SCAN
+      -- Not updated_at: toggles, runs and edits rewrite it, and clients render
+      -- this order as-is, so rows would move under the pointer.
+      ORDER BY created_at DESC, task_id ASC
       SELECT
         task_id,
         title,
@@ -684,11 +689,7 @@ export const layer = Layer.effect(
         gate_script,
         webhook_token,
         webhook_secret
-      FROM scheduled_tasks
-      -- Not updated_at: toggles, runs and edits rewrite it, and clients render
-      -- this order as-is, so rows would move under the pointer.
-      ORDER BY created_at DESC, task_id ASC
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeHpqlClient.readOnly);
 
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* () {
       const rows = yield* selectAllRows();
@@ -702,6 +703,8 @@ export const layer = Layer.effect(
 
     const getRows = (id: ScheduledTaskId) =>
       sql<ScheduledTaskRow>`
+      GET scheduled_tasks
+      WHERE task_id = ${id}
       SELECT
         task_id,
         title,
@@ -731,9 +734,7 @@ export const layer = Layer.effect(
         gate_script,
         webhook_token,
         webhook_secret
-      FROM scheduled_tasks
-      WHERE task_id = ${id}
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeHpqlClient.readOnly);
 
     const findTaskWithOutcome = Effect.fn("ScheduledTaskService.findTask")(function* (
       id: ScheduledTaskId,
@@ -812,7 +813,7 @@ export const layer = Layer.effect(
       },
     ) =>
       sql<{ task_id: string }>`
-        INSERT INTO scheduled_tasks (
+        PUT scheduled_tasks (
           task_id,
           title,
           prompt,
@@ -840,6 +841,9 @@ export const layer = Layer.effect(
           webhook_token,
           webhook_secret
         )
+        FROM GET json_each('[null]')
+        WHERE ${requireExisting ? 0 : 1} = 1
+           OR EXISTS (GET scheduled_tasks WHERE task_id = ${task.id} SELECT 1)
         SELECT
           ${task.id},
           ${task.title},
@@ -867,54 +871,53 @@ export const layer = Layer.effect(
           ${task.gateScript ?? null},
           ${webhook.token},
           ${webhook.secret}
-        WHERE ${requireExisting ? 0 : 1} = 1
-           OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
         ON CONFLICT (task_id)
-        DO UPDATE SET
-          title = excluded.title,
-          prompt = excluded.prompt,
-          enabled = excluded.enabled,
-          schedule_json = excluded.schedule_json,
-          project_id = excluded.project_id,
+        UPDATE {
+          title: VALUES(title),
+          prompt: VALUES(prompt),
+          enabled: VALUES(enabled),
+          schedule_json: VALUES(schedule_json),
+          project_id: VALUES(project_id),
           -- A first run may bind the thread while this save is in flight, so a save
           -- without a thread keeps any thread but the one it unbinds.
-          thread_id = CASE
-            WHEN excluded.thread_mode = 'new_thread' THEN NULL
-            WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
-            ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
+          thread_id: CASE
+            WHEN VALUES(thread_mode) = 'new_thread' THEN NULL
+            WHEN VALUES(project_id) != scheduled_tasks.project_id THEN VALUES(thread_id)
+            ELSE COALESCE(VALUES(thread_id), NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
           END,
-          thread_mode = excluded.thread_mode,
-          send_mode = COALESCE(${sendMode ?? null}, scheduled_tasks.send_mode),
-          workspace_strategy_json = excluded.workspace_strategy_json,
-          model_selection_json = excluded.model_selection_json,
-          runtime_mode = excluded.runtime_mode,
-          interaction_mode = excluded.interaction_mode,
-          gate_script = excluded.gate_script,
-          updated_at = excluded.updated_at,
+          thread_mode: VALUES(thread_mode),
+          send_mode: COALESCE(${sendMode ?? null}, scheduled_tasks.send_mode),
+          workspace_strategy_json: VALUES(workspace_strategy_json),
+          model_selection_json: VALUES(model_selection_json),
+          runtime_mode: VALUES(runtime_mode),
+          interaction_mode: VALUES(interaction_mode),
+          gate_script: VALUES(gate_script),
+          updated_at: VALUES(updated_at),
           -- Keep a next_run_at that a finishing run moved during this save, unless
           -- another edit changed the schedule or enabled state meanwhile.
-          next_run_at = CASE
+          next_run_at: CASE
             WHEN ${keptSchedule === null ? 0 : 1} = 1
               AND scheduled_tasks.schedule_json IN (
-                excluded.schedule_json,
+                VALUES(schedule_json),
                 ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
               )
-              AND scheduled_tasks.enabled = excluded.enabled
+              AND scheduled_tasks.enabled = VALUES(enabled)
             -- A waiting preparation retry would run the prompt as it was sent before this save.
             THEN CASE WHEN ${awaitsPreparationRetry} THEN NULL ELSE scheduled_tasks.next_run_at END
-            ELSE excluded.next_run_at
+            ELSE VALUES(next_run_at)
           END,
           -- Only rotate changes a live token, so a save racing a rotation
           -- cannot bring the old URL back.
-          webhook_token = CASE
-            WHEN excluded.webhook_token IS NULL THEN NULL
-            ELSE COALESCE(scheduled_tasks.webhook_token, excluded.webhook_token)
+          webhook_token: CASE
+            WHEN VALUES(webhook_token) IS NULL THEN NULL
+            ELSE COALESCE(scheduled_tasks.webhook_token, VALUES(webhook_token))
           END,
-          webhook_secret = CASE
-            WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
+          webhook_secret: CASE
+            WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN VALUES(webhook_secret)
             ELSE scheduled_tasks.webhook_secret
           END
-        RETURNING task_id
+        }
+        RETURN task_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not save schedule task.", { taskId: task.id, cause }),
@@ -929,8 +932,8 @@ export const layer = Layer.effect(
     const deleteRow = (id: ScheduledTaskId) =>
       sql
         .withTransaction(
-          sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
-            Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
+          sql`DELETE scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
+            Effect.andThen(sql`DELETE scheduled_tasks WHERE task_id = ${id}`),
           ),
         )
         .pipe(
@@ -942,6 +945,7 @@ export const layer = Layer.effect(
     const markRunning = (id: ScheduledTaskId, startedAtIso: string, webhookDeliveryId?: string) =>
       sql<{ task_id: string }>`
         UPDATE scheduled_tasks
+        WHERE task_id = ${id}
         SET updated_at = ${startedAtIso},
             last_run_at = ${startedAtIso},
             last_run_webhook_delivery_id = ${webhookDeliveryId ?? null},
@@ -950,8 +954,7 @@ export const layer = Layer.effect(
             last_run_queued = 0,
             pending_outcome_thread_id = NULL,
             pending_outcome_message_id = NULL
-        WHERE task_id = ${id}
-        RETURNING task_id
+        RETURN task_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not mark schedule task as running.", { taskId: id, cause }),
@@ -978,6 +981,9 @@ export const layer = Layer.effect(
     }) =>
       sql`
         UPDATE scheduled_tasks
+        WHERE task_id = ${input.id}
+          AND last_run_status = 'running'
+          AND last_run_at = ${input.startedAtIso}
         SET updated_at = ${input.completedAtIso},
             ${input.disable ? sql`enabled = 0,` : sql``}
             next_run_at = ${input.nextRunAtIso},
@@ -987,10 +993,7 @@ export const layer = Layer.effect(
             pending_outcome_thread_id = ${input.pendingOutcome?.threadId ?? null},
             pending_outcome_message_id = ${input.pendingOutcome?.messageId ?? null},
             run_count = run_count + 1
-        WHERE task_id = ${input.id}
-          AND last_run_status = 'running'
-          AND last_run_at = ${input.startedAtIso}
-        RETURNING task_id
+        RETURN task_id
       `.pipe(
         Effect.map((rows) => rows.length > 0),
         Effect.mapError((cause) =>
@@ -1014,14 +1017,24 @@ export const layer = Layer.effect(
       CASE WHEN last_run_status = 'running' AND thread_id IS NULL AND thread_mode != 'new_thread'
         AND updated_at = last_run_at
       THEN (
-        SELECT t.thread_id FROM orchestration_command_receipts r
-        JOIN orchestration_v2_projection_threads t ON t.thread_id = r.aggregate_id
-        WHERE (r.command_id = 'scheduled-task:' || scheduled_tasks.task_id
-            || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id
-          OR (scheduled_tasks.last_run_webhook_delivery_id IS NULL
-            AND r.command_id IN ${sql.in(directRunIds)}))
+        GET orchestration_command_receipts AS r
+        INNER JOIN orchestration_v2_projection_threads AS t ON t.thread_id = r.aggregate_id
+        WHERE ${
+          directRunIds.length === 0
+            ? sql`r.command_id = 'scheduled-task:' || scheduled_tasks.task_id
+                || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id`
+            : sql`r.command_id IN (
+                'scheduled-task:' || scheduled_tasks.task_id
+                  || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id,
+                ${sql.csv(directRunIds.map((id) => sql`${id}`))}
+              )
+              AND (r.command_id = 'scheduled-task:' || scheduled_tasks.task_id
+                || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id
+                OR scheduled_tasks.last_run_webhook_delivery_id IS NULL)`
+        }
           AND r.status = 'accepted' AND r.command_type = 'thread.create'
           AND t.project_id = scheduled_tasks.project_id AND t.deleted_at IS NULL
+        SELECT t.thread_id
       ) ELSE thread_id END
     `;
     const recoveredWebhookThread = recoveredThread([]);
@@ -1059,13 +1072,13 @@ export const layer = Layer.effect(
             const keepIntervalSlot = keepCadence || !isSameSchedule(task.schedule, source.schedule);
             yield* sql`
               UPDATE scheduled_tasks
+              WHERE task_id = ${task.id} AND last_run_status = 'running' AND last_run_at = ${startedAtIso}
               SET last_run_status = 'failed',
                   last_run_error = ${message},
                   thread_id = ${recoveredThread(runCommandIds)},
                   next_run_at = ${nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now, keepIntervalSlot ? source.nextRunAt : null)},
                   updated_at = ${iso(now)},
                   run_count = run_count + ${persistedWebhook ? 0 : 1}
-              WHERE task_id = ${task.id} AND last_run_status = 'running' AND last_run_at = ${startedAtIso}
             `;
           }),
         );
@@ -1151,10 +1164,11 @@ export const layer = Layer.effect(
     const bindThread = Effect.fn("ScheduledTaskService.bindThread")(
       function* (task: ScheduledTask, threadId: ThreadId) {
         yield* sql`
-          UPDATE scheduled_tasks SET thread_id = ${threadId}
+          UPDATE scheduled_tasks
           WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
             AND project_id = ${task.projectId}
             AND thread_id IS NULL AND thread_mode != 'new_thread'
+          SET thread_id = ${threadId}
         `;
         const shell = yield* threadManagement.getThreadShell(threadId);
         if (shell === null || shell.deletedAt != null) yield* deleteForThread(threadId);
@@ -1176,10 +1190,10 @@ export const layer = Layer.effect(
     ) {
       const finished = sql`
         UPDATE scheduled_tasks
+        WHERE task_id = ${taskId} AND pending_outcome_message_id = ${messageId}
         SET next_run_at = CASE WHEN ${awaitsPreparationRetry} THEN NULL ELSE next_run_at END,
             pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL
-        WHERE task_id = ${taskId} AND pending_outcome_message_id = ${messageId}
-        RETURNING task_id
+        RETURN task_id
       `.pipe(Effect.flatMap((rows) => (rows.length > 0 ? notifyChanged : Effect.void)));
       const shell = yield* threadManagement.getThreadShell(threadId);
       if (shell === null) return yield* finished;
@@ -1192,12 +1206,12 @@ export const layer = Layer.effect(
       const clearHeldWarning = (fromContinuation = false) =>
         sql`
           UPDATE scheduled_tasks
-          SET last_run_status = 'succeeded', last_run_error = NULL
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
             AND pending_outcome_message_id = ${messageId}
             AND last_run_status = 'failed'
             ${fromContinuation ? sql`` : sql`AND last_run_error = ${HELD_OCCURRENCE_ERROR}`}
-          RETURNING task_id
+          SET last_run_status = 'succeeded', last_run_error = NULL
+          RETURN task_id
         `.pipe(Effect.map((rows) => rows.length > 0));
       const readRunsFrom = (startRunId: RunId) =>
         threadManagement
@@ -1239,19 +1253,21 @@ export const layer = Layer.effect(
       // The task reads as queued while its message waits in a queued run, whichever run that is.
       const markQueued = (queued: boolean) =>
         sql`
-          UPDATE scheduled_tasks SET last_run_queued = ${queued ? 1 : 0}
+          UPDATE scheduled_tasks
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
             AND pending_outcome_message_id = ${messageId}
             AND last_run_queued != ${queued ? 1 : 0}
-          RETURNING task_id
+          SET last_run_queued = ${queued ? 1 : 0}
+          RETURN task_id
         `.pipe(Effect.map((rows) => rows.length > 0));
       // Each wait is bounded, so a message can wait in the queue or a turn for any length of
       // time. A newer run of the task replaces this watch, and a deleted task ends it.
       while (true) {
-        const [stillThisRun] = yield* sql<{ readonly retrying: number }>`
-          SELECT ${awaitsPreparationRetry} AS retrying FROM scheduled_tasks
+        const [stillThisRun] = yield* sql<{ readonly retrying: boolean | number | null }>`
+          GET scheduled_tasks
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
             AND pending_outcome_message_id = ${messageId}
+          SELECT ${awaitsPreparationRetry} AS retrying
         `;
         if (stillThisRun === undefined) return;
         const afterSequence = yield* threadManagement.getThreadEventSequence(threadId);
@@ -1294,14 +1310,14 @@ export const layer = Layer.effect(
         // succeeded with Queued cleared in between.
         // The thread's own Retry prepared the run again before the scheduler did.
         if (
-          stillThisRun.retrying === 1 &&
+          Boolean(stillThisRun.retrying) &&
           current.status !== "failed" &&
           (yield* sql`
             UPDATE scheduled_tasks
-            SET next_run_at = NULL, last_run_status = 'succeeded', last_run_error = NULL
             WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
               AND pending_outcome_message_id = ${messageId} AND ${awaitsPreparationRetry}
-            RETURNING task_id
+            SET next_run_at = NULL, last_run_status = 'succeeded', last_run_error = NULL
+            RETURN task_id
           `).length > 0
         )
           yield* notifyChanged;
@@ -1378,13 +1394,13 @@ export const layer = Layer.effect(
           const cleared = yield* clearHeldWarning(isContinuation || run.id !== messageRunId);
           const unqueued = yield* markQueued(false);
           const removed = yield* sql`
-            DELETE FROM scheduled_tasks
+            DELETE scheduled_tasks
             WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
               AND pending_outcome_message_id = ${messageId}
               AND last_run_status = 'succeeded' AND next_run_at IS NULL
               AND json_extract(schedule_json, '$.type') = 'once'
               AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
-            RETURNING task_id
+            RETURN task_id
           `;
           if (cleared || unqueued || removed.length > 0) yield* notifyChanged;
           return yield* finished;
@@ -1424,8 +1440,13 @@ export const layer = Layer.effect(
               )
             : null;
         // Clears Queued in the same write, so no read sees the run as succeeded meanwhile.
-        const updated = yield* sql<{ readonly retrying: number }>`
+        const updated = yield* sql<{ readonly retrying: boolean | number | null }>`
           UPDATE scheduled_tasks
+          WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+            AND pending_outcome_message_id = ${messageId}
+            AND (last_run_status = 'succeeded'
+              OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR})
+              ${isContinuation || run.id !== messageRunId ? sql`OR (last_run_status = 'failed' AND last_run_error IS NOT ${error})` : sql``})
           SET last_run_status = 'failed', last_run_error = ${error}, last_run_queued = 0
               ${
                 retryAt === null
@@ -1434,12 +1455,7 @@ export const layer = Layer.effect(
                       WHEN enabled = 1 AND next_run_at IS NULL AND ${usedOnce}
                       THEN ${retryAt} ELSE next_run_at END`
               }
-          WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
-            AND pending_outcome_message_id = ${messageId}
-            AND (last_run_status = 'succeeded'
-              OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR})
-              ${isContinuation || run.id !== messageRunId ? sql`OR (last_run_status = 'failed' AND last_run_error IS NOT ${error})` : sql``})
-          RETURNING ${awaitsPreparationRetry} AS retrying
+          RETURN ${awaitsPreparationRetry} AS retrying
         `;
         if (updated.length > 0 || (yield* markQueued(false))) yield* notifyChanged;
         // Usage-limit recovery continues the thread in a new run; keep following until it settles.
@@ -1500,7 +1516,7 @@ export const layer = Layer.effect(
         // A later run means the thread was taken up by hand, which ends the retry.
         if (
           retriesPreparation &&
-          (updated[0] ?? stillThisRun).retrying === 1 &&
+          Boolean((updated[0] ?? stillThisRun).retrying) &&
           latestExecutedRun(runs)?.id === run.id
         ) {
           yield* threadManagement
@@ -1554,10 +1570,11 @@ export const layer = Layer.effect(
         return "Could not find the thread for the gate script.";
       }
       const [project] = yield* sql<{ readonly workspace_root: string }>`
-        SELECT workspace_root FROM projection_projects
+        GET projection_projects
         WHERE project_id = ${thread?.projectId ?? task.projectId} AND deleted_at IS NULL
+        SELECT workspace_root
       `.pipe(
-        NodeSqliteClient.readOnly,
+        NodeHpqlClient.readOnly,
         Effect.orElseSucceed(() => []),
       );
       const root = project?.workspace_root;
@@ -1628,8 +1645,8 @@ export const layer = Layer.effect(
         const { task: active, pendingMessageId } = found;
         if (
           webhook !== undefined &&
-          (yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId} AND state = 'completed'`.pipe(
-            NodeSqliteClient.readOnly,
+          (yield* sql`GET scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId} AND state = 'completed' SELECT 1`.pipe(
+            NodeHpqlClient.readOnly,
           )).length > 0
         )
           return {
@@ -1667,10 +1684,10 @@ export const layer = Layer.effect(
             readonly startedAtIso: string;
           }>`
             UPDATE scheduled_tasks
-            SET next_run_at = NULL, last_run_status = 'succeeded', last_run_error = NULL
             WHERE task_id = ${active.id} AND pending_outcome_message_id = ${pendingMessageId}
               AND ${awaitsPreparationRetry}
-            RETURNING pending_outcome_thread_id AS "threadId", last_run_at AS "startedAtIso"
+            SET next_run_at = NULL, last_run_status = 'succeeded', last_run_error = NULL
+            RETURN pending_outcome_thread_id AS threadId, last_run_at AS startedAtIso
           `.pipe(
             Effect.mapError((cause) =>
               taskError("Could not start schedule task retry.", { taskId: active.id, cause }),
@@ -1708,11 +1725,11 @@ export const layer = Layer.effect(
           } else {
             yield* sql`
                 UPDATE scheduled_tasks
-                SET last_run_status = 'failed', last_run_error = ${active.lastRunError},
-                    pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL
                 WHERE task_id = ${active.id} AND last_run_at = ${retry.startedAtIso}
                   AND pending_outcome_message_id = ${pendingMessageId}
                   AND last_run_status = 'succeeded' AND next_run_at IS NULL
+                SET last_run_status = 'failed', last_run_error = ${active.lastRunError},
+                    pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL
               `.pipe(
               Effect.mapError((cause) =>
                 taskError("Could not record schedule task retry.", { taskId: active.id, cause }),
@@ -1837,9 +1854,10 @@ export const layer = Layer.effect(
               Effect.gen(function* () {
                 yield* markRunning(active.id, startedAtIso, webhook.deliveryId);
                 // Recovery must distinguish this delivery from other windows waiting on the same task.
-                const pending =
-                  yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running'
-                  WHERE delivery_id = ${webhook.deliveryId} RETURNING delivery_id`;
+                const pending = yield* sql`UPDATE scheduled_task_webhook_pending
+                  WHERE delivery_id = ${webhook.deliveryId}
+                  SET state = 'running'
+                  RETURN delivery_id`;
                 persistedWebhook = pending.length > 0;
               }),
             )
@@ -1952,8 +1970,9 @@ export const layer = Layer.effect(
         const [receipt] =
           webhook !== undefined && dispatch._tag === "Failure"
             ? yield* sql<{ aggregate_id: ThreadId }>`
-                SELECT aggregate_id FROM orchestration_command_receipts
+                GET orchestration_command_receipts
                 WHERE command_id = ${commandId} AND status = 'accepted'
+                SELECT aggregate_id
               `.pipe(Effect.onError(() => Ref.set(webhook.dispatched, true)))
             : [];
         const result =
@@ -1982,11 +2001,12 @@ export const layer = Layer.effect(
             row?.thread_id === null
           ) {
             const [binding] = yield* sql<{ thread_id: string | null }>`
-              UPDATE scheduled_tasks SET thread_id = ${recoveredThread([commandId])}
+              UPDATE scheduled_tasks
               WHERE task_id = ${active.id} AND created_at = ${active.createdAt}
                 AND project_id = ${active.projectId} AND last_run_at = ${startedAtIso}
                 AND last_run_webhook_delivery_id IS ${webhook?.deliveryId ?? null}
-              RETURNING thread_id
+              SET thread_id = ${recoveredThread([commandId])}
+              RETURN thread_id
             `;
             if (binding !== undefined) row = { ...row, thread_id: binding.thread_id };
           }
@@ -2034,12 +2054,13 @@ export const layer = Layer.effect(
           if (webhook === undefined) written = yield* completion;
           else {
             const pending =
-              yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId}`;
+              yield* sql`GET scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId} SELECT 1`;
             if (pending.length === 0) written = yield* completion;
             else {
-              const counted =
-                yield* sql`UPDATE scheduled_task_webhook_pending SET state = ${runSucceeded ? "completed" : "failed"}
-                WHERE delivery_id = ${webhook.deliveryId} AND state NOT IN ('completed', 'failed') RETURNING delivery_id`;
+              const counted = yield* sql`UPDATE scheduled_task_webhook_pending
+                WHERE delivery_id = ${webhook.deliveryId} AND state NOT IN ('completed', 'failed')
+                SET state = ${runSucceeded ? "completed" : "failed"}
+                RETURN delivery_id`;
               if (counted.length > 0) written = yield* completion;
             }
           }
@@ -2123,6 +2144,10 @@ export const layer = Layer.effect(
       // `task` can be a stale batch snapshot; a run or edit since then already moved the row on.
       const updated = yield* sql`
         UPDATE scheduled_tasks
+        WHERE task_id = ${task.id}
+          AND next_run_at IS ${task.nextRunAt}
+          AND last_run_at IS ${task.lastRunAt}
+          AND updated_at = ${task.updatedAt}
         SET next_run_at = ${next},
             updated_at = ${iso(now)}
             ${
@@ -2135,11 +2160,7 @@ export const layer = Layer.effect(
                     WHEN last_run_status IS ${task.lastRunStatus} AND last_run_error IS ${task.lastRunError}
                     THEN ${runError} ELSE last_run_error END`
             }
-        WHERE task_id = ${task.id}
-          AND next_run_at IS ${task.nextRunAt}
-          AND last_run_at IS ${task.lastRunAt}
-          AND updated_at = ${task.updatedAt}
-        RETURNING task_id
+        RETURN task_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not reschedule missed schedule task run.", { taskId: task.id, cause }),
@@ -2161,12 +2182,12 @@ export const layer = Layer.effect(
         readonly last_run_at: string | null;
         readonly saved_at: string;
       }>`
+        GET scheduled_tasks
+        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
         SELECT task_id, schedule_json, next_run_at, last_run_at,
           -- A run that ends after the clock is put back still counted from its start.
           MAX(updated_at, COALESCE(last_run_at, updated_at)) AS saved_at
-        FROM scheduled_tasks
-        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
-      `.pipe(NodeSqliteClient.readOnly);
+      `.pipe(NodeHpqlClient.readOnly);
       for (const row of rows) {
         const schedule = yield* Effect.option(decodeScheduleJson(row.schedule_json));
         const saved = DateTime.make(row.next_run_at);
@@ -2185,9 +2206,10 @@ export const layer = Layer.effect(
           ) ?? rezonedFixedTimeSlot(schedule.value, saved.value, now);
         if (slot === null) continue;
         yield* sql`
-          UPDATE scheduled_tasks SET next_run_at = ${iso(slot)}, updated_at = ${iso(now)}
+          UPDATE scheduled_tasks
           WHERE task_id = ${row.task_id} AND next_run_at = ${row.next_run_at}
             AND schedule_json = ${row.schedule_json} AND last_run_status <> 'running'
+          SET next_run_at = ${iso(slot)}, updated_at = ${iso(now)}
         `;
         yield* notifyChanged;
       }
@@ -2228,10 +2250,11 @@ export const layer = Layer.effect(
         if (yield* dueTasks.isIdle(nowMs)) return;
         const readVersion = yield* dueTasks.version;
         const [next] = yield* sql<{ next_run_at: string | null }>`
-        SELECT MIN(next_run_at) AS next_run_at FROM scheduled_tasks
+        GET scheduled_tasks
         WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'
+        SELECT MIN(next_run_at) AS next_run_at
       `.pipe(
-          NodeSqliteClient.readOnly,
+          NodeHpqlClient.readOnly,
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
         // Compare as text like listDueTasks: expanded years (`+011533-…`) sort first but parse far ahead.
@@ -2350,10 +2373,11 @@ export const layer = Layer.effect(
                 (Option.isSome(retryAt) || hasIntervalSlot) &&
                 Option.isSome(startedAt) &&
                 (yield* sql<{ readonly command_id: string }>`
-                  SELECT command_id FROM orchestration_command_receipts
+                  GET orchestration_command_receipts
                   WHERE status = 'accepted' AND command_id IN ${sql.in(runCommandIds)}
+                  SELECT command_id
                 `.pipe(
-                  NodeSqliteClient.readOnly,
+                  NodeHpqlClient.readOnly,
                   Effect.map((rows) => rows.map((row) => row.command_id)),
                   Effect.orElseSucceed(() => false as const),
                 ));
@@ -2363,17 +2387,18 @@ export const layer = Layer.effect(
                 accepted !== false && accepted.some((id) => id.endsWith(":scheduled"));
               yield* sql`
                 UPDATE scheduled_tasks
+                WHERE task_id = ${row.task_id} AND last_run_status = 'running'
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
                     thread_id = ${recoveredThread(runCommandIds)},
                     next_run_at = ${retry ? iso(retryAt.value) : keepCadence ? nextRunAfterRun(task, now, task.nextRunAt) : next},
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN ${retry ? 1 : 0} = 1 THEN 0 WHEN EXISTS (
-                      SELECT 1 FROM scheduled_task_webhook_pending
-                      WHERE task_id IS ${row.task_id} AND state = 'running'
+                      GET scheduled_task_webhook_pending
+                      WHERE task_id = ${row.task_id} AND state = 'running'
                         AND delivery_id = scheduled_tasks.last_run_webhook_delivery_id
+                      SELECT 1
                     ) THEN 0 ELSE 1 END
-                WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
               `;
               return;
             }
@@ -2383,15 +2408,16 @@ export const layer = Layer.effect(
             );
             yield* sql`
               UPDATE scheduled_tasks
+              WHERE task_id = ${row.task_id} AND last_run_status = 'running'
               SET last_run_status = 'failed',
                   last_run_error = 'Run was interrupted by a server restart.',
                   updated_at = ${iso(now)},
                   run_count = run_count + CASE WHEN EXISTS (
-                    SELECT 1 FROM scheduled_task_webhook_pending
-                    WHERE task_id IS ${row.task_id} AND state = 'running'
+                    GET scheduled_task_webhook_pending
+                    WHERE task_id = ${row.task_id} AND state = 'running'
                         AND delivery_id = scheduled_tasks.last_run_webhook_delivery_id
+                    SELECT 1
                   ) THEN 0 ELSE 1 END
-              WHERE task_id IS ${row.task_id} AND last_run_status = 'running'
             `;
           });
           const result = yield* Effect.result(recover(initial));
@@ -2403,8 +2429,9 @@ export const layer = Layer.effect(
           });
           // A new run can claim the same timestamp while this retry waits for the writer.
           const retry = Effect.gen(function* () {
-            const [row] = yield* sql<ScheduledTaskRow>`SELECT * FROM scheduled_tasks
-              WHERE task_id IS ${taskId} AND last_run_status = 'running' AND last_run_at IS ${startedAt}`;
+            const [row] = yield* sql<ScheduledTaskRow>`GET scheduled_tasks
+              WHERE task_id = ${taskId} AND last_run_status = 'running' AND last_run_at IS ${startedAt}
+              SELECT *`;
             const active: ReadonlySet<string> = yield* Ref.get(activeRuns);
             if (active.has(taskId) || !startupRetries.has(taskId)) return false;
             if (row) yield* recover(row);
@@ -2424,16 +2451,17 @@ export const layer = Layer.effect(
     // Older versions could leave a task on without its next run, which never comes due.
     yield* Effect.gen(function* () {
       const rows = yield* sql<ScheduledTaskRow>`
-        SELECT * FROM scheduled_tasks
+        GET scheduled_tasks SCAN
         WHERE enabled = 1 AND next_run_at IS NULL AND last_run_status <> 'running'
-      `.pipe(NodeSqliteClient.readOnly);
+        SELECT *
+      `.pipe(NodeHpqlClient.readOnly);
       const now = yield* localNow;
       for (const row of rows) {
         const task = yield* Effect.option(decodeRow(row));
         const next = Option.isSome(task) ? nextRunAfterRun(task.value, now) : null;
         // Webhook tasks and used one-time tasks have none, and a one-time task is not sent late.
         if (next === null || next <= iso(now)) continue;
-        yield* sql`UPDATE scheduled_tasks SET next_run_at = ${next} WHERE task_id = ${row.task_id}`;
+        yield* sql`UPDATE scheduled_tasks WHERE task_id = ${row.task_id} SET next_run_at = ${next}`;
       }
     }).pipe(
       Effect.catch((cause) =>
@@ -2448,9 +2476,9 @@ export const layer = Layer.effect(
       pending_outcome_thread_id: ThreadId;
       pending_outcome_message_id: MessageId;
     }>`
-      SELECT task_id, last_run_at, pending_outcome_thread_id, pending_outcome_message_id
-      FROM scheduled_tasks
+      GET scheduled_tasks SCAN
       WHERE pending_outcome_message_id IS NOT NULL AND last_run_at IS NOT NULL
+      SELECT task_id, last_run_at, pending_outcome_thread_id, pending_outcome_message_id
     `.pipe(
       Effect.flatMap((rows) =>
         Effect.forEach(
@@ -2760,11 +2788,11 @@ export const layer = Layer.effect(
       // visible not-found error, not a false success.
       const updated = yield* sql<{ task_id: string }>`
           UPDATE scheduled_tasks
+          WHERE task_id = ${input.id}
           SET enabled = ${input.enabled ? 1 : 0},
               next_run_at = ${next},
               updated_at = ${iso(now)}
-          WHERE task_id = ${input.id}
-          RETURNING task_id
+          RETURN task_id
         `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not update schedule task.", { taskId: input.id, cause }),
@@ -2846,23 +2874,23 @@ export const layer = Layer.effect(
         .withTransaction(
           Effect.gen(function* () {
             yield* sql`
-            DELETE FROM scheduled_task_webhook_deliveries
-            WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
+            DELETE scheduled_task_webhook_deliveries
+            WHERE task_id IN (GET scheduled_tasks SCAN WHERE thread_id = ${threadId} SELECT task_id)
           `;
             const removed = yield* sql<{ task_id: ScheduledTaskId }>`
-            DELETE FROM scheduled_tasks WHERE thread_id = ${threadId} RETURNING task_id
+            DELETE scheduled_tasks SCAN WHERE thread_id = ${threadId} RETURN task_id
           `;
             // A task whose run opened this thread stays, but its outcome watch cannot read a
             // deleted thread. The deletion cancelled the run, so record that here.
             const cancelled = yield* sql`
-            UPDATE scheduled_tasks
+            UPDATE scheduled_tasks SCAN
+            WHERE pending_outcome_thread_id = ${threadId}
             SET last_run_error = CASE last_run_status
                   WHEN 'succeeded' THEN ${UNSUCCESSFUL_RUN_ERRORS.cancelled} ELSE last_run_error END,
                 last_run_status = 'failed', last_run_queued = 0,
                 next_run_at = CASE WHEN ${awaitsPreparationRetry} THEN NULL ELSE next_run_at END,
                 pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL
-            WHERE pending_outcome_thread_id = ${threadId}
-            RETURNING task_id
+            RETURN task_id
           `;
             return { removed, cancelled };
           }),
@@ -2883,9 +2911,10 @@ export const layer = Layer.effect(
     )(function* (input) {
       if (input.threadIds.length === 0) return;
       const moved = yield* sql<{ task_id: ScheduledTaskId }>`
-        UPDATE scheduled_tasks SET project_id = ${input.projectId}
+        UPDATE scheduled_tasks SCAN
         WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
-        RETURNING task_id
+        SET project_id = ${input.projectId}
+        RETURN task_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not move the thread's schedule tasks.", { cause }),
@@ -2925,9 +2954,9 @@ export const layer = Layer.effect(
       // and recreated under the same id since it was loaded.
       const updated = yield* sql<{ task_id: string }>`
           UPDATE scheduled_tasks
-          SET webhook_token = ${token}, updated_at = ${iso(now)}
           WHERE task_id = ${input.id} AND created_at = ${task.createdAt}
-          RETURNING task_id
+          SET webhook_token = ${token}, updated_at = ${iso(now)}
+          RETURN task_id
         `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not rotate webhook token.", { taskId: input.id, cause }),
@@ -2951,7 +2980,7 @@ export const layer = Layer.effect(
       bodyBytes: row.body_bytes,
       outcome: row.outcome as ScheduledTaskWebhookDeliveryOutcome,
       signatureVerified: row.signature_verified === 1,
-      pendingWindow: row.outcome === "accepted" && row.pending_window === 1,
+      pendingWindow: row.outcome === "accepted" && Boolean(row.pending_window),
       missingFields: Option.getOrElse(decodeMissingFieldsJson(row.missing_fields_json), () => []),
       error: row.error,
     });
@@ -2960,15 +2989,17 @@ export const layer = Layer.effect(
       input,
     ) =>
       sql<WebhookDeliverySummaryRow>`
+        GET scheduled_task_webhook_deliveries AS d
+        WHERE d.task_id = ${input.id}
+        ORDER BY d.received_at DESC, d.delivery_id DESC
         SELECT
           d.delivery_id, d.task_id, d.received_at, d.method, d.headers_json,
           d.body_bytes, d.outcome, d.signature_verified, d.missing_fields_json, d.error,
-          EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
-            WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching')) AS pending_window
-        FROM scheduled_task_webhook_deliveries d WHERE task_id = ${input.id}
-        ORDER BY received_at DESC, rowid DESC
+          EXISTS (GET scheduled_task_webhook_pending AS p
+            WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching')
+            SELECT 1) AS pending_window
       `.pipe(
-        NodeSqliteClient.readOnly,
+        NodeHpqlClient.readOnly,
         Effect.map((rows) => ({
           deliveries: rows
             .filter(
@@ -2985,11 +3016,13 @@ export const layer = Layer.effect(
       "ScheduledTaskService.getWebhookDelivery",
     )(function* (input) {
       const rows = yield* sql<WebhookDeliveryRow>`
-          SELECT d.*, EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p
-            WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching')) AS pending_window
-          FROM scheduled_task_webhook_deliveries d WHERE task_id = ${input.id} AND delivery_id = ${input.deliveryId}
+          GET scheduled_task_webhook_deliveries AS d
+          WHERE d.task_id = ${input.id} AND d.delivery_id = ${input.deliveryId}
+          SELECT d.*, EXISTS (GET scheduled_task_webhook_pending AS p
+            WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching')
+            SELECT 1) AS pending_window
         `.pipe(
-        NodeSqliteClient.readOnly,
+        NodeHpqlClient.readOnly,
         Effect.mapError((cause) =>
           taskError("Could not load webhook delivery.", { taskId: input.id, cause }),
         ),
@@ -3027,11 +3060,14 @@ export const layer = Layer.effect(
     };
     const replaceDeliveryRequest = (deliveryId: string, request: WebhookTriggerRequest) => {
       const logged = deliveryRequestBody(request);
-      return sql`UPDATE scheduled_task_webhook_deliveries SET
-        method = ${request.method}, query = ${redactQuery(request.query)},
-        headers_json = ${encodeHeadersJson(redactHeaders(request.headers))}, body = ${logged.body},
-        body_bytes = ${request.body.byteLength}, body_truncated = ${logged.truncated ? 1 : 0}
-        WHERE delivery_id = ${deliveryId}`.pipe(Effect.asVoid, Effect.mapError(dedupeError));
+      return sql`UPDATE scheduled_task_webhook_deliveries
+        WHERE delivery_id = ${deliveryId}
+        SET method = ${request.method}, query = ${redactQuery(request.query)},
+          headers_json = ${encodeHeadersJson(redactHeaders(request.headers))}, body = ${logged.body},
+          body_bytes = ${request.body.byteLength}, body_truncated = ${logged.truncated ? 1 : 0}`.pipe(
+        Effect.asVoid,
+        Effect.mapError(dedupeError),
+      );
     };
 
     // Each suppression bucket retains its own rows, never real run history.
@@ -3052,13 +3088,14 @@ export const layer = Layer.effect(
         WHEN outcome IN ('duplicate', 'coalesced', 'rate_limited') OR error = 'The filled-in prompt is too long.' THEN 'dedupe'
         ELSE 'main' END`);
       return sql`
-        DELETE FROM scheduled_task_webhook_deliveries
+        DELETE scheduled_task_webhook_deliveries
         WHERE task_id = ${taskId} AND ${rowBucket} = ${retentionBucket}
           AND delivery_id NOT IN (
-            SELECT delivery_id FROM scheduled_task_webhook_deliveries
+            GET scheduled_task_webhook_deliveries
             WHERE task_id = ${taskId} AND ${rowBucket} = ${retentionBucket}
-            ORDER BY received_at DESC, rowid DESC
-            LIMIT ${retentionBucket === "main" ? WEBHOOK_DELIVERY_RETENTION : retentionBucket === "filtered" ? WEBHOOK_FILTERED_DELIVERY_RETENTION : WEBHOOK_DEDUPE_DELIVERY_RETENTION}
+            ORDER BY received_at DESC, delivery_id DESC
+            LIMIT ${sql.literal(String(retentionBucket === "main" ? WEBHOOK_DELIVERY_RETENTION : retentionBucket === "filtered" ? WEBHOOK_FILTERED_DELIVERY_RETENTION : WEBHOOK_DEDUPE_DELIVERY_RETENTION))}
+            SELECT delivery_id
           )
       `;
     };
@@ -3080,11 +3117,13 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             // Require the task to exist so deletes cannot leave deliveries for a recreated task.
             yield* sql`
-              INSERT INTO scheduled_task_webhook_deliveries (
+              PUT scheduled_task_webhook_deliveries (
                 delivery_id, task_id, received_at, method, query, headers_json, body,
                 body_bytes, body_truncated, outcome, signature_verified,
                 missing_fields_json, rendered_prompt, error
               )
+              FROM GET json_each('[null]')
+              WHERE EXISTS (GET scheduled_tasks WHERE task_id = ${input.taskId} SELECT 1)
               SELECT
                 ${input.id}, ${input.taskId}, ${input.receivedAt}, ${input.request.method},
                 ${redactQuery(input.request.query)},
@@ -3094,15 +3133,15 @@ export const layer = Layer.effect(
                 ${input.signatureVerified ? 1 : 0}, ${encodeMissingFieldsJson(input.missing)},
                 ${input.renderedPrompt === null ? null : loggedWebhookPrompt(input.renderedPrompt)},
                 ${input.error ?? null}
-              WHERE EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${input.taskId})
               -- A held request retried after a rate limit reuses its relay
               -- delivery id; the newer attempt replaces the logged one.
-              ON CONFLICT (delivery_id) DO UPDATE SET
-                outcome = excluded.outcome,
-                signature_verified = excluded.signature_verified,
-                missing_fields_json = excluded.missing_fields_json,
-                rendered_prompt = excluded.rendered_prompt,
-                error = excluded.error
+              ON CONFLICT (delivery_id) UPDATE {
+                outcome: VALUES(outcome),
+                signature_verified: VALUES(signature_verified),
+                missing_fields_json: VALUES(missing_fields_json),
+                rendered_prompt: VALUES(rendered_prompt),
+                error: VALUES(error)
+              }
             `;
             yield* pruneDeliveries(input.taskId, deliveryBucket(input.outcome, input.error));
           }),
@@ -3120,9 +3159,9 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             const [updated] = yield* sql<{ task_id: string }>`
               UPDATE scheduled_task_webhook_deliveries
-              SET outcome = 'dispatch_failed', error = ${message}
               WHERE delivery_id = ${deliveryId}
-              RETURNING task_id
+              SET outcome = 'dispatch_failed', error = ${message}
+              RETURN task_id
             `;
             // An oversized prompt moves the row into the suppression bucket.
             if (updated !== undefined)
@@ -3203,12 +3242,14 @@ export const layer = Layer.effect(
     const releaseFailedDelivery = Effect.fn("ScheduledTaskService.releaseFailedDelivery")(
       function* (deliveryId: string) {
         yield* releaseReplay(deliveryId);
-        yield* sql`DELETE FROM scheduled_task_webhook_relay_deliveries WHERE relay_delivery_id IN (
-          SELECT substr(value, ${"delivery:relay:".length + 1}) FROM scheduled_task_webhook_pending, json_each(delivery_ids_json)
-          WHERE delivery_id = ${deliveryId} AND value LIKE 'delivery:relay:%'
+        yield* sql`DELETE scheduled_task_webhook_relay_deliveries WHERE relay_delivery_id IN (
+          GET scheduled_task_webhook_pending AS p
+          CROSS JOIN json_each(p.delivery_ids_json) AS entry
+          WHERE p.delivery_id = ${deliveryId} AND entry.value LIKE 'delivery:relay:%'
+          SELECT substr(entry.value, ${"delivery:relay:".length + 1})
         )`.pipe(Effect.mapError(dedupeError));
         if (deliveryId.startsWith("delivery:relay:"))
-          yield* sql`DELETE FROM scheduled_task_webhook_relay_deliveries WHERE relay_delivery_id = ${deliveryId.slice("delivery:relay:".length)}`.pipe(
+          yield* sql`DELETE scheduled_task_webhook_relay_deliveries WHERE relay_delivery_id = ${deliveryId.slice("delivery:relay:".length)}`.pipe(
             Effect.mapError(dedupeError),
           );
       },
@@ -3259,12 +3300,14 @@ export const layer = Layer.effect(
               yield* sql
                 .withTransaction(
                   Effect.gen(function* () {
-                    const counted =
-                      yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'failed'
-                WHERE delivery_id = ${deliveryId} AND state = 'running' RETURNING delivery_id`;
+                    const counted = yield* sql`UPDATE scheduled_task_webhook_pending
+                WHERE delivery_id = ${deliveryId} AND state = 'running'
+                SET state = 'failed'
+                RETURN delivery_id`;
                     if (counted.length > 0)
-                      yield* sql`UPDATE scheduled_tasks SET run_count = run_count + 1
-                WHERE task_id = ${task.id} AND created_at = ${task.createdAt}`;
+                      yield* sql`UPDATE scheduled_tasks
+                WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
+                SET run_count = run_count + 1`;
                   }),
                 )
                 .pipe(Effect.mapError(dedupeError));
@@ -3382,7 +3425,7 @@ export const layer = Layer.effect(
         !claimAcquired || request.relayDeliveryId === undefined
           ? Effect.succeed(result)
           : sql`
-                DELETE FROM scheduled_task_webhook_relay_deliveries
+                DELETE scheduled_task_webhook_relay_deliveries
                 WHERE relay_delivery_id = ${request.relayDeliveryId}
               `.pipe(Effect.ignore, Effect.as(result));
       // From the claim until the run is forked nothing may interrupt: a
@@ -3393,11 +3436,13 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           if (request.relayDeliveryId !== undefined) {
             const claimed = yield* sql<{ relay_delivery_id: string }>`
-                INSERT INTO scheduled_task_webhook_relay_deliveries
-                  (relay_delivery_id, task_id, seen_at)
-                VALUES (${request.relayDeliveryId}, ${task.id}, ${iso(now)})
-                ON CONFLICT (relay_delivery_id) DO NOTHING
-                RETURNING relay_delivery_id
+                PUT scheduled_task_webhook_relay_deliveries {
+                  relay_delivery_id: ${request.relayDeliveryId},
+                  task_id: ${task.id},
+                  seen_at: ${iso(now)}
+                }
+                ON CONFLICT (relay_delivery_id) NOTHING
+                RETURN relay_delivery_id
               `.pipe(
               Effect.mapError((cause) =>
                 taskError("Could not record webhook delivery.", { taskId: task.id, cause }),
@@ -3409,7 +3454,7 @@ export const layer = Layer.effect(
             }
             claimAcquired = true;
             yield* sql`
-                DELETE FROM scheduled_task_webhook_relay_deliveries
+                DELETE scheduled_task_webhook_relay_deliveries
                 WHERE seen_at < ${iso(DateTime.subtract(now, { hours: 48 }))}
               `.pipe(Effect.ignore);
           }
@@ -3524,8 +3569,9 @@ export const layer = Layer.effect(
           const checkCapacity = Effect.gen(function* () {
             const [row] = yield* sql<{
               count: number;
-            }>`SELECT COUNT(*) AS count FROM scheduled_task_webhook_pending
-              WHERE task_id = ${task.id} AND state IN ('pending', 'dispatching', 'running')`;
+            }>`GET scheduled_task_webhook_pending
+              WHERE task_id = ${task.id} AND state IN ('pending', 'dispatching', 'running')
+              SELECT COUNT(*) AS count`;
             if (
               (row?.count ?? 0) + ((yield* Ref.get(webhookQueued)).get(queueKey) ?? 0) >=
               WEBHOOK_MAX_QUEUED_PER_TASK
@@ -3714,15 +3760,19 @@ export const layer = Layer.effect(
       const now = yield* Clock.currentTimeMillis;
       if (yield* pendingWebhooks.isIdle(now)) return;
       const readVersion = yield* pendingWebhooks.version;
-      yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching' WHERE state = 'pending' AND due_at <= ${now}`;
+      yield* sql`UPDATE scheduled_task_webhook_pending WHERE state = 'pending' AND due_at <= ${now} SET state = 'dispatching'`;
       const tasks = yield* sql<{ task_id: ScheduledTaskId }>`
-        SELECT DISTINCT task_id FROM scheduled_task_webhook_pending WHERE state IN ('dispatching', 'running', 'completed', 'failed')
-      `.pipe(NodeSqliteClient.readOnly);
+        GET DISTINCT scheduled_task_webhook_pending
+        WHERE state IN ('dispatching', 'running', 'completed', 'failed')
+        SELECT task_id
+      `.pipe(NodeHpqlClient.readOnly);
       // Workers can leave rows behind to retry, so keep polling while any are claimed.
       if (tasks.length === 0) {
         const [next] = yield* sql<{ due_at: number | null }>`
-          SELECT MIN(due_at) AS due_at FROM scheduled_task_webhook_pending WHERE state = 'pending'
-        `.pipe(NodeSqliteClient.readOnly);
+          GET scheduled_task_webhook_pending
+          WHERE state = 'pending'
+          SELECT MIN(due_at) AS due_at
+        `.pipe(NodeHpqlClient.readOnly);
         yield* pendingWebhooks.record(readVersion, next?.due_at ?? Infinity, now);
       }
       yield* Effect.forEach(
@@ -3738,11 +3788,14 @@ export const layer = Layer.effect(
                 request_json: string;
                 state: string;
               }>`
-              SELECT delivery_id, task_json, request_json, state FROM scheduled_task_webhook_pending
-              WHERE task_id = ${taskId} AND state IN ('dispatching', 'running', 'completed', 'failed') ORDER BY due_at, rowid LIMIT 1
-            `.pipe(NodeSqliteClient.readOnly);
+              GET scheduled_task_webhook_pending
+              WHERE task_id = ${taskId} AND state IN ('dispatching', 'running', 'completed', 'failed')
+              ORDER BY due_at, delivery_id
+              LIMIT 1
+              SELECT delivery_id, task_json, request_json, state
+            `.pipe(NodeHpqlClient.readOnly);
               if (entry === undefined) return;
-              const remove = sql`DELETE FROM scheduled_task_webhook_pending WHERE delivery_id = ${entry.delivery_id}`;
+              const remove = sql`DELETE scheduled_task_webhook_pending WHERE delivery_id = ${entry.delivery_id}`;
               if (entry.state === "completed" || entry.state === "failed") {
                 if (entry.state === "failed") {
                   yield* markDeliveryFailed(entry.delivery_id, "The run failed to start.");
@@ -3756,9 +3809,10 @@ export const layer = Layer.effect(
               if (entry.state === "running") {
                 const fireKey = `${taskId}:webhook:${entry.delivery_id}`;
                 const [receipt] = yield* sql<{ aggregate_id: ThreadId }>`
-                  SELECT aggregate_id FROM orchestration_command_receipts
+                  GET orchestration_command_receipts
                   WHERE command_id = ${`scheduled-task:${fireKey}`} AND status = 'accepted'
-                `.pipe(NodeSqliteClient.readOnly);
+                  SELECT aggregate_id
+                `.pipe(NodeHpqlClient.readOnly);
                 if (receipt !== undefined) {
                   const threadId = receipt.aggregate_id;
                   const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
@@ -3766,21 +3820,26 @@ export const layer = Layer.effect(
                     Effect.gen(function* () {
                       // Count each running window once, even when a newer run owns the outcome.
                       const counted = yield* sql`
-                        UPDATE scheduled_tasks SET run_count = run_count + 1
+                        UPDATE scheduled_tasks
                         WHERE task_id = ${taskId} AND EXISTS (
-                          SELECT 1 FROM scheduled_task_webhook_pending
+                          GET scheduled_task_webhook_pending
                           WHERE delivery_id = ${entry.delivery_id} AND state = 'running'
-                        ) RETURNING task_id
+                          SELECT 1
+                        )
+                        SET run_count = run_count + 1
+                        RETURN task_id
                       `;
                       if (counted.length === 0) return [];
-                      yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL
-                      WHERE delivery_id = ${entry.delivery_id}`;
+                      yield* sql`UPDATE scheduled_task_webhook_deliveries
+                      WHERE delivery_id = ${entry.delivery_id}
+                      SET outcome = 'accepted', error = NULL`;
                       const latest = yield* sql<{ last_run_at: string }>`
-                        UPDATE scheduled_tasks SET last_run_status = 'succeeded', last_run_error = NULL,
+                        UPDATE scheduled_tasks
+                        WHERE task_id = ${taskId} AND last_run_webhook_delivery_id = ${entry.delivery_id}
+                        SET last_run_status = 'succeeded', last_run_error = NULL,
                           thread_id = ${recoveredWebhookThread}, pending_outcome_thread_id = ${threadId},
                           pending_outcome_message_id = ${messageId}
-                        WHERE task_id = ${taskId} AND last_run_webhook_delivery_id = ${entry.delivery_id}
-                        RETURNING last_run_at
+                        RETURN last_run_at
                       `;
                       yield* remove;
                       return latest;
@@ -3827,8 +3886,8 @@ export const layer = Layer.effect(
                 yield* releaseFailedDelivery(entry.delivery_id);
               } else {
                 if (taskJson !== null)
-                  yield* sql`UPDATE scheduled_task_webhook_pending SET task_json = ${taskJson} WHERE delivery_id = ${entry.delivery_id}`;
-                yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL, rendered_prompt = ${loggedWebhookPrompt(rendered.prompt)}, missing_fields_json = ${encodeMissingFieldsJson(rendered.missing)} WHERE delivery_id = ${entry.delivery_id}`;
+                  yield* sql`UPDATE scheduled_task_webhook_pending WHERE delivery_id = ${entry.delivery_id} SET task_json = ${taskJson}`;
+                yield* sql`UPDATE scheduled_task_webhook_deliveries WHERE delivery_id = ${entry.delivery_id} SET outcome = 'accepted', error = NULL, rendered_prompt = ${loggedWebhookPrompt(rendered.prompt)}, missing_fields_json = ${encodeMissingFieldsJson(rendered.missing)}`;
                 if (!(yield* runWebhookDelivery(task, entry.delivery_id, rendered.prompt))) return;
               }
               yield* remove;

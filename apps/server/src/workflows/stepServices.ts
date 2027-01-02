@@ -296,29 +296,31 @@ export const layerKeyValues = Layer.effect(
     return KeyValues.of({
       get: Effect.fn("KeyValues.get")(function* (key) {
         const rows = yield* sql<{ value_json: string }>`
-          SELECT value_json FROM workflow_store WHERE key = ${key}
+          GET workflow_store WHERE key = ${key} SELECT value_json
         `.pipe(Effect.orDie);
         return rows[0]?.value_json;
       }),
       set: Effect.fn("KeyValues.set")(function* (key, valueJson) {
         const at = DateTime.formatIso(yield* DateTime.now);
         yield* sql`
-          INSERT INTO workflow_store (key, value_json, updated_at)
-          VALUES (${key}, ${valueJson}, ${at})
-          ON CONFLICT (key) DO UPDATE
-          SET value_json = excluded.value_json, updated_at = excluded.updated_at
+          PUT workflow_store { key: ${key}, value_json: ${valueJson}, updated_at: ${at} }
+          ON CONFLICT (key) UPDATE {
+            value_json: VALUES(value_json),
+            updated_at: VALUES(updated_at)
+          }
         `.pipe(Effect.orDie);
       }),
       delete: Effect.fn("KeyValues.delete")(function* (key) {
-        yield* sql`DELETE FROM workflow_store WHERE key = ${key}`.pipe(Effect.orDie);
+        yield* sql`DELETE workflow_store WHERE key = ${key}`.pipe(Effect.orDie);
       }),
       list: Effect.fn("KeyValues.list")(function* (prefix) {
         // LIKE would read `%` and `_` in a prefix as patterns; a range does not.
         const end = prefixUpperBound(prefix);
         const rows = yield* sql<{ key: string; value_json: string }>`
-          SELECT key, value_json FROM workflow_store
+          GET workflow_store
           WHERE ${sql.and([sql`key >= ${prefix}`, ...(end === null ? [] : [sql`key < ${end}`])])}
           ORDER BY key
+          SELECT key, value_json
         `.pipe(Effect.orDie);
         return rows.map((row) => ({ key: row.key, valueJson: row.value_json }));
       }),

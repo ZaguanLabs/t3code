@@ -384,6 +384,17 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
   const lock = yield* Semaphore.make(1);
   let ready = Deferred.makeUnsafe<Workflows.Workflows["Service"]>();
   let engineScope: Scope.Closeable | undefined;
+  let closing = false;
+  // Close the active engine scope last (LIFO), after background reload fibers have exited,
+  // so an in-flight uninterruptible boot never tries to build Sharding on an already-closed scope.
+  yield* Scope.addFinalizer(
+    outer,
+    Effect.suspend(() => {
+      const scope = engineScope;
+      engineScope = undefined;
+      return scope === undefined ? Effect.void : Scope.close(scope, Exit.void);
+    }),
+  );
   let running: ReadonlyArray<WorkflowDefinition> = [];
   let imported = false;
   /** Each file and its local imports as last looked at, so one that did not change is not loaded again. */
@@ -451,7 +462,7 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
     definitions: ReadonlyArray<WorkflowDefinition>,
     before?: ReadonlyArray<WorkflowDefinition>,
   ) {
-    const scope = yield* Scope.fork(outer);
+    const scope = yield* Scope.make();
     const layerEngine = yield* engine;
     imported = true;
     const built = yield* Effect.suspend(() =>
@@ -473,7 +484,7 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
       if (engineScope !== undefined) yield* Scope.close(engineScope, Exit.void);
       engineScope = undefined;
       running = [];
-      if (definitions.length === 0 && !imported && !(yield* kept)) {
+      if (closing || (definitions.length === 0 && !imported && !(yield* kept))) {
         yield* Deferred.succeed(next, Workflows.disabled);
         return null;
       }
@@ -744,6 +755,12 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
     ),
     Effect.forever,
     Effect.forkIn(outer),
+  );
+  yield* Scope.addFinalizer(
+    outer,
+    Effect.sync(() => {
+      closing = true;
+    }),
   );
 
   const current = Effect.suspend(() => Deferred.await(ready));
@@ -1164,7 +1181,7 @@ export const layer = Layer.effectContext(
               .pipe(Layer.provide(WorkflowAgentThreads.layer), Layer.provide(forge)),
         ),
         where,
-        sql`SELECT 1 FROM workflow_runs LIMIT 1`.pipe(
+        sql`GET workflow_runs SCAN LIMIT 1 SELECT 1`.pipe(
           Effect.map((rows) => rows.length > 0),
           Effect.orElseSucceed(() => true),
         ),

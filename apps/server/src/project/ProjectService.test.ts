@@ -154,7 +154,7 @@ it.effect("resolves only the requested active project page in creation order", (
         deleted_at: index === 1 ? "2026-10-02T00:00:00.000Z" : null,
         auto_pull: 0,
       }));
-      yield* sql`INSERT INTO projection_projects ${sql.insert(rows)}`;
+      yield* sql`PUT projection_projects ${sql.insert(rows)}`;
       const spans = new Set<string>();
       const tracer = Tracer.make({
         span(options) {
@@ -201,7 +201,7 @@ it.effect("resolves only the requested active project page in creation order", (
       assert.isNull(last.nextCursor);
       assert.isFalse((yield* Ref.get(inspected)).has("/work/page-1"));
       // A later page must not decode scripts from projects before its cursor.
-      yield* sql`UPDATE projection_projects SET scripts_json = '{}' WHERE project_id = 'page:0'`;
+      yield* sql`UPDATE projection_projects WHERE project_id = 'page:0' SET scripts_json = '{}'`;
       assert.deepEqual(yield* service.listPage({ cursor: 4, limit: 1 }), last);
       assert.deepEqual(yield* service.listPage({ cursor: 99, limit: 2 }), {
         projects: [],
@@ -432,10 +432,10 @@ it.layer(layerTest)("ProjectService", (it) => {
 
       const sql = yield* SqlClient.SqlClient;
       const changes = yield* sql<{ readonly event_type: string }>`
-        SELECT event_type
-        FROM orchestration_events
+        GET orchestration_events
         WHERE aggregate_kind = 'project' AND stream_id = ${projectId}
         ORDER BY sequence ASC
+        SELECT event_type
       `;
       assert.deepEqual(
         changes.map((change) => change.event_type),
@@ -623,12 +623,12 @@ it.layer(layerTest)("ProjectService", (it) => {
         readonly status: string;
         readonly aggregate_kind: string;
       }>`
-        SELECT events.sequence, events.event_type,
-          receipts.result_sequence AS receipt_sequence, receipts.status, receipts.aggregate_kind
-        FROM orchestration_events AS events
+        GET orchestration_events AS events SCAN
         JOIN orchestration_command_receipts AS receipts ON receipts.command_id = events.command_id
         WHERE events.stream_id = ${projectId}
         ORDER BY events.sequence
+        SELECT events.sequence, events.event_type,
+          receipts.result_sequence AS receipt_sequence, receipts.status, receipts.aggregate_kind
       `;
       assert.deepEqual(
         committed.map((row) => [row.event_type, row.status, row.aggregate_kind]),
@@ -674,12 +674,15 @@ it.layer(layerTest)("ProjectService", (it) => {
         .pipe(Effect.flip);
       assert.deepEqual(replayed, first);
       const receipts = yield* sql<{ readonly status: string; readonly aggregate_id: string }>`
-        SELECT status, aggregate_id FROM orchestration_command_receipts
+        GET orchestration_command_receipts
         WHERE command_id = ${invalid.commandId}
+        SELECT status, aggregate_id
       `;
       assert.deepEqual(receipts, [{ status: "rejected", aggregate_id: projectId }]);
       const events = yield* sql`
-        SELECT sequence FROM orchestration_events WHERE command_id = ${invalid.commandId}
+        GET orchestration_events
+        WHERE command_id = ${invalid.commandId}
+        SELECT sequence
       `;
       assert.deepEqual(events, []);
       assert.deepEqual(Option.getOrThrow(yield* service.getById(projectId)).scripts, []);
@@ -821,8 +824,10 @@ it.layer(layerTest)("ProjectService", (it) => {
         .pipe(Effect.flip);
       assert.instanceOf(again, ProjectService.ProjectNotFoundError);
       const events = yield* sql<{ readonly event_type: string }>`
-        SELECT event_type FROM orchestration_events
-        WHERE stream_id = ${projectId} ORDER BY sequence ASC
+        GET orchestration_events SCAN
+        WHERE stream_id = ${projectId}
+        ORDER BY sequence ASC
+        SELECT event_type
       `;
       assert.deepEqual(
         events.map((event) => event.event_type),
@@ -839,7 +844,9 @@ it.layer(layerTest)("ProjectService", (it) => {
       yield* sql`
         CREATE TRIGGER fail_project_row BEFORE INSERT ON projection_projects
         WHEN NEW.project_id = 'project:atomic'
-        BEGIN SELECT RAISE(ABORT, 'injected row failure'); END
+        BEGIN
+          GET json_each('[null]') SELECT RAISE(ABORT, 'injected row failure');
+        END
       `;
       const input = {
         commandId: CommandId.make("command:atomic:create"),
@@ -850,10 +857,11 @@ it.layer(layerTest)("ProjectService", (it) => {
       const failure = yield* service.create(input).pipe(Effect.flip);
       assert.equal(failure._tag, "ProjectOperationError");
       const leftovers = yield* sql<{ readonly count: number }>`
+        GET json_each('[null]')
         SELECT
-          (SELECT COUNT(*) FROM orchestration_events WHERE command_id = ${input.commandId}) +
-          (SELECT COUNT(*) FROM orchestration_command_receipts WHERE command_id = ${input.commandId}) +
-          (SELECT COUNT(*) FROM projection_projects WHERE project_id = ${projectId}) AS count
+          (GET orchestration_events WHERE command_id = ${input.commandId} SELECT COUNT(*)) +
+          (GET orchestration_command_receipts WHERE command_id = ${input.commandId} SELECT COUNT(*)) +
+          (GET projection_projects WHERE project_id = ${projectId} SELECT COUNT(*)) AS count
       `;
       assert.equal(leftovers[0]?.count, 0);
       yield* sql`DROP TRIGGER fail_project_row`;

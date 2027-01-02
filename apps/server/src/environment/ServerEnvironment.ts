@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts/environment";
 import { findVoiceDecoder } from "@t3tools/shared/m4a";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { MAX_SOCKET_ACK_WINDOW } from "@t3tools/shared/socketFrameParts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -219,6 +220,9 @@ export const make = Effect.gen(function* () {
     serverConfig.desktopTelemetryControlFd !== undefined;
 
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
+  const hpqlStorageActive = serverConfig.dbPath.endsWith(".hpqldb");
+  const hpqlStorageAvailable =
+    hpqlStorageActive || (yield* Effect.promise(() => NodeHpqlClient.isHpqlEmbeddedAvailable()));
   const windowsDrivePaths = yield* opensWindowsDrivePaths();
   const baseDescriptor: Omit<ExecutionEnvironmentDescriptor, "label" | "platform"> = {
     environmentId,
@@ -254,6 +258,8 @@ export const make = Effect.gen(function* () {
       storageCleanup: true,
       storageCleanupRun: true,
       deleteOldToolCalls: true,
+      ...(hpqlStorageAvailable ? { hpqlStorage: true } : {}),
+      ...(hpqlStorageActive ? { hpqlStorageActive: true } : {}),
       databaseStorage: true,
       otlpEndpointCheck: true,
       textGeneratorUpdates: true,

@@ -120,43 +120,64 @@ it.effect(
               : [link],
         });
         yield* sql`
-        INSERT INTO orchestration_v2_projection_threads (
-          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-          created_at, updated_at, archived_at, deleted_at, payload_json
-        ) VALUES (
-          ${fixture.id}, 'project-1', ${fixture.id}, 'codex', 'full-access', 'default',
-          ${createdAt}, ${fixture.id === "archived" ? archivedAt : createdAt},
-          ${fixture.id === "archived" ? archivedAt : null},
-          ${fixture.id === "deleted" ? archivedAt : null}, ${payload}
-        )
+        PUT orchestration_v2_projection_threads {
+          thread_id: ${fixture.id},
+          project_id: 'project-1',
+          title: ${fixture.id},
+          default_provider: 'codex',
+          runtime_mode: 'full-access',
+          interaction_mode: 'default',
+          created_at: ${createdAt},
+          updated_at: ${fixture.id === "archived" ? archivedAt : createdAt},
+          archived_at: ${fixture.id === "archived" ? archivedAt : null},
+          deleted_at: ${fixture.id === "deleted" ? archivedAt : null},
+          payload_json: ${payload}
+        }
       `;
       }
       yield* sql`
-        INSERT INTO orchestration_v2_projection_threads (
-          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-          created_at, updated_at, payload_json
-        ) VALUES (
-          'explicitly-unlinked', 'project-1', 'explicitly-unlinked', 'codex', 'full-access', 'default',
-          ${createdAt}, ${createdAt},
-          '{"linkedPullRequest":{"projectId":"project-1","repository":"acme/web","number":7,"url":"https://github.com/acme/web/pull/7"},"pullRequests":[]}'
-        )
+        PUT orchestration_v2_projection_threads {
+          thread_id: 'explicitly-unlinked',
+          project_id: 'project-1',
+          title: 'explicitly-unlinked',
+          default_provider: 'codex',
+          runtime_mode: 'full-access',
+          interaction_mode: 'default',
+          created_at: ${createdAt},
+          updated_at: ${createdAt},
+          payload_json: '{"linkedPullRequest":{"projectId":"project-1","repository":"acme/web","number":7,"url":"https://github.com/acme/web/pull/7"},"pullRequests":[]}'
+        }
       `;
       yield* sql`
-        INSERT INTO projection_projects (
-          project_id, title, workspace_root, scripts_json, created_at, updated_at
-        ) VALUES ('project-1', 'Project', '/tmp/project', '[]', ${createdAt}, ${createdAt})
+        PUT projection_projects {
+          project_id: 'project-1',
+          title: 'Project',
+          workspace_root: '/tmp/project',
+          scripts_json: '[]',
+          created_at: ${createdAt},
+          updated_at: ${createdAt}
+        }
       `;
       yield* sql`
-        INSERT INTO projection_threads (
-          thread_id, project_id, title, model_selection_json, created_at, updated_at
-        ) VALUES ('v1-only', 'project-1', 'v1-only',
-          '{"instanceId":"codex","model":"gpt-5.4"}', ${createdAt}, ${createdAt})
+        PUT projection_threads {
+          thread_id: 'v1-only',
+          project_id: 'project-1',
+          title: 'v1-only',
+          model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+          created_at: ${createdAt},
+          updated_at: ${createdAt}
+        }
       `;
       yield* sql`
-        INSERT INTO projection_thread_pull_requests (
-          thread_id, host, repository, number, url, source, linked_at
-        ) VALUES ('v1-only', 'github.com', 'acme/web', 7,
-          'https://github.com/acme/web/pull/7', 'manual', ${createdAt})
+        PUT projection_thread_pull_requests {
+          thread_id: 'v1-only',
+          host: 'github.com',
+          repository: 'acme/web',
+          number: 7,
+          url: 'https://github.com/acme/web/pull/7',
+          source: 'manual',
+          linked_at: ${createdAt}
+        }
       `;
 
       expect(

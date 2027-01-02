@@ -26,13 +26,17 @@ it.effect("subagent threads stored under a legacy id keep it when re-derived", (
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         yield* sql`
-          INSERT INTO orchestration_v2_projection_threads (
-            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-            created_at, updated_at, payload_json
-          ) VALUES (
-            ${legacyId}, 'project-1', 'Subagent', 'claudeAgent', 'full-access', 'default',
-            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{}'
-          )
+          PUT orchestration_v2_projection_threads {
+            thread_id: ${legacyId},
+            project_id: 'project-1',
+            title: 'Subagent',
+            default_provider: 'claudeAgent',
+            runtime_mode: 'full-access',
+            interaction_mode: 'default',
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-01T00:00:00.000Z',
+            payload_json: '{}'
+          }
         `;
       }),
     ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));

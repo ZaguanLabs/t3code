@@ -1382,7 +1382,7 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
             const query = span.attributes.get("db.query.text");
             if (
               typeof query === "string" &&
-              /\bSELECT\s+payload_json\s+FROM orchestration_v2_projection_(?:runs|context_transfers)\b/i.test(
+              /\bGET\s+orchestration_v2_projection_(?:runs|context_transfers)\b[\s\S]*\bSELECT\s+payload_json\b/i.test(
                 query,
               )
             ) {
@@ -1435,7 +1435,7 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
             const query = span.attributes.get("db.query.text");
             if (
               typeof query === "string" &&
-              /SELECT[\s\S]*FROM orchestration_v2_projection_messages/i.test(query)
+              /\bGET\s+orchestration_v2_projection_messages\b/i.test(query)
             ) {
               messageReads.push(query);
             }
@@ -2127,9 +2127,9 @@ it.effect("the parent's Stop queues stopping a task that runs only there", () =>
       });
       const sql = Context.get(database, SqlClient.SqlClient);
       const outbox = yield* sql<{ readonly effect_type: string }>`
-        SELECT effect_type
-        FROM orchestration_v2_effect_outbox
+        GET orchestration_v2_effect_outbox
         WHERE thread_id = ${parentThreadId}
+        SELECT effect_type
       `;
       expect(outbox.some((row) => row.effect_type === "delegated-tasks.stop")).toBe(true);
     }),
@@ -2443,8 +2443,7 @@ it.effect("a follow-up is still a task when an old run of its parent cannot be r
         ],
       });
       const sql = Context.get(database, SqlClient.SqlClient);
-      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{}'
-        WHERE run_id = ${oldRunId}`;
+      yield* sql`UPDATE orchestration_v2_projection_runs WHERE run_id = ${oldRunId} SET payload_json = '{}'`;
 
       const sent = yield* a.call("t3_thread_send", {
         environmentId: box.environmentId,
@@ -3287,8 +3286,7 @@ it.effect("releases only the claims on the box that a readable parent here has n
           },
         ],
       });
-      yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json = '{}'
-        WHERE subagent_id = ${damagedTask}`;
+      yield* sql`UPDATE orchestration_v2_projection_subagents WHERE subagent_id = ${damagedTask} SET payload_json = '{}'`;
 
       const genuine = delegated.remoteChild.threadId;
       const orphaned = ThreadId.make("thread:orphaned");

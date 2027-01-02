@@ -21,7 +21,7 @@ const layerDatabase = Layer.mergeAll(
   ),
 );
 
-it.effect.each(["sqlite"] as const)(
+it.effect.each(["hpql"] as const)(
   "checks queue eligibility and delivery ownership without unrelated history in %s",
   (storage) =>
     Effect.gen(function* () {
@@ -113,11 +113,19 @@ it.effect.each(["sqlite"] as const)(
         occurredAt: now,
         payload: message,
       });
-      if (storage === "sqlite") {
+      if (storage === "hpql") {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`INSERT INTO orchestration_v2_projection_messages
-        (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
-        VALUES ('obsolete-history', ${threadId}, NULL, NULL, 'assistant', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+        yield* sql`PUT orchestration_v2_projection_messages {
+          message_id: 'obsolete-history',
+          thread_id: ${threadId},
+          run_id: NULL,
+          node_id: NULL,
+          role: 'assistant',
+          streaming: 0,
+          created_at: ${DateTime.formatIso(now)},
+          updated_at: ${DateTime.formatIso(now)},
+          payload_json: '{"obsolete":true}'
+        }`;
         assert.equal((yield* Effect.exit(store.getThreadProjection(threadId)))._tag, "Failure");
       }
       assert.deepEqual(yield* store.getRunMessage(threadId, runId), message);

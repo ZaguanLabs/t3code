@@ -2,7 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -115,8 +115,14 @@ it.effect("doctor --dry-run leaves the data directory and uploads alone", () =>
     yield* fs.utimes(upload, 0, 0);
     yield* TestClock.setTime(2 * 60 * 60 * 1_000);
     yield* SqlClient.SqlClient.pipe(
-      Effect.flatMap((sql) => sql`CREATE TABLE fixture (id INTEGER)`),
-      Effect.provide(NodeSqliteClient.layer({ filename: path.join(stateDir, "statev2.sqlite") })),
+      Effect.flatMap((sql) => sql`TABLE fixture { id i64 PRIMARY KEY }`),
+      Effect.provide(
+        NodeHpqlClient.layer({
+          filename: path.join(stateDir, "statev2.hpqldb"),
+          dialect: "native",
+          strictIndexes: true,
+        }),
+      ),
     );
 
     yield* Command.runWith(doctorCommand, { version: "0.0.0" })([
@@ -141,7 +147,7 @@ it.effect("doctor --dry-run leaves the data directory and uploads alone", () =>
     assert.deepEqual(yield* fs.readDirectory(baseDir), ["userdata"]);
     assert.deepEqual((yield* fs.readDirectory(stateDir)).toSorted(), [
       "attachments",
-      "statev2.sqlite",
+      "statev2.hpqldb",
     ]);
   }).pipe(Effect.provide(Layer.mergeAll(layerHost, NetService.layer))),
 );
@@ -155,8 +161,14 @@ it.effect("doctor distinguishes missing, unreadable and invalid settings files",
     const settingsPath = path.join(stateDir, "settings.json");
     yield* fs.makeDirectory(stateDir, { recursive: true });
     yield* SqlClient.SqlClient.pipe(
-      Effect.flatMap((sql) => sql`CREATE TABLE fixture (id INTEGER)`),
-      Effect.provide(NodeSqliteClient.layer({ filename: path.join(stateDir, "statev2.sqlite") })),
+      Effect.flatMap((sql) => sql`TABLE fixture { id i64 PRIMARY KEY }`),
+      Effect.provide(
+        NodeHpqlClient.layer({
+          filename: path.join(stateDir, "statev2.hpqldb"),
+          dialect: "native",
+          strictIndexes: true,
+        }),
+      ),
     );
 
     const dryRun = Command.runWith(doctorCommand, { version: "0.0.0" })([
@@ -207,7 +219,7 @@ it.effect(
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-doctor-" });
       const serverRuntimeStatePath = path.join(stateDir, "server-runtime.json");
-      const dbPath = path.join(stateDir, "statev2.sqlite");
+      const dbPath = path.join(stateDir, "statev2.hpqldb");
       yield* fs.writeFileString(dbPath, "");
       const file = yield* fs.stat(dbPath);
       const calls: string[] = [];
@@ -294,7 +306,7 @@ it.effect(
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-doctor-space-" });
-      const dbPath = path.join(stateDir, "statev2.sqlite");
+      const dbPath = path.join(stateDir, "statev2.hpqldb");
       yield* fs.writeFileString(dbPath, "");
       const file = yield* fs.stat(dbPath);
       const calls: string[] = [];

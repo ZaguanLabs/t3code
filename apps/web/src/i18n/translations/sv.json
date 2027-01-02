@@ -13114,5 +13114,17 @@
   "d5bca7e6f5971a0d": [["count", "plural", { "=1": "Flyttad,", "other": ["Flyttade ", ["count"], ","] }]],
   "7c25781fb54f6d63": [["count", "plural", { "=1": "Borttagen,", "other": ["Borttagna ", ["count"], ","] }]],
   "40bd74cc95beb06e": "Det gick inte att ta bort tråden från kaptenen",
-  "5aabe752b834d77e": "Det gick inte att flytta tråden till kaptenen"
+  "5aabe752b834d77e": "Det gick inte att flytta tråden till kaptenen",
+  "bcff11c396b1fc61": "HPQL-databas",
+  "5250bf7b21eec1c0": "Byta till HPQL-databas?",
+  "6c3e5484eba0c7af": "Byt till HPQL",
+  "5f76edd8b3ece11c": "beta hpql sqlite databas lagring inbäddad rust migrering",
+  "33566e173fb07b6a": "Lagra trådar och historik i HPQL i stället för SQLite. Ändringar träder i kraft vid nästa serveromstart. Din SQLite-databas migreras till HPQL, men det finns ingen migrering från HPQL till SQLite om du byter tillbaka.",
+  "747fc3e2b1736f98": "Aktiverad. Din SQLite-databas migreras till HPQL vid nästa serveromstart. Det finns ingen migrering från HPQL till SQLite om du byter tillbaka.",
+  "314b203ddcc9fd36": "Inaktiverad. Den här servern byter tillbaka till SQLite vid nästa omstart. Ändringar som gjorts i HPQL migreras inte tillbaka till SQLite.",
+  "7613c423fdd5a71d": "Aktiv på den här servern. Att byta tillbaka till SQLite migrerar inte ändringar som gjorts i HPQL.",
+  "ecc9f2ae1ce90a62": "Din SQLite-databas migreras till HPQL vid nästa serveromstart. Det finns ingen migrering från HPQL till SQLite, så om du byter tillbaka senare flyttas inte ändringar gjorda i HPQL tillbaka till SQLite.",
+  "743265b5799331fb": "Byta tillbaka till SQLite?",
+  "ea24fe29321dd77a": "Den här servern byter tillbaka till SQLite vid nästa omstart. Det finns ingen migrering från HPQL till SQLite, så ändringar som gjorts i HPQL flyttas inte tillbaka till SQLite.",
+  "2598d05125c00f06": "Byt till SQLite"
 }

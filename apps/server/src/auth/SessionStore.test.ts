@@ -421,7 +421,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
       yield* sql`
         CREATE TRIGGER reject_auth_session_insert BEFORE INSERT ON auth_sessions
         BEGIN
-          SELECT RAISE(ABORT, 'simulated insert failure');
+          GET json_each('[null]') SELECT RAISE(ABORT, 'simulated insert failure');
         END
       `;
 

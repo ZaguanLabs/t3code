@@ -1619,9 +1619,17 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         payload: run,
       });
       // A finished run that can't be decoded, so reading it fails the wait.
-      yield* sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-        VALUES ('run-mcp-secret-old', ${threadId}, 0, 'codex', 'completed', '1969-01-01', '{}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_runs {
+          run_id: 'run-mcp-secret-old',
+          thread_id: ${threadId},
+          ordinal: 0,
+          provider: 'codex',
+          status: 'completed',
+          requested_at: '1969-01-01',
+          payload_json: '{}'
+        }
+      `;
 
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const cards = yield* Queue.unbounded<SecretRequestRecord>();

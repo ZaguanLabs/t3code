@@ -361,7 +361,10 @@ it.effect("a policy without webhook tasks keeps existing ones but refuses saves 
             const result = yield* service.triggerWebhook(requestFor(task));
             assert.equal(result._tag, "blocked_by_policy");
             assert.equal(yield* Queue.size(launches), 0);
-            assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_deliveries`).length, 0);
+            assert.equal(
+              (yield* sql`GET scheduled_task_webhook_deliveries SCAN SELECT *`).length,
+              0,
+            );
 
             // Timer tasks are unaffected, including a webhook task switched to a timer.
             assert.isUndefined((yield* service.upsert(timer)).task.blockedByPolicy);
@@ -672,7 +675,10 @@ it.effect("recovers a persisted coalescing window after restarting the service",
               yield* Queue.take(launches);
               yield* restartedWorkers.get("webhook-coalescing")!;
               assert.equal(yield* Queue.size(launches), 0);
-              assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_pending`).length, 0);
+              assert.equal(
+                (yield* sql`GET scheduled_task_webhook_pending SCAN SELECT *`).length,
+                0,
+              );
             }),
           { sql, workers: restartedWorkers },
         );
@@ -725,7 +731,7 @@ it.effect("guards bad-signature floods separately from valid run admission", () 
       );
       assert.equal(results.filter((result) => result._tag === "rejected_signature").length, 60);
       assert.equal(results.filter((result) => result._tag === "rate_limited").length, 15);
-      assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_deliveries`).length, 51);
+      assert.equal((yield* sql`GET scheduled_task_webhook_deliveries SCAN SELECT *`).length, 51);
     }),
   ),
 );
@@ -746,7 +752,7 @@ it.effect("counts a failed persisted webhook only once when release is retried",
         yield* service.triggerWebhook(requestFor(task));
         yield* sql`CREATE TRIGGER fail_release BEFORE UPDATE OF last_run_status ON scheduled_tasks
           WHEN OLD.last_run_status = 'running'
-          BEGIN SELECT RAISE(ABORT, 'disk full'); END`;
+          BEGIN GET json_each('[null]') SELECT RAISE(ABORT, 'disk full'); END`;
         yield* TestClock.adjust("11 seconds");
         yield* waitForSpan(
           workers.get("webhook-coalescing")!,
@@ -780,8 +786,11 @@ it.effect("start failures release both replay keys and relay claims for redelive
           "ScheduledTaskService.runWebhookDelivery",
         );
         yield* Queue.take(launches);
-        assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_replay_keys`).length, 0);
-        assert.equal((yield* sql`SELECT * FROM scheduled_task_webhook_relay_deliveries`).length, 0);
+        assert.equal((yield* sql`GET scheduled_task_webhook_replay_keys SCAN SELECT *`).length, 0);
+        assert.equal(
+          (yield* sql`GET scheduled_task_webhook_relay_deliveries SCAN SELECT *`).length,
+          0,
+        );
         assert.equal((yield* service.list()).tasks[0]!.lastRunError, "injected start failure");
         const retry = yield* waitForSpan(
           service.triggerWebhook(request),
@@ -802,11 +811,20 @@ it.effect("main retention keeps fifty runs and preserves filtered and dedupe buc
       yield* service.triggerWebhook(requestFor(task));
       yield* Queue.take(launches);
       for (const outcome of ["filtered", "duplicate"]) {
-        yield* sql`WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 20)
-        INSERT INTO scheduled_task_webhook_deliveries
+        yield* sql`WITH RECURSIVE n(value) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE value < 20 SELECT value + 1
+        )
+        PUT scheduled_task_webhook_deliveries (
+          delivery_id, task_id, received_at, method, query, headers_json, body,
+          body_bytes, body_truncated, outcome, signature_verified,
+          missing_fields_json, rendered_prompt, error
+        )
+        FROM GET n
+        CROSS JOIN (GET scheduled_task_webhook_deliveries SCAN WHERE outcome = 'accepted' LIMIT 1 SELECT *) AS d
         SELECT ${outcome} || n.value, d.task_id, d.received_at, d.method, d.query, d.headers_json, d.body,
-          d.body_bytes, d.body_truncated, ${outcome}, d.signature_verified, d.missing_fields_json, d.rendered_prompt, d.error
-        FROM n CROSS JOIN (SELECT * FROM scheduled_task_webhook_deliveries WHERE outcome = 'accepted' LIMIT 1) d`;
+          d.body_bytes, d.body_truncated, ${outcome}, d.signature_verified, d.missing_fields_json, d.rendered_prompt, d.error`;
       }
       for (let i = 0; i < 59; i++) {
         assert.equal((yield* service.triggerWebhook(requestFor(task)))._tag, "accepted");
@@ -815,7 +833,7 @@ it.effect("main retention keeps fifty runs and preserves filtered and dedupe buc
       const counts = yield* sql<{
         outcome: string;
         count: number;
-      }>`SELECT outcome, COUNT(*) AS count FROM scheduled_task_webhook_deliveries GROUP BY outcome ORDER BY outcome`;
+      }>`GET scheduled_task_webhook_deliveries SCAN GROUP BY outcome ORDER BY outcome SELECT outcome, COUNT(*) AS count`;
       assert.deepEqual(counts, [
         { outcome: "accepted", count: 50 },
         { outcome: "duplicate", count: 20 },

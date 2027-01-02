@@ -894,7 +894,7 @@ describe("V2 thread find", () => {
         Effect.provideService(Statement.CurrentTransformer, (statement) => {
           const [query, params] = statement.compile();
           if (query.includes("AS empty_text")) {
-            const rows = JSON.parse(String(params[1])) as Array<{ id: string }>;
+            const rows = JSON.parse(String(params[0])) as Array<{ id: string }>;
             loadedIds.push(...rows.map((row) => row.id));
           }
           return Effect.succeed(statement);
@@ -1239,7 +1239,7 @@ describe("V2 history materialization", () => {
       const page = yield* projection.getThreadHistoryPage(threadId, cursor, "wide:0").pipe(
         Effect.provideService(Statement.CurrentTransformer, (statement) => {
           const [query, params] = statement.compile();
-          if (query.includes("SELECT item.thread_id, item.turn_item_id, item.payload_json")) {
+          if (query.includes("item.thread_id, item.turn_item_id, item.payload_json")) {
             fullPayloadReads.push((JSON.parse(String(params[0])) as unknown[]).length);
           }
           return Effect.succeed(statement);
@@ -1279,7 +1279,7 @@ describe("V2 history materialization", () => {
         .pipe(
           Effect.provideService(Statement.CurrentTransformer, (statement) => {
             const [query, params] = statement.compile();
-            if (query.includes("SELECT item.thread_id, item.turn_item_id, item.payload_json")) {
+            if (query.includes("item.thread_id, item.turn_item_id, item.payload_json")) {
               for (const source of JSON.parse(String(params[0])) as Array<{ id: string }>)
                 payloadIds.add(source.id);
             }

@@ -1,16 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import * as ByteSize from "effect/ByteSize";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
 import * as Option from "effect/Option";
-import * as Queue from "effect/Queue";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
@@ -23,14 +19,6 @@ import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import * as DatabaseStorage from "./DatabaseStorage.ts";
 import * as Sqlite from "./Sqlite.ts";
 
-const freePages = Effect.map(
-  Effect.flatMap(
-    SqlClient.SqlClient,
-    (sql) => sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`,
-  ),
-  (rows) => rows[0]?.freelist_count ?? 0,
-);
-
 const testConfig = ServerConfig.layerTest(process.cwd(), { prefix: "database-storage-" });
 
 const storageLayer = (file: boolean) =>
@@ -42,185 +30,48 @@ const storageLayer = (file: boolean) =>
     Layer.provide(NodeServices.layer),
   );
 
-it.effect.each([false, true])("returns freed pages online without losing data (file=%s)", (file) =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const storage = yield* DatabaseStorage.DatabaseStorage;
-    assert.deepEqual(yield* sql`PRAGMA auto_vacuum`, [{ auto_vacuum: 2 }]);
-    yield* sql`CREATE TABLE retained (value TEXT)`;
-    yield* sql`INSERT INTO retained VALUES ('keep')`;
-    yield* sql`CREATE TABLE discarded (value BLOB)`;
-    yield* sql`INSERT INTO discarded VALUES (zeroblob(6291456))`;
-    yield* sql`DROP TABLE discarded`;
-    const initial = yield* freePages;
-    assert.lengthOf(yield* sql`PRAGMA incremental_vacuum(8)`, 8);
-    const before = yield* freePages;
-    assert.equal(initial - before, 8);
-    assert.isAbove(before, 1024);
-    const spans: Array<Tracer.NativeSpan> = [];
-    const tracer = Tracer.make({
-      span(options) {
-        const span = new Tracer.NativeSpan(options);
-        spans.push(span);
-        return span;
-      },
-    });
-    const reclaim = storage.reclaim.pipe(
-      Effect.provideService(Clock.Clock, { ...(yield* Clock.Clock), sleep: () => Effect.yieldNow }),
-      Effect.withTracer(tracer),
-      Effect.withTracerEnabled(true),
-    );
-    yield* reclaim;
-    assert.equal(before - (yield* freePages), 1024);
-    assert.deepEqual(
-      spans.map((span) => span.name),
-      ["DatabaseStorage.reclaim"],
-    );
-    assert.equal(spans[0]?.attributes.get("db.reclaimed_pages"), 1024);
-    yield* reclaim;
-    assert.equal(yield* freePages, 0);
-    assert.equal(spans[1]?.attributes.get("db.reclaimed_pages"), before - 1024);
-    assert.deepEqual(yield* sql`SELECT value FROM retained`, [{ value: "keep" }]);
-  }).pipe(Effect.provide(storageLayer(file))),
-);
-
-it.effect("waits longer between passes that reach the page limit, until one does not", () =>
-  Effect.gen(function* () {
-    const clock = yield* Clock.Clock;
-    // Each maintenance loop reports here when it starts waiting for a minute, so after its pass.
-    const waiting = yield* Queue.unbounded<void>();
-    // Rests inside a pass take no time.
-    const restless = {
-      ...clock,
-      monotonicTimeNanos: Effect.succeed(0n),
-      sleep: (duration: Duration.Duration) =>
-        Duration.toMillis(duration) < 1000
-          ? Effect.yieldNow
-          : Duration.toMillis(duration) === 60_000
-            ? Effect.andThen(Queue.offer(waiting, undefined), clock.sleep(duration))
-            : clock.sleep(duration),
-    };
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      // The compaction loop and the reclaim loop.
-      yield* Queue.take(waiting);
-      yield* Queue.take(waiting);
-      const leaveFreePages = Effect.gen(function* () {
-        yield* sql`CREATE TABLE discarded (value BLOB)`;
-        yield* sql`INSERT INTO discarded VALUES (zeroblob(14680064))`;
-        yield* sql`DROP TABLE discarded`;
-      });
-      const freedEachMinute = Effect.fnUntraced(function* (minutes: number) {
-        const freed: Array<number> = [];
-        for (let minute = 0; minute < minutes; minute++) {
-          const before = yield* freePages;
-          yield* TestClock.adjust("1 minute");
-          yield* Queue.take(waiting);
-          freed.push(before - (yield* freePages));
-        }
-        return freed;
-      });
-      yield* leaveFreePages;
-      const free = yield* freePages;
-      const rest = free - 3 * 1024;
-      assert.isAbove(rest, 0);
-      assert.isBelow(rest, 1024);
-      assert.deepEqual(yield* freedEachMinute(11), [1024, 0, 1024, 0, 0, 0, 1024, 0, 0, 0, rest]);
-      yield* leaveFreePages;
-      assert.deepEqual(yield* freedEachMinute(1), [1024]);
-    }).pipe(Effect.provide(storageLayer(false)), Effect.provideService(Clock.Clock, restless));
-  }),
-);
-
-it.effect("ends a pass on a slow disk after its time budget", () =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const storage = yield* DatabaseStorage.DatabaseStorage;
-    yield* sql`CREATE TABLE discarded (value BLOB)`;
-    yield* sql`INSERT INTO discarded VALUES (zeroblob(6291456))`;
-    yield* sql`DROP TABLE discarded`;
-    const before = yield* freePages;
-    let nanos = 0n;
-    yield* storage.reclaim.pipe(
-      Effect.provideService(Clock.Clock, {
-        ...(yield* Clock.Clock),
-        // Each reading is 10 ms after the last, so every batch looks slow.
-        monotonicTimeNanos: Effect.sync(() => (nanos += 10_000_000n)),
-        sleep: () => Effect.yieldNow,
-      }),
-    );
-    const freed = before - (yield* freePages);
-    assert.isAbove(freed, 0);
-    assert.isBelow(freed, 1024);
-    assert.equal(freed % 4, 0);
-  }).pipe(Effect.provide(storageLayer(false))),
-);
-
-it.effect("stops shrinking while the WAL is over its limit, then carries on", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    let walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES + 1;
-    const pinned = FileSystem.FileSystem.of({
-      ...fs,
-      stat: (target) =>
-        fs
-          .stat(target)
-          .pipe(
-            Effect.map((info) =>
-              target.endsWith("-wal") ? { ...info, size: ByteSize.bytes(walBytes) } : info,
-            ),
-          ),
-    });
-    yield* Effect.gen(function* () {
+it.effect.each([false, true])(
+  "compacts HPQL segments online without losing data (file=%s)",
+  (file) =>
+    Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const storage = yield* DatabaseStorage.DatabaseStorage;
-      yield* sql`CREATE TABLE discarded (value BLOB)`;
-      yield* sql`INSERT INTO discarded VALUES (zeroblob(1048576))`;
+      yield* sql`TABLE retained { value str PRIMARY KEY }`;
+      yield* sql`PUT retained { value: 'keep' }`;
+      yield* sql`TABLE discarded { id i64 PRIMARY KEY, value str }`;
+      for (let i = 1; i <= 50; i += 1) {
+        yield* sql`PUT discarded { id: ${i}, value: ${"x".repeat(4096)} }`;
+      }
+      yield* sql`DELETE discarded SCAN WHERE true`;
       yield* sql`DROP TABLE discarded`;
+
+      const spans: Array<Tracer.NativeSpan> = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
       const reclaim = storage.reclaim.pipe(
-        Effect.provideService(Clock.Clock, {
-          ...(yield* Clock.Clock),
-          sleep: () => Effect.yieldNow,
-        }),
+        Effect.withTracer(tracer),
+        Effect.withTracerEnabled(true),
       );
-      const before = yield* freePages;
       yield* reclaim;
-      assert.equal(before - (yield* freePages), 4);
-      walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES;
-      yield* reclaim;
-      assert.equal(yield* freePages, 0);
-    }).pipe(
-      Effect.provide(
-        DatabaseStorage.layer.pipe(
-          Layer.provide(Layer.succeed(FileSystem.FileSystem, pinned)),
-          Layer.provide(ProjectionMaintenance.layer),
-          Layer.provide(ServerSettings.layerTest()),
-          Layer.provideMerge(Sqlite.layerConfig),
-          Layer.provideMerge(testConfig),
-        ),
-      ),
-    );
-  }).pipe(Effect.provide(NodeServices.layer)),
+      assert.deepEqual(
+        spans.map((span) => span.name),
+        ["DatabaseStorage.reclaim"],
+      );
+      assert.deepEqual(yield* sql`GET retained SCAN SELECT value`, [{ value: "keep" }]);
+    }).pipe(Effect.provide(storageLayer(file))),
 );
 
-// NONE is a database from before automatic shrinking, which the repair converts.
-const reclaimLayer = (
-  restart: Effect.Effect<void> | null,
-  autoVacuum: "NONE" | "FULL" | "INCREMENTAL" = "NONE",
-) =>
+const reclaimLayer = (restart: Effect.Effect<void> | null) =>
   DatabaseStorage.layer.pipe(
     Layer.provide(ProjectionMaintenance.layer),
     Layer.provide(ServerSettings.layerTest()),
     Layer.provide(Layer.succeed(DatabaseStorage.ServerRestart, restart)),
-    Layer.provide(
-      Layer.effectDiscard(
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          yield* sql.unsafe(`PRAGMA auto_vacuum = ${autoVacuum}`);
-          yield* sql`VACUUM`;
-        }),
-      ).pipe(Layer.provideMerge(Sqlite.layerConfig)),
-    ),
+    Layer.provide(Sqlite.layerConfig),
   );
 
 it.effect(
@@ -242,24 +93,21 @@ it.effect(
         );
         const unsupervised = yield* request.pipe(Effect.flip, Effect.provide(reclaimLayer(null)));
         assert.equal(unsupervised._tag, "DatabaseReclaimError");
-        for (const autoVacuum of ["FULL", "INCREMENTAL"] as const) {
-          const refused = yield* request.pipe(
-            Effect.flip,
-            Effect.provide(reclaimLayer(restart, autoVacuum)),
-          );
-          assert.include(refused.reason, "shrinks on its own");
-        }
+
         yield* fs.writeFileString(failure, "an earlier failure");
         return yield* Effect.gen(function* () {
           const storage = yield* DatabaseStorage.DatabaseStorage;
-          const shownFailure = storage.status.pipe(
+          const shownStatus = storage.status.pipe(
             Stream.filter((status) => status !== null),
             Stream.runHead,
-            Effect.map((status) => Option.getOrThrow(status)?.reclaimFailure),
+            Effect.map((status) => Option.getOrThrow(status)),
           );
-          assert.equal(yield* shownFailure, "an earlier failure");
+          const initial = yield* shownStatus;
+          assert.equal(initial?.reclaimFailure, "an earlier failure");
+          assert.isTrue(initial?.incrementalVacuumEnabled);
+          assert.isTrue(initial?.canReclaim);
           yield* storage.requestReclaim;
-          assert.isUndefined(yield* shownFailure);
+          assert.isUndefined((yield* shownStatus)?.reclaimFailure);
           yield* Deferred.succeed(replied, undefined);
           return yield* Effect.never;
         }).pipe(Effect.provide(reclaimLayer(restart)));

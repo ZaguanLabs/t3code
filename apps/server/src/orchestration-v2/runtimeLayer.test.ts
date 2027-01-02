@@ -3051,135 +3051,100 @@ it.layer(layerLegacyImportTest)("OrchestrationV2 legacy import", (it) => {
       const projectId = ProjectId.make("runtime-layer-legacy-project");
 
       yield* sql`
-        INSERT INTO projection_projects (
-          project_id,
-          title,
-          workspace_root,
-          default_model_selection_json,
-          scripts_json,
-          created_at,
-          updated_at,
-          deleted_at
-        ) VALUES (
-          ${projectId},
-          'Legacy project',
-          '/tmp/runtime-layer-legacy-project',
-          '{"instanceId":"codex","model":"gpt-5.4"}',
-          '[]',
-          '2026-01-01T00:00:00.000Z',
-          '2026-01-04T00:00:00.000Z',
-          NULL
-        )
+        PUT projection_projects {
+          project_id: ${projectId},
+          title: 'Legacy project',
+          workspace_root: '/tmp/runtime-layer-legacy-project',
+          default_model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+          scripts_json: '[]',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-04T00:00:00.000Z',
+          deleted_at: NULL
+        }
       `;
       yield* sql`
-        INSERT INTO projection_threads (
-          thread_id,
-          project_id,
-          title,
-          model_selection_json,
-          runtime_mode,
-          interaction_mode,
-          branch,
-          worktree_path,
-          latest_turn_id,
-          created_at,
-          updated_at,
-          archived_at,
-          settled_override,
-          settled_at,
-          deleted_at
-        ) VALUES
-          (
-            ${metadataThreadId},
-            ${projectId},
-            'Legacy metadata title',
-            '{"instanceId":"codex","model":"gpt-5.4"}',
-            'full-access',
-            'default',
-            'main',
-            '/tmp/runtime-layer-legacy-project',
-            NULL,
-            '2026-01-01T00:00:00.000Z',
-            '2026-01-04T00:00:00.000Z',
-            NULL,
-            NULL,
-            NULL,
-            NULL
-          ),
-          (
-            ${failureThreadId},
-            ${projectId},
-            'Legacy failure title',
-            '{"instanceId":"codex","model":"gpt-5.4"}',
-            'full-access',
-            'default',
-            'main',
-            '/tmp/runtime-layer-legacy-project',
-            NULL,
-            '2026-01-01T00:00:00.000Z',
-            '2026-01-04T00:00:00.000Z',
-            NULL,
-            NULL,
-            NULL,
-            NULL
-          )
+        PUT projection_threads
+          {
+            thread_id: ${metadataThreadId},
+            project_id: ${projectId},
+            title: 'Legacy metadata title',
+            model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+            runtime_mode: 'full-access',
+            interaction_mode: 'default',
+            branch: 'main',
+            worktree_path: '/tmp/runtime-layer-legacy-project',
+            latest_turn_id: NULL,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-04T00:00:00.000Z',
+            archived_at: NULL,
+            settled_override: NULL,
+            settled_at: NULL,
+            deleted_at: NULL
+          },
+          {
+            thread_id: ${failureThreadId},
+            project_id: ${projectId},
+            title: 'Legacy failure title',
+            model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+            runtime_mode: 'full-access',
+            interaction_mode: 'default',
+            branch: 'main',
+            worktree_path: '/tmp/runtime-layer-legacy-project',
+            latest_turn_id: NULL,
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-04T00:00:00.000Z',
+            archived_at: NULL,
+            settled_override: NULL,
+            settled_at: NULL,
+            deleted_at: NULL
+          }
       `;
       yield* sql`
-        INSERT INTO projection_thread_messages (
-          message_id,
-          thread_id,
-          turn_id,
-          role,
-          text,
-          attachments_json,
-          is_streaming,
-          created_at,
-          updated_at
-        ) VALUES
-          (
-            'message:runtime-layer-legacy:1',
-            ${metadataThreadId},
-            NULL,
-            'user',
-            'First imported question',
-            '[]',
-            0,
-            '2026-01-01T01:00:00.000Z',
-            '2026-01-01T01:00:00.000Z'
-          ),
-          (
-            'message:runtime-layer-legacy:2',
-            ${metadataThreadId},
-            NULL,
-            'assistant',
-            'First imported answer',
-            '[]',
-            0,
-            '2026-01-02T01:00:00.000Z',
-            '2026-01-02T01:00:00.000Z'
-          ),
-          (
-            'message:runtime-layer-legacy:3',
-            ${metadataThreadId},
-            NULL,
-            'user',
-            'Latest imported question',
-            '[]',
-            0,
-            '2026-01-03T01:00:00.000Z',
-            '2026-01-03T01:00:00.000Z'
-          ),
-          (
-            'message:runtime-layer-legacy:failure',
-            ${failureThreadId},
-            NULL,
-            'user',
-            'Imported context must load before archive',
-            '[]',
-            0,
-            '2026-01-03T01:00:00.000Z',
-            '2026-01-03T01:00:00.000Z'
-          )
+        PUT projection_thread_messages
+          {
+            message_id: 'message:runtime-layer-legacy:1',
+            thread_id: ${metadataThreadId},
+            turn_id: NULL,
+            role: 'user',
+            text: 'First imported question',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-01T01:00:00.000Z',
+            updated_at: '2026-01-01T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:runtime-layer-legacy:2',
+            thread_id: ${metadataThreadId},
+            turn_id: NULL,
+            role: 'assistant',
+            text: 'First imported answer',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-02T01:00:00.000Z',
+            updated_at: '2026-01-02T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:runtime-layer-legacy:3',
+            thread_id: ${metadataThreadId},
+            turn_id: NULL,
+            role: 'user',
+            text: 'Latest imported question',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-03T01:00:00.000Z',
+            updated_at: '2026-01-03T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:runtime-layer-legacy:failure',
+            thread_id: ${failureThreadId},
+            turn_id: NULL,
+            role: 'user',
+            text: 'Imported context must load before archive',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-03T01:00:00.000Z',
+            updated_at: '2026-01-03T01:00:00.000Z'
+          }
       `;
 
       yield* importer.reconcileShells;
@@ -4967,6 +4932,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         } else {
           yield* updateQuestion("pending");
           yield* parent.end("work", status);
+          // The run-update listener places failure holds after the terminal event commits.
+          yield* eventSink.stream({ threadId, afterSequence: 0, eventType: "run.updated" }).pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "run.updated" &&
+                stored.event.payload.userMessageId ===
+                  `message:delegated-task-question:${threadId}:${requestId}` &&
+                stored.event.payload.queueHeld === true,
+            ),
+            Stream.runHead,
+          );
         }
         assert.equal(yield* wakeStatus, "queued");
         if (!compacting)
@@ -6185,18 +6161,46 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
       });
       // Earlier history the reply never needs, unreadable so that reading it fails the step.
       const at = DateTime.formatIso(now);
-      yield* sql`INSERT INTO orchestration_v2_projection_messages
-        (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
-        VALUES ('obsolete-reply', ${threadId}, ${earlier}, NULL, 'assistant', 0, ${at}, ${at}, '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
-        (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          type, status, ordinal, updated_at, payload_json)
-        VALUES ('obsolete-item', ${threadId}, ${earlier}, NULL, NULL, NULL,
-          'assistant_message', 'completed', 101, ${at}, '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
-        (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, payload_json)
-        VALUES ('obsolete-turn', ${threadId}, ${providerThreadId}, 'obsolete-node', ${`${earlier}:attempt`}, 3,
-          'completed', '{"obsolete":true}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_messages {
+          message_id: 'obsolete-reply',
+          thread_id: ${threadId},
+          run_id: ${earlier},
+          node_id: NULL,
+          role: 'assistant',
+          streaming: 0,
+          created_at: ${at},
+          updated_at: ${at},
+          payload_json: '{"obsolete":true}'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: 'obsolete-item',
+          thread_id: ${threadId},
+          run_id: ${earlier},
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          type: 'assistant_message',
+          status: 'completed',
+          ordinal: 101,
+          updated_at: ${at},
+          payload_json: '{"obsolete":true}'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_provider_turns {
+          provider_turn_id: 'obsolete-turn',
+          thread_id: ${threadId},
+          provider_thread_id: ${providerThreadId},
+          node_id: 'obsolete-node',
+          run_attempt_id: ${`${earlier}:attempt`},
+          ordinal: 3,
+          status: 'completed',
+          payload_json: '{"obsolete":true}'
+        }
+      `;
 
       const result = yield* Effect.gen(function* () {
         const agents = yield* WorkflowAgents;
@@ -7269,8 +7273,9 @@ it.layer(Layer.fresh(layerSharedApplicationDataPlaneTest))("PR link events", (it
         },
       });
       const rows = yield* sql<{ event_type: string; payload_json: string }>`
-        SELECT event_type, payload_json FROM orchestration_events
+        GET orchestration_events
         WHERE command_id = ${"compact-pr-sync"}
+        SELECT event_type, payload_json
       `;
       assert.equal(rows.length, 1);
       assert.equal(rows[0]?.event_type, "thread.pull-request-link-updated");
@@ -7501,9 +7506,9 @@ it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (
         readonly aggregate_kind: string;
         readonly aggregate_id: string;
       }>`
-        SELECT aggregate_kind, aggregate_id
-        FROM orchestration_command_receipts
+        GET orchestration_command_receipts SCAN
         ORDER BY result_sequence ASC
+        SELECT aggregate_kind, aggregate_id
       `;
       assert.deepEqual(retainedReceipts, [
         { aggregate_kind: "project", aggregate_id: projectId },
@@ -7511,9 +7516,10 @@ it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (
       ]);
 
       const retiredWrites = yield* sql<{ readonly count: number }>`
+        GET json_each('[null]')
         SELECT
-          (SELECT COUNT(*) FROM orchestration_v2_events) +
-          (SELECT COUNT(*) FROM orchestration_v2_command_receipts) AS count
+          (GET orchestration_v2_events SCAN SELECT COUNT(*)) +
+          (GET orchestration_v2_command_receipts SCAN SELECT COUNT(*)) AS count
       `;
       assert.equal(retiredWrites[0]?.count, 0);
     }),
@@ -7921,9 +7927,9 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       }
       if (scenario === "failed-read") {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE projection_projects SET scripts_json = '{}' WHERE project_id = ${projectId}`;
+        yield* sql`UPDATE projection_projects WHERE project_id = ${projectId} SET scripts_json = '{}'`;
         yield* orchestrator.dispatch(resume!).pipe(Effect.flip);
-        yield* sql`UPDATE projection_projects SET scripts_json = '[]' WHERE project_id = ${projectId}`;
+        yield* sql`UPDATE projection_projects WHERE project_id = ${projectId} SET scripts_json = '[]'`;
       }
       const before = yield* orchestrator.getThreadProjection(threadId);
       yield* orchestrator.dispatch(resume!);

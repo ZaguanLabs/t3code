@@ -26,7 +26,7 @@ import {
   ThreadPullRequestLink,
 } from "@t3tools/contracts/threadPullRequest";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -89,8 +89,8 @@ interface LegacyMessageRow {
 
 type MessageCursor = Pick<LegacyMessageRow, "created_at" | "message_id">;
 type TranscriptRow =
-  | (MessageCursor & { readonly imported: 1 })
-  | (Omit<LegacyMessageRow, "ordinal"> & { readonly imported: 0 });
+  | (MessageCursor & { readonly imported: true | 1 })
+  | (Omit<LegacyMessageRow, "ordinal"> & { readonly imported: false | 0 });
 
 interface LegacyImportRow {
   readonly thread_id: string;
@@ -353,18 +353,7 @@ const make = Effect.gen(function* () {
   // failed batch, and pruning can remove the message event before we mark the import.
   const listMessageBatch = (threadId: ThreadId, after: MessageCursor | undefined) =>
     sql<TranscriptRow>`
-      SELECT
-        message.message_id,
-        message.thread_id,
-        message.role,
-        CASE WHEN item.turn_item_id IS NULL THEN message.text END AS text,
-        CASE WHEN item.turn_item_id IS NULL THEN message.attachments_json END AS attachments_json,
-        CASE WHEN item.turn_item_id IS NULL THEN message.context_json END AS context_json,
-        message.is_streaming,
-        message.created_at,
-        message.updated_at,
-        item.turn_item_id IS NOT NULL AS imported
-      FROM projection_thread_messages AS message
+      GET projection_thread_messages AS message
       LEFT JOIN orchestration_v2_projection_turn_items AS item
         ON item.turn_item_id = ${`${IMPORT_EVENT_PREFIX}:turn-item:`} || message.message_id
        AND item.thread_id = message.thread_id
@@ -377,42 +366,28 @@ const make = Effect.gen(function* () {
         }
       ORDER BY message.created_at, message.message_id
       LIMIT ${TRANSCRIPT_MESSAGE_BATCH_SIZE}
-    `.pipe(NodeSqliteClient.readOnly);
+      SELECT
+        message.message_id,
+        message.thread_id,
+        message.role,
+        CASE WHEN item.turn_item_id IS NULL THEN message.text END AS text,
+        CASE WHEN item.turn_item_id IS NULL THEN message.attachments_json END AS attachments_json,
+        CASE WHEN item.turn_item_id IS NULL THEN message.context_json END AS context_json,
+        message.is_streaming,
+        message.created_at,
+        message.updated_at,
+        item.turn_item_id IS NOT NULL AS imported
+    `.pipe(NodeHpqlClient.readOnly);
 
   const listShellMessages = Effect.fn("LegacyV1ThreadImporter.listShellMessages")(function* (
     threadId: ThreadId,
   ) {
     const latest = yield* sql<LegacyMessageRow>`
-        SELECT
-          message.message_id,
-          message.thread_id,
-          message.role,
-          message.text,
-          message.attachments_json,
-          message.context_json,
-          message.is_streaming,
-          message.created_at,
-          message.updated_at,
-          (
-            SELECT COUNT(*)
-            FROM projection_thread_messages AS earlier
-            WHERE earlier.thread_id = message.thread_id
-              AND earlier.role IN ('user', 'assistant')
-              AND (
-                earlier.created_at < message.created_at
-                OR (
-                  earlier.created_at = message.created_at
-                  AND earlier.message_id <= message.message_id
-                )
-              )
-          ) AS ordinal
-        FROM projection_thread_messages AS message
+        GET projection_thread_messages AS message
         WHERE message.thread_id = ${threadId}
           AND message.role IN ('user', 'assistant')
         ORDER BY message.created_at DESC, message.message_id DESC
         LIMIT 1
-      `.pipe(NodeSqliteClient.readOnly);
-    const latestUser = yield* sql<LegacyMessageRow>`
         SELECT
           message.message_id,
           message.thread_id,
@@ -424,8 +399,7 @@ const make = Effect.gen(function* () {
           message.created_at,
           message.updated_at,
           (
-            SELECT COUNT(*)
-            FROM projection_thread_messages AS earlier
+            GET projection_thread_messages AS earlier
             WHERE earlier.thread_id = message.thread_id
               AND earlier.role IN ('user', 'assistant')
               AND (
@@ -435,13 +409,39 @@ const make = Effect.gen(function* () {
                   AND earlier.message_id <= message.message_id
                 )
               )
+            SELECT COUNT(*)
           ) AS ordinal
-        FROM projection_thread_messages AS message
+      `.pipe(NodeHpqlClient.readOnly);
+    const latestUser = yield* sql<LegacyMessageRow>`
+        GET projection_thread_messages AS message
         WHERE message.thread_id = ${threadId}
           AND message.role = 'user'
         ORDER BY message.created_at DESC, message.message_id DESC
         LIMIT 1
-      `.pipe(NodeSqliteClient.readOnly);
+        SELECT
+          message.message_id,
+          message.thread_id,
+          message.role,
+          message.text,
+          message.attachments_json,
+          message.context_json,
+          message.is_streaming,
+          message.created_at,
+          message.updated_at,
+          (
+            GET projection_thread_messages AS earlier
+            WHERE earlier.thread_id = message.thread_id
+              AND earlier.role IN ('user', 'assistant')
+              AND (
+                earlier.created_at < message.created_at
+                OR (
+                  earlier.created_at = message.created_at
+                  AND earlier.message_id <= message.message_id
+                )
+              )
+            SELECT COUNT(*)
+          ) AS ordinal
+      `.pipe(NodeHpqlClient.readOnly);
     return [latestUser[0], latest[0]].filter(
       (message, index, selected): message is LegacyMessageRow =>
         message !== undefined &&
@@ -452,6 +452,23 @@ const make = Effect.gen(function* () {
   const reconcileShellsBase = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const repairRows = yield* sql<LegacyRepairRow>`
+      -- Read markers in import order to keep V2 lookups near each other. CROSS JOIN
+      -- checks only imported shells and reads V1 metadata only for repairs.
+      GET orchestration_v2_legacy_imports AS legacy_import SCAN
+      CROSS JOIN orchestration_v2_projection_threads AS projection
+        ON projection.thread_id = legacy_import.thread_id
+      CROSS JOIN projection_threads AS thread
+        ON thread.thread_id = legacy_import.thread_id
+      WHERE json_type(projection.payload_json, '$.pinnedAt') IS NULL
+         OR json_type(projection.payload_json, '$.pinOrderKey') IS NULL
+         OR json_type(projection.payload_json, '$.snoozedUntil') IS NULL
+         OR json_type(projection.payload_json, '$.snoozedAt') IS NULL
+         OR json_type(projection.payload_json, '$.unsettledAt') IS NULL
+         OR json_type(projection.payload_json, '$.linkedPullRequest') IS NULL
+         OR json_type(projection.payload_json, '$.pullRequests') IS NULL
+         OR json_type(projection.payload_json, '$.branchPullRequest') IS NULL
+         OR json_type(projection.payload_json, '$.activeOrderKey') IS NULL
+      ORDER BY thread.created_at ASC, thread.thread_id ASC
       SELECT
         thread.thread_id,
         thread.project_id,
@@ -472,31 +489,31 @@ const make = Effect.gen(function* () {
         thread.pinned_at,
         thread.auto_settle_disabled_at,
         thread.pin_order_key,
-        (SELECT json_group_array(json_object('host', pr.host, 'repository', pr.repository, 'number', pr.number, 'url', pr.url, 'source', pr.source, 'linkedAt', pr.linked_at, 'snapshot', json(pr.snapshot_json), 'stack', json(pr.stack_json))) FROM projection_thread_pull_requests pr WHERE pr.thread_id = thread.thread_id) AS pull_requests_json,
+        (
+          GET projection_thread_pull_requests AS pr
+          WHERE pr.thread_id = thread.thread_id
+          SELECT CAST(
+            json_group_array(
+              json_object(
+                'host', pr.host,
+                'repository', pr.repository,
+                'number', pr.number,
+                'url', pr.url,
+                'source', pr.source,
+                'linkedAt', pr.linked_at,
+                'snapshot', json(pr.snapshot_json),
+                'stack', json(pr.stack_json)
+              )
+            ) AS TEXT
+          )
+        ) AS pull_requests_json,
         thread.linked_pull_request_json,
         thread.branch_pull_request_json,
         thread.active_order_key,
         thread.deleted_at,
         projection.payload_json,
         projection.updated_at AS projection_updated_at
-      -- Read markers in import order to keep V2 lookups near each other. CROSS JOIN
-      -- checks only imported shells and reads V1 metadata only for repairs.
-      FROM orchestration_v2_legacy_imports AS legacy_import NOT INDEXED
-      CROSS JOIN orchestration_v2_projection_threads AS projection
-        ON projection.thread_id = legacy_import.thread_id
-      CROSS JOIN projection_threads AS thread
-        ON thread.thread_id = legacy_import.thread_id
-      WHERE json_type(projection.payload_json, '$.pinnedAt') IS NULL
-         OR json_type(projection.payload_json, '$.pinOrderKey') IS NULL
-         OR json_type(projection.payload_json, '$.snoozedUntil') IS NULL
-         OR json_type(projection.payload_json, '$.snoozedAt') IS NULL
-         OR json_type(projection.payload_json, '$.unsettledAt') IS NULL
-         OR json_type(projection.payload_json, '$.linkedPullRequest') IS NULL
-         OR json_type(projection.payload_json, '$.pullRequests') IS NULL
-         OR json_type(projection.payload_json, '$.branchPullRequest') IS NULL
-         OR json_type(projection.payload_json, '$.activeOrderKey') IS NULL
-      ORDER BY thread.created_at ASC, thread.thread_id ASC
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeHpqlClient.readOnly);
     let repairedThreadCount = 0;
     for (const row of repairRows) {
       const decoded = decodeStoredThread(row.payload_json);
@@ -563,6 +580,16 @@ const make = Effect.gen(function* () {
       repairedThreadCount += 1;
     }
     const rows = yield* sql<LegacyThreadRow>`
+      GET projection_threads AS thread SCAN
+      WHERE NOT EXISTS (
+        GET orchestration_events AS event
+        WHERE event.application_event_version = 2
+          AND event.aggregate_kind = 'thread'
+          AND event.stream_id = thread.thread_id
+          AND event.event_type = 'thread.created'
+        SELECT 1
+      )
+      ORDER BY thread.created_at ASC, thread.thread_id ASC
       SELECT
         thread.thread_id,
         thread.project_id,
@@ -583,22 +610,29 @@ const make = Effect.gen(function* () {
         thread.pinned_at,
         thread.auto_settle_disabled_at,
         thread.pin_order_key,
-        (SELECT json_group_array(json_object('host', pr.host, 'repository', pr.repository, 'number', pr.number, 'url', pr.url, 'source', pr.source, 'linkedAt', pr.linked_at, 'snapshot', json(pr.snapshot_json), 'stack', json(pr.stack_json))) FROM projection_thread_pull_requests pr WHERE pr.thread_id = thread.thread_id) AS pull_requests_json,
+        (
+          GET projection_thread_pull_requests AS pr
+          WHERE pr.thread_id = thread.thread_id
+          SELECT CAST(
+            json_group_array(
+              json_object(
+                'host', pr.host,
+                'repository', pr.repository,
+                'number', pr.number,
+                'url', pr.url,
+                'source', pr.source,
+                'linkedAt', pr.linked_at,
+                'snapshot', json(pr.snapshot_json),
+                'stack', json(pr.stack_json)
+              )
+            ) AS TEXT
+          )
+        ) AS pull_requests_json,
         thread.linked_pull_request_json,
         thread.branch_pull_request_json,
         thread.active_order_key,
         thread.deleted_at
-      FROM projection_threads AS thread
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
-        WHERE event.application_event_version = 2
-          AND event.aggregate_kind = 'thread'
-          AND event.stream_id = thread.thread_id
-          AND event.event_type = 'thread.created'
-      )
-      ORDER BY thread.created_at ASC, thread.thread_id ASC
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeHpqlClient.readOnly);
     let importedThreadCount = repairedThreadCount;
     let importedMessageCount = 0;
     for (const row of rows) {
@@ -627,23 +661,15 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* eventSink.write({ events, importedOrdinals: true });
           yield* sql`
-            INSERT INTO orchestration_v2_legacy_imports (
-              thread_id,
-              source_updated_at,
-              shell_imported_at,
-              transcript_imported_at,
-              imported_message_count,
-              last_error
-            )
-            VALUES (
-              ${thread.id},
-              ${row.updated_at},
-              ${DateTime.formatIso(now)},
-              NULL,
-              ${previews.length},
-              NULL
-            )
-            ON CONFLICT(thread_id) DO NOTHING
+            PUT orchestration_v2_legacy_imports {
+              thread_id: ${thread.id},
+              source_updated_at: ${row.updated_at},
+              shell_imported_at: ${DateTime.formatIso(now)},
+              transcript_imported_at: NULL,
+              imported_message_count: ${previews.length},
+              last_error: NULL
+            }
+            ON CONFLICT (thread_id) NOTHING
           `;
         }),
       );
@@ -658,25 +684,25 @@ const make = Effect.gen(function* () {
   );
 
   const pendingThreadCount = sql<{ readonly count: number }>`
-    SELECT COUNT(*) AS count
-    FROM (
-      SELECT thread.thread_id
-      FROM projection_threads AS thread
+    GET (
+      GET projection_threads AS thread SCAN
       WHERE NOT EXISTS (
-        SELECT 1
-        FROM orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
+        GET orchestration_events AS event
         WHERE event.application_event_version = 2
           AND event.aggregate_kind = 'thread'
           AND event.stream_id = thread.thread_id
           AND event.event_type = 'thread.created'
+        SELECT 1
       )
+      SELECT thread.thread_id
       UNION
-      SELECT legacy_import.thread_id
-      FROM orchestration_v2_legacy_imports AS legacy_import
+      GET orchestration_v2_legacy_imports AS legacy_import
       WHERE legacy_import.transcript_imported_at IS NULL
-    )
+      SELECT legacy_import.thread_id
+    ) AS pending
+    SELECT COUNT(*) AS count
   `.pipe(
-    NodeSqliteClient.readOnly,
+    NodeHpqlClient.readOnly,
     Effect.map((rows) => rows[0]?.count ?? 0),
     Effect.mapError(
       (cause) => new LegacyV1ThreadImportError({ operation: "inspect pending", cause }),
@@ -691,11 +717,11 @@ const make = Effect.gen(function* () {
       threadId,
       Effect.gen(function* () {
         const imports = yield* sql<LegacyImportRow>`
-          SELECT thread_id, transcript_imported_at
-          FROM orchestration_v2_legacy_imports
+          GET orchestration_v2_legacy_imports
           WHERE thread_id = ${threadId}
           LIMIT 1
-        `.pipe(NodeSqliteClient.readOnly);
+          SELECT thread_id, transcript_imported_at
+        `.pipe(NodeHpqlClient.readOnly);
         const imported = imports[0];
         if (imported === undefined || imported.transcript_imported_at !== null) {
           confirmedTranscriptThreadIds.add(threadId);
@@ -711,7 +737,9 @@ const make = Effect.gen(function* () {
           const batch: Array<LegacyMessageRow> = [];
           for (const message of messages) {
             messageCount += 1;
-            if (message.imported === 0) batch.push({ ...message, ordinal: messageCount });
+            if (message.imported === false || message.imported === 0) {
+              batch.push({ ...message, ordinal: messageCount });
+            }
           }
           if (batch.length === 0) continue;
           yield* eventSink.write({
@@ -724,11 +752,11 @@ const make = Effect.gen(function* () {
         const now = DateTime.formatIso(yield* DateTime.now);
         yield* sql`
           UPDATE orchestration_v2_legacy_imports
+          WHERE thread_id = ${threadId}
           SET
             transcript_imported_at = ${now},
             imported_message_count = ${messageCount},
             last_error = NULL
-          WHERE thread_id = ${threadId}
         `;
         confirmedTranscriptThreadIds.add(threadId);
         return {
@@ -754,11 +782,11 @@ const make = Effect.gen(function* () {
 
   const importPendingTranscripts = Effect.gen(function* () {
     const rows = yield* sql<LegacyImportRow>`
-      SELECT thread_id, transcript_imported_at
-      FROM orchestration_v2_legacy_imports
+      GET orchestration_v2_legacy_imports
       WHERE transcript_imported_at IS NULL
       ORDER BY shell_imported_at ASC, thread_id ASC
-    `.pipe(NodeSqliteClient.readOnly);
+      SELECT thread_id, transcript_imported_at
+    `.pipe(NodeHpqlClient.readOnly);
     let importedThreadCount = 0;
     let importedMessageCount = 0;
     for (const row of rows) {
@@ -773,8 +801,8 @@ const make = Effect.gen(function* () {
               Effect.andThen(() =>
                 sql`
                     UPDATE orchestration_v2_legacy_imports
-                    SET last_error = 'Transcript hydration failed; retry on next open.'
                     WHERE thread_id = ${row.thread_id}
+                    SET last_error = 'Transcript hydration failed; retry on next open.'
                   `.pipe(
                   Effect.catchCauseIf(
                     (cause) => !Cause.hasInterrupts(cause),

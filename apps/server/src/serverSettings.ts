@@ -33,7 +33,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -334,6 +334,35 @@ const secretProviderConfigGuards = new Map(
   ]),
 );
 
+function ensureHpqlStorageWriteAllowed(
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  settingsPath: string,
+  options: { readonly hpqlActive: boolean; readonly checkAvailable: boolean },
+): Effect.Effect<void, ServerSettingsError> {
+  if (
+    patch.useHpqlStorage === true &&
+    current.useHpqlStorage !== true &&
+    !options.hpqlActive &&
+    options.checkAvailable
+  ) {
+    return Effect.promise(() => NodeHpqlClient.isHpqlEmbeddedAvailable()).pipe(
+      Effect.flatMap((available) =>
+        available
+          ? Effect.void
+          : Effect.fail(
+              new ServerSettingsError({
+                settingsPath,
+                operation: "write-file",
+                cause: new Error("HPQL storage is not available on this server."),
+              }),
+            ),
+      ),
+    );
+  }
+  return Effect.void;
+}
+
 // Rejects a kind this server has not loaded rather than storing a config it cannot check.
 function ensureSecretProviderWritesAllowed(
   patch: ServerSettingsPatch,
@@ -495,7 +524,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     getSettings,
     updateSettings: (patch, guard) =>
       updateTestSettings(
-        (currentSettings) => Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        (currentSettings) =>
+          ensureHpqlStorageWriteAllowed(currentSettings, patch, "test settings", {
+            hpqlActive: false,
+            checkAvailable: false,
+          }).pipe(Effect.as(applyServerSettingsPatch(currentSettings, patch))),
         guard,
       ),
     updateProviderInstance: (mutation, patch = {}) =>
@@ -865,6 +898,7 @@ const unreadableSettings = (
     browserArtifactsAfterDays: null,
     logsAfterDays: null,
   },
+  useHpqlStorage: false,
   requireConnectDeviceApproval: true,
   enablePreviewTunnel: false,
   enableAgentBrowserAccess: false,
@@ -1191,7 +1225,8 @@ function foldLegacyProjectSettings(
 }
 
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const { dbPath, settingsPath } = yield* ServerConfig.ServerConfig;
+  const hpqlActive = dbPath.endsWith(".hpqldb");
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -1377,19 +1412,19 @@ const make = Effect.gen(function* () {
       readonly providerName: string;
       readonly providerInstanceId: string | null;
     }>`
-      SELECT DISTINCT
-        provider_name AS "providerName",
-        provider_instance_id AS "providerInstanceId"
-      FROM projection_thread_sessions
+      GET DISTINCT projection_thread_sessions SCAN
       WHERE provider_name IN ('cursor', 'opencode')
+      SELECT
+        provider_name AS providerName,
+        provider_instance_id AS providerInstanceId
       UNION
-      SELECT DISTINCT
-        provider_name AS "providerName",
-        provider_instance_id AS "providerInstanceId"
-      FROM provider_session_runtime
+      GET DISTINCT provider_session_runtime
       WHERE provider_name IN ('cursor', 'opencode')
+      SELECT
+        provider_name AS providerName,
+        provider_instance_id AS providerInstanceId
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         (cause) =>
           new ServerSettingsError({
@@ -1404,16 +1439,16 @@ const make = Effect.gen(function* () {
       settings.projectSettingsFolded || !settingsFileTrusted
         ? []
         : yield* sql<LegacyProjectSettingsRow>`
-          SELECT
-            project_id AS "projectId",
-            default_model_selection_json AS "defaultModelSelection",
-            default_thread_env_mode AS "defaultThreadEnvMode",
-            auto_pull AS "autoPull",
-            scripts_json AS "scripts"
-          FROM projection_projects
+          GET projection_projects SCAN
           WHERE deleted_at IS NULL
+          SELECT
+            project_id AS projectId,
+            default_model_selection_json AS defaultModelSelection,
+            default_thread_env_mode AS defaultThreadEnvMode,
+            auto_pull AS autoPull,
+            scripts_json AS scripts
         `.pipe(
-            NodeSqliteClient.readOnly,
+            NodeHpqlClient.readOnly,
             Effect.mapError(
               (cause) =>
                 new ServerSettingsError({
@@ -2054,6 +2089,12 @@ const make = Effect.gen(function* () {
         patch,
         (current) =>
           ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
+            Effect.andThen(
+              ensureHpqlStorageWriteAllowed(current, patch, settingsPath, {
+                hpqlActive,
+                checkAvailable: true,
+              }),
+            ),
             Effect.as(applyServerSettingsPatch(current, patch)),
           ),
         guard,

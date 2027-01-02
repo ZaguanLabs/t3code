@@ -1,4 +1,18 @@
-import { backgroundCompactionDescription } from "@t3tools/client-runtime/contract-labels";
+import {
+  backgroundCompactionDescription,
+  hpqlStorageActiveNote,
+  hpqlStorageConfirmAction,
+  hpqlStorageConfirmMessage,
+  hpqlStorageConfirmTitle,
+  hpqlStorageDescription,
+  hpqlStorageDisableConfirmAction,
+  hpqlStorageDisableConfirmMessage,
+  hpqlStorageDisableConfirmTitle,
+  hpqlStoragePendingDisableNote,
+  hpqlStoragePendingEnableNote,
+  hpqlStorageTitle,
+  resolveHpqlStorageState,
+} from "@t3tools/client-runtime/contract-labels";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
@@ -19,6 +33,7 @@ import { GroupedSection } from "../../ui/Grouped.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { confirmAlert } from "../../ui/uikit.ts";
 import { Note, SettingsPage, ToggleRow } from "./controls.tsx";
 import { saveEnvironmentSetting } from "./settingsWrites.ts";
 
@@ -61,6 +76,9 @@ export function LabsScreen() {
   const oldToolCalls = environments.filter(
     (entry) => entry.config.environment.capabilities.deleteOldToolCalls === true,
   );
+  const hpqlStorage = environments.filter(
+    (entry) => entry.config.environment.capabilities.hpqlStorage === true,
+  );
   return (
     <SettingsPage>
       {preferencesLoaded && !noticeDismissed ? <LabsNotice key="labs-notice" /> : null}
@@ -91,6 +109,17 @@ export function LabsScreen() {
               environment={entry}
               setting="deleteOldToolCalls"
             />
+          ))}
+        </GroupedSection>
+      )}
+      {hpqlStorage.length === 0 ? null : (
+        <GroupedSection
+          key="hpql-storage"
+          title={m(msg`Beta: ${{ feature: m(hpqlStorageTitle) }}`)}
+          footer={m(hpqlStorageDescription)}
+        >
+          {hpqlStorage.map((entry) => (
+            <HpqlStorageRow key={entry.environmentId} environment={entry} />
           ))}
         </GroupedSection>
       )}
@@ -210,6 +239,70 @@ function MachineBetaRow(props: {
           { [setting]: value },
         )
       }
+    />
+  );
+}
+
+function HpqlStorageRow(props: { readonly environment: LabsEnvironment }) {
+  const { environment } = props;
+  const m = useMessages();
+  const writable = useEnvironmentScope(environment.environmentId, AuthSettingsWriteScope);
+  const policy = environment.config.managedPolicy;
+  const managed = isManagedSettingPath(policy, "useHpqlStorage");
+  const state = resolveHpqlStorageState({
+    capabilities: environment.config.environment.capabilities,
+    settings: environment.config.settings,
+  });
+  const description = managed
+    ? m(msg`Managed by ${{ organization: policy?.organization }}.`)
+    : state.pendingDisable
+      ? m(hpqlStoragePendingDisableNote)
+      : state.pendingEnable
+        ? m(hpqlStoragePendingEnableNote)
+        : state.active
+          ? m(hpqlStorageActiveNote)
+          : undefined;
+  return (
+    <ToggleRow
+      title={environment.label}
+      {...(description === undefined ? {} : { description })}
+      value={state.enabled}
+      disabled={managed || !writable}
+      onChange={(value) => {
+        const save = (useHpqlStorage: boolean) =>
+          void saveEnvironmentSetting(
+            { ...environment, settings: environment.config.settings },
+            { useHpqlStorage },
+          );
+        if (value) {
+          if (state.active) {
+            save(true);
+            return;
+          }
+          void confirmAlert({
+            title: m(hpqlStorageConfirmTitle),
+            message: m(hpqlStorageConfirmMessage),
+            confirmTitle: m(hpqlStorageConfirmAction),
+          }).then((confirmed) => {
+            if (!confirmed) return;
+            save(true);
+          });
+          return;
+        }
+        if (!state.active) {
+          save(false);
+          return;
+        }
+        void confirmAlert({
+          title: m(hpqlStorageDisableConfirmTitle),
+          message: m(hpqlStorageDisableConfirmMessage),
+          confirmTitle: m(hpqlStorageDisableConfirmAction),
+          destructive: true,
+        }).then((confirmed) => {
+          if (!confirmed) return;
+          save(false);
+        });
+      }}
     />
   );
 }

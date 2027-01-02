@@ -4,7 +4,7 @@ import {
   WrappedReadError,
 } from "@t3tools/contracts/wrapped";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
-import { readOnly } from "@t3tools/shared/nodeSqliteClient";
+import { readOnly } from "@t3tools/shared/nodeHpqlClient";
 import { COMPARED_FROM, WRAPPED_FROM, WRAPPED_UNTIL } from "@t3tools/shared/wrappedEveryone";
 import { QUARTER_HOUR_MS, wrappedFamilyOf } from "@t3tools/shared/wrappedReport";
 import * as Clock from "effect/Clock";
@@ -64,7 +64,7 @@ interface TurnAndSpendRow {
   readonly driver: string | null;
   /** The provider of this turn. A thread can switch, and keeps only its first as the default. */
   readonly ranBy: string | null;
-  readonly localCommand: number | null;
+  readonly localCommand: boolean | number | null;
   readonly inputTokens: number | null;
   readonly cachedInputTokens: number | null;
   readonly cacheCreationTokens: number | null;
@@ -80,18 +80,7 @@ const make = Effect.gen(function* () {
   // Threads from before runs were stored have none. Their model is the last one the thread used.
   // Omit ORDER BY here: buildWrappedReport sorts prompts by sentAt, avoiding a SQLite temp B-tree.
   const readPrompts = sql<PromptRow>`
-    SELECT
-      message.message_id AS "messageId",
-      message.thread_id AS "threadId",
-      message.created_at AS "sentAt",
-      json_extract(message.payload_json, '$.creationSource') AS "source",
-      -- Past the 255 bytes a file name can have, so a path always shows its second slash.
-      substr(ltrim(json_extract(message.payload_json, '$.text')), 1, 300) AS "opening",
-      run.run_id AS "runId",
-      COALESCE(run.provider, thread.default_provider) AS "driver",
-      json_extract(COALESCE(run.payload_json, thread.payload_json), '$.modelSelection.model')
-        AS "model"
-    FROM orchestration_v2_projection_messages AS message
+    GET orchestration_v2_projection_messages AS message
     JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = message.thread_id
     LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = message.run_id
     WHERE message.role = 'user'
@@ -105,57 +94,68 @@ const make = Effect.gen(function* () {
         run.run_id IS NULL
         AND (message.thread_id LIKE 'import:%' OR message.thread_id LIKE 'thread:import:%')
       )
+    SELECT
+      message.message_id AS messageId,
+      message.thread_id AS threadId,
+      message.created_at AS sentAt,
+      json_extract(message.payload_json, '$.creationSource') AS source,
+      -- Past the 255 bytes a file name can have, so a path always shows its second slash.
+      substr(ltrim(json_extract(message.payload_json, '$.text')), 1, 300) AS opening,
+      run.run_id AS runId,
+      COALESCE(run.provider, thread.default_provider) AS driver,
+      json_extract(COALESCE(run.payload_json, thread.payload_json), '$.modelSelection.model')
+        AS model
   `;
 
   const readSettledThreads = sql<{ readonly threadId: string; readonly settledAt: string }>`
-    SELECT thread_id AS "threadId", json_extract(payload_json, '$.settledAt') AS "settledAt"
-    FROM orchestration_v2_projection_threads
+    GET orchestration_v2_projection_threads SCAN
     WHERE json_extract(payload_json, '$.settledAt') >= ${WRAPPED_FROM}
       AND json_extract(payload_json, '$.settledAt') < ${WRAPPED_UNTIL}
+    SELECT thread_id AS threadId, json_extract(payload_json, '$.settledAt') AS settledAt
   `;
 
   // Single pass over provider turns for both concurrency/away spans and full-year API-value spend.
   // Joining threads with deleted_at IS NULL is far faster than a NOT IN subquery on large DBs.
   const readTurnsAndSpend = sql<TurnAndSpendRow>`
-    SELECT
-      turn.thread_id AS "threadId",
-      turn.started_at AS "startedAt",
-      turn.completed_at AS "endedAt",
-      json_extract(turn.payload_json, '$.turnTokenUsage.usageStatus') AS "usageStatus",
-      COALESCE(
-        json_extract(turn.payload_json, '$.turnTokenUsage.models[0]'),
-        json_extract(turn.payload_json, '$.model'),
-        json_extract(thread.payload_json, '$.modelSelection.model')
-      ) AS "model",
-      thread.default_provider AS "driver",
-      COALESCE(ran.driver, ran.provider, thread.default_provider) AS "ranBy",
-      json_extract(turn.payload_json, '$.turnTokenUsage.localCommand') AS "localCommand",
-      json_extract(turn.payload_json, '$.turnTokenUsage.inputTokens') AS "inputTokens",
-      json_extract(turn.payload_json, '$.turnTokenUsage.cachedInputTokens') AS "cachedInputTokens",
-      json_extract(turn.payload_json, '$.turnTokenUsage.cacheCreationTokens') AS "cacheCreationTokens",
-      json_extract(turn.payload_json, '$.turnTokenUsage.outputTokens') AS "outputTokens"
-    FROM orchestration_v2_projection_provider_turns AS turn
+    GET orchestration_v2_projection_provider_turns AS turn SCAN
     JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = turn.thread_id
     LEFT JOIN orchestration_v2_projection_provider_threads AS ran
       ON ran.provider_thread_id = turn.provider_thread_id
     WHERE thread.deleted_at IS NULL
       AND turn.completed_at >= ${WRAPPED_FROM}
       AND turn.completed_at < ${WRAPPED_UNTIL}
+    SELECT
+      turn.thread_id AS threadId,
+      turn.started_at AS startedAt,
+      turn.completed_at AS endedAt,
+      json_extract(turn.payload_json, '$.turnTokenUsage.usageStatus') AS usageStatus,
+      COALESCE(
+        json_extract(turn.payload_json, '$.turnTokenUsage.models[0]'),
+        json_extract(turn.payload_json, '$.model'),
+        json_extract(thread.payload_json, '$.modelSelection.model')
+      ) AS model,
+      thread.default_provider AS driver,
+      COALESCE(ran.driver, ran.provider, thread.default_provider) AS ranBy,
+      json_extract(turn.payload_json, '$.turnTokenUsage.localCommand') AS localCommand,
+      json_extract(turn.payload_json, '$.turnTokenUsage.inputTokens') AS inputTokens,
+      json_extract(turn.payload_json, '$.turnTokenUsage.cachedInputTokens') AS cachedInputTokens,
+      json_extract(turn.payload_json, '$.turnTokenUsage.cacheCreationTokens') AS cacheCreationTokens,
+      json_extract(turn.payload_json, '$.turnTokenUsage.outputTokens') AS outputTokens
   `;
 
   const readTasks = sql<TaskRow>`
-    SELECT
-      task.thread_id AS "threadId",
-      task.completed_at AS "endedAt",
-      run.provider AS "fromDriver",
-      json_extract(run.payload_json, '$.modelSelection.model') AS "fromModel",
-      task.driver AS "toDriver",
-      json_extract(task.payload_json, '$.model') AS "toModel"
-    FROM orchestration_v2_projection_subagents AS task
+    GET orchestration_v2_projection_subagents AS task SCAN
     LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = task.run_id
     WHERE task.origin = 'app_owned'
       AND task.completed_at >= ${WRAPPED_FROM}
       AND task.completed_at < ${WRAPPED_UNTIL}
+    SELECT
+      task.thread_id AS threadId,
+      task.completed_at AS endedAt,
+      run.provider AS fromDriver,
+      json_extract(run.payload_json, '$.modelSelection.model') AS fromModel,
+      task.driver AS toDriver,
+      json_extract(task.payload_json, '$.model') AS toModel
   `;
 
   let cached: {
@@ -232,7 +232,7 @@ const make = Effect.gen(function* () {
         turns.push([thread(row.threadId), Date.parse(row.startedAt), endedAt]);
       }
       if (rateTable === null || row.usageStatus !== "complete") continue;
-      if (row.localCommand === 1 || row.model === null) continue;
+      if (row.localCommand === 1 || row.localCommand === true || row.model === null) continue;
       const inputTokens = row.inputTokens ?? 0;
       const outputTokens = row.outputTokens ?? 0;
       if (inputTokens <= 0 && outputTokens <= 0) continue;

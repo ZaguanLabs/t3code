@@ -9,6 +9,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts/desktopBootstrap";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -135,7 +136,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-disk-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "statev2.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
       let backupPath = path.join(root, "runtime", "db-backup", "disk-update");
       const pending = {
         id: "disk-update",
@@ -576,7 +577,7 @@ process.exit(0);
             id: "u",
             fromVersion: "1.0.0",
             targetVersion: "1.1.0",
-            dbPath: "/tmp/state.sqlite",
+            dbPath: "/tmp/statev2.hpqldb",
             status: "pending",
           },
         }),
@@ -755,11 +756,10 @@ process.exit(0);
         const statePath = path.join(root, "runtime", "service-state.json");
         const backupDir = path.join(root, "runtime", "db-backup", "update-1");
         const ownerPath = path.join(root, "userdata", "server-owner.sqlite");
-        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const databasePath = path.join(root, "userdata", "statev2.hpqldb");
         const startsPath = path.join(root, "starts.log");
         yield* fs.makeDirectory(path.dirname(ownerPath), { recursive: true });
         yield* fs.writeFileString(databasePath, "before update");
-        yield* fs.writeFileString(`${databasePath}-wal`, "old WAL");
         for (const version of ["1.0.0", "1.1.0"]) {
           yield* writeFakeRuntime(
             fs,
@@ -811,7 +811,7 @@ process.exit(0);
                 if (message === "active") active.resolve();
               });
             },
-            // Interrupt recursive cleanup after it has removed only the main database.
+            // Interrupt recursive cleanup before it removes the staging directory.
             removeBackupStaging: async (stagingDir) => {
               if (interruptCleanup) {
                 const main = path.join(stagingDir, "database");
@@ -829,10 +829,9 @@ process.exit(0);
         interruptCleanup = false;
         const idle = yield* Effect.promise(() => readServiceState(statePath));
         const backupPublished = yield* fs.exists(backupDir);
-        const stagedWal = yield* fs.exists(path.join(`${backupDir}.staging`, "database-wal"));
+        const stagedExists = yield* fs.exists(`${backupDir}.staging`);
 
         yield* fs.writeFileString(databasePath, "written by the other owner");
-        yield* fs.remove(`${databasePath}-wal`);
         otherOwner.close();
         yield* Effect.promise(() => active.promise);
         yield* Effect.promise(() => launcher.stop("SIGTERM"));
@@ -840,14 +839,13 @@ process.exit(0);
 
         const state = yield* Effect.promise(() => readServiceState(statePath));
         assert.isFalse(backupPublished);
-        assert.isTrue(stagedWal);
+        assert.isTrue(stagedExists);
         assert.strictEqual(idle.activeVersion, "1.0.0");
         assert.strictEqual(idle.update?.status, "pending");
         assert.strictEqual(state.activeVersion, "1.0.0");
         assert.strictEqual(state.update?.status, "rolled-back");
         assert.strictEqual(yield* fs.readFileString(startsPath), "1.1.0\n1.0.0\n");
         assert.strictEqual(yield* fs.readFileString(databasePath), "written by the other owner");
-        assert.isFalse(yield* fs.exists(`${databasePath}-wal`));
       }),
   );
 
@@ -861,7 +859,7 @@ process.exit(0);
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service 100% & <test>-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
       const activatedPath = path.join(root, "activated");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "before trial");
@@ -1056,7 +1054,7 @@ if (context.update?.status === "pending") {
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-migrating-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "statev2.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "before trial");
       const childSource = `
@@ -1151,7 +1149,7 @@ setInterval(() => {}, 1_000);
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-rollback-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
       const observationsPath = path.join(root, "environment-observations.jsonl");
       const envPath = path.join(root, SERVICE_ENV_FILE);
       yield* fs.writeFileString(envPath, "T3CODE_TEST_SERVICE_TOKEN=initial\n");
@@ -1240,15 +1238,12 @@ if (context.update?.status === "pending") {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-incomplete-restore-" });
-      const dbPath = path.join(root, "statev2.sqlite");
+      const dbPath = path.join(root, "statev2.hpqldb");
       const backup = path.join(root, "runtime", "db-backup", "update-1");
       const statePath = path.join(root, "runtime", "service-state.json");
       yield* fs.makeDirectory(backup, { recursive: true });
       yield* fs.writeFileString(path.join(backup, ".restore-pending"), "");
-      yield* fs.writeFileString(path.join(backup, "database-wal"), "backup WAL");
       yield* fs.writeFileString(dbPath, "live database");
-      yield* fs.writeFileString(`${dbPath}-wal`, "live WAL");
-      yield* fs.writeFileString(`${dbPath}-shm`, "live SHM");
       yield* Effect.promise(() =>
         writeServiceState(statePath, {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -1266,8 +1261,6 @@ if (context.update?.status === "pending") {
       const state = yield* Effect.promise(() => readServiceState(statePath));
       yield* Effect.promise(() => expect(new Launcher(root, state).run()).rejects.toThrow(backup));
       assert.equal(yield* fs.readFileString(dbPath), "live database");
-      assert.equal(yield* fs.readFileString(`${dbPath}-wal`), "live WAL");
-      assert.equal(yield* fs.readFileString(`${dbPath}-shm`), "live SHM");
       assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), state);
     }),
   );
@@ -1280,10 +1273,10 @@ if (context.update?.status === "pending") {
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-db-" });
         const statePath = path.join(root, "runtime", "service-state.json");
-        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const databasePath = path.join(root, "userdata", "statev2.hpqldb");
         const databaseFile =
-          kind === "file" ? databasePath : path.join(root, "data", "original.sqlite");
-        const linkTarget = kind === "dangling symlink" ? "../original.sqlite" : databaseFile;
+          kind === "file" ? databasePath : path.join(root, "data", "original.hpqldb");
+        const linkTarget = kind === "dangling symlink" ? "../original.hpqldb" : databaseFile;
         const original = "database before migration";
         yield* fs.makeDirectory(path.dirname(databaseFile), { recursive: true });
         if (kind === "dangling symlink") {
@@ -1300,8 +1293,6 @@ import { realpathSync, unlinkSync, writeFileSync } from "node:fs";
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 if (context.update?.status === "pending") {
   writeFileSync(context.update.dbPath, "database after migration");
-  writeFileSync(context.update.dbPath + "-wal", "trial wal");
-  writeFileSync(context.update.dbPath + "-shm", "trial shm");
   ${kind === "dangling symlink" ? "unlinkSync(realpathSync(context.update.dbPath));" : ""}
   process.exit(1);
 } else if (context.update === undefined) {
@@ -1342,9 +1333,7 @@ if (context.update?.status === "pending") {
         assert.equal(state.update?.status, "rolled-back");
         assert.equal(yield* fs.readFileString(databaseFile), original);
         if (kind !== "file") assert.equal(yield* fs.readLink(databasePath), linkTarget);
-        assert.isFalse(yield* fs.exists(path.join(root, "original.sqlite")));
-        assert.isFalse(yield* fs.exists(`${databasePath}-wal`));
-        assert.isFalse(yield* fs.exists(`${databasePath}-shm`));
+        assert.isFalse(yield* fs.exists(path.join(root, "original.hpqldb")));
         const updateId = state.update?.id;
         assert.isDefined(updateId);
         const snapshot = path.join(
@@ -1371,90 +1360,86 @@ if (context.update?.status === "pending") {
   );
 
   it.effect.each([
-    "wal",
-    "delete",
-    "wal-crash",
-    "wal-bad-copy",
-    "wal-bad-header",
-    "wal-bystander",
-    "wal-idle-connection",
-    "wal-shrunk",
-  ] as const)("backs up a %s database and restores its final state", (scenario) =>
+    "idle",
+    "active-writes",
+    "crash",
+    "bad-copy",
+    "bad-header",
+    "bystander",
+  ] as const)("backs up an HPQL %s database and restores its final state", (scenario) =>
     Effect.gen(function* () {
-      // macOS `cp -c` replaces the file, so a connection that predates the restore cannot write.
-      if (scenario === "wal-idle-connection" && (yield* HostProcess.Platform) === "darwin") return;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const journalMode = scenario === "delete" ? "delete" : "wal";
-      const crash = scenario === "wal-crash";
+      const crash = scenario === "crash";
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-online-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
+      const actualDatabasePath = path.join(root, "userdata", "actual.hpqldb");
       const observationsPath = path.join(root, "observations.json");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
-      // SQLite keeps -wal beside the symlink's target, so the backup must restore it there.
-      yield* fs.symlink("actual.sqlite", databasePath);
-      const seed = new NodeSqlite.DatabaseSync(databasePath);
-      seed.exec(`
-        PRAGMA auto_vacuum = INCREMENTAL;
-        PRAGMA journal_mode = ${journalMode};
-        CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
-        INSERT INTO orchestration_events (payload) SELECT 'before the update ' || i FROM n;
-      `);
+      const hpql = yield* Effect.promise(() => NodeHpqlClient.loadHpqlEmbeddedModule());
+      const seed = hpql.Database.open(actualDatabasePath, {
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
+      seed.executeBatch(
+        "TABLE orchestration_events { sequence i64 PRIMARY KEY AUTO_INCREMENT, payload str };",
+      );
+      const insertSeed = seed.prepare("PUT orchestration_events { payload: $1 };");
+      seed.transaction?.((tx) => {
+        for (let i = 1; i <= 200; i += 1) {
+          tx.executePrepared(insertSeed, [`before the update ${i}`]);
+        }
+      });
+      seed.checkpoint();
       seed.close();
+      // Symlink statev2.hpqldb -> actual.hpqldb so the launcher proves symlink resolution.
+      yield* fs.symlink("actual.hpqldb", databasePath);
 
       const encoded = JSON.stringify({
         root,
         databasePath,
         observationsPath,
-        journalMode,
         crash,
-        damageCopy: scenario === "wal-bad-copy",
-        damageHeader: scenario === "wal-bad-header",
-        shrink: scenario === "wal-shrunk",
-        bystander:
-          scenario === "wal-bystander"
-            ? "reader"
-            : scenario === "wal-idle-connection"
-              ? "idle"
-              : null,
+        activeWrites: scenario === "active-writes",
+        damageCopy: scenario === "bad-copy",
+        damageHeader: scenario === "bad-header",
+        bystander: scenario === "bystander",
       });
       const childSource = `
 import { execFileSync, spawn } from "node:child_process";
-import { readdirSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+const configured = process.env.HPQL_EMBEDDED_MODULE ?? "@hpql/embedded";
+const hpql = await import(configured.startsWith("/") || configured.startsWith(".") ? pathToFileURL(configured).href : configured);
 const paths = ${encoded};
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 if (context.update?.status === "pending") {
   writeFileSync(paths.observationsPath + ".trial", JSON.stringify(
     readdirSync(paths.root + "/runtime/db-backup/" + context.update.id).sort(),
   ));
-  const trial = new DatabaseSync(context.update.dbPath);
-  trial.exec("PRAGMA journal_mode = " + paths.journalMode + "; INSERT INTO orchestration_events (payload) VALUES ('trial');");
+  const trial = hpql.Database.open(realpathSync(context.update.dbPath), { encryption: { mode: "none" }, strictIndexes: true });
+  trial.execute("PUT orchestration_events { payload: 'trial' };");
+  trial.checkpoint();
   trial.close();
   process.exit(1);
 } else if (context.update === undefined) {
   if (paths.bystander) {
-    // A CLI command or sqlite3 session that opened the database before the update. The reader
-    // closes after the rollback, which used to checkpoint into and delete the restored files.
-    // The idle one first uses its connection after the rollback and must see the restored file.
-    // Named pipes: each side blocks until the other writes, with no polling.
     execFileSync("mkfifo", [paths.root + "/close-bystander", paths.root + "/bystander-closed"]);
     const bystander = spawn(process.execPath, ["--input-type=module", "-e", \`
-      import { DatabaseSync } from "node:sqlite";
+      import { realpathSync } from "node:fs";
       import { readFile, writeFile } from "node:fs/promises";
-      const db = new DatabaseSync(\${JSON.stringify(paths.databasePath)});
-      const idle = \${JSON.stringify(paths.bystander === "idle")};
-      if (!idle) db.prepare("SELECT count(*) FROM orchestration_events").get();
+      import { pathToFileURL } from "node:url";
+      const configured = process.env.HPQL_EMBEDDED_MODULE ?? "@hpql/embedded";
+      const hpql = await import(configured.startsWith("/") || configured.startsWith(".") ? pathToFileURL(configured).href : configured);
+      const db = hpql.Database.open(realpathSync(\${JSON.stringify(paths.databasePath)}), { readOnly: true, encryption: { mode: "none" }, strictIndexes: true });
+      db.query("GET orchestration_events SCAN SELECT COUNT(*) AS n;");
       process.stdout.write("ready");
-      // A blocked pipe open keeps process.exit from finishing; a signal ends the process.
       setTimeout(() => process.kill(process.pid, "SIGKILL"), 60_000);
       await readFile(\${JSON.stringify(paths.root)} + "/close-bystander");
       let result = "closed";
       try {
-        if (idle) db.exec("INSERT INTO orchestration_events (payload) VALUES ('from bystander')");
         db.close();
       } catch {
         result = "failed";
@@ -1469,26 +1454,22 @@ if (context.update?.status === "pending") {
     bystander.stdout.destroy();
     bystander.unref();
   }
-  const db = new DatabaseSync(paths.databasePath);
-  db.exec("PRAGMA busy_timeout = 5000;");
-  db.exec("PRAGMA journal_mode = " + paths.journalMode + ";");
-  const insert = db.prepare("INSERT INTO orchestration_events (payload) VALUES (?)");
-  // Keep page one out of the WAL so it cannot mask the damaged header.
-  if (paths.damageHeader) {
-    insert.run("written while serving");
-    insert.run("last write before stopping");
-    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  const db = hpql.Database.open(realpathSync(paths.databasePath), { encryption: { mode: "none" }, strictIndexes: true });
+  const insert = db.prepare("PUT orchestration_events { payload: $1 };");
+  if (!paths.activeWrites && !paths.crash) {
+    insert.execute(["written while serving"]);
+    insert.execute(["last write before stopping"]);
+    db.checkpoint();
   }
-  // Leave the vacuum's smaller size in the WAL, for the cp shim to checkpoint mid-copy.
-  if (paths.shrink) {
-    db.exec("PRAGMA wal_autocheckpoint = 0; CREATE TABLE filler (data BLOB); INSERT INTO filler VALUES (zeroblob(1000000)); PRAGMA wal_checkpoint(TRUNCATE); DROP TABLE filler;");
-    db.prepare("PRAGMA incremental_vacuum").all();
-    insert.run("written while serving");
-  }
-  const writer = setInterval(() => { if (!paths.damageHeader && !paths.shrink) insert.run("written while serving"); }, 1);
+  const writer = setInterval(() => {
+    if (paths.activeWrites) insert.execute(["written while serving"]);
+  }, 5);
   const stop = () => {
     clearInterval(writer);
-    if (!paths.damageHeader) insert.run("last write before stopping");
+    if (paths.activeWrites || paths.crash) {
+      insert.execute(["last write before stopping"]);
+      db.checkpoint();
+    }
     const backupRoot = paths.root + "/runtime/db-backup";
     if (paths.damageCopy || paths.damageHeader) {
       const staged = backupRoot + "/" + readdirSync(backupRoot)[0] + "/database";
@@ -1496,9 +1477,12 @@ if (context.update?.status === "pending") {
     }
     writeFileSync(paths.observationsPath, JSON.stringify({
       backupsAtStop: readdirSync(backupRoot).map((entry) => readdirSync(backupRoot + "/" + entry)),
-      rows: db.prepare("SELECT count(*) AS n FROM orchestration_events").get().n,
+      rows: Number(db.query("GET orchestration_events SCAN SELECT COUNT(*) AS n;")[0]?.n ?? 0),
     }));
-    if (!paths.crash) db.close();
+    if (!paths.crash) {
+      db.checkpoint();
+      db.close();
+    }
     process.exit(paths.crash ? 1 : 0);
   };
   process.once("SIGTERM", stop);
@@ -1510,14 +1494,12 @@ if (context.update?.status === "pending") {
   process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.databasePath });
 } else {
   if (paths.bystander) {
-    // The bystander closes after the restore and before this server opens the database.
-    // A bystander that is gone never opens its end of the pipes. A blocked pipe open keeps
-    // process.exit from finishing, so fail with a signal instead of hanging.
     setTimeout(() => process.kill(process.pid, "SIGKILL"), 30_000);
     await writeFile(paths.root + "/close-bystander", "close");
     if ((await readFile(paths.root + "/bystander-closed", "utf8")) !== "closed") process.exit(1);
-    const db = new DatabaseSync(paths.databasePath);
-    db.exec("INSERT INTO orchestration_events (payload) VALUES ('after rollback')");
+    const db = hpql.Database.open(realpathSync(paths.databasePath), { encryption: { mode: "none" }, strictIndexes: true });
+    db.execute("PUT orchestration_events { payload: 'after rollback' };");
+    db.checkpoint();
     db.close();
   }
   process.exit(0);
@@ -1537,22 +1519,14 @@ if (context.update?.status === "pending") {
           activeVersion: "1.0.0",
         }),
       );
-      // Linux reflinks online, whatever filesystem and kernel run the test: a shim stands in
-      // for the reflink. macOS `cp -c` clones offline.
-      const shrink = scenario === "wal-shrunk";
-      const canClone = !shrink && (yield* HostProcess.Platform) === "linux";
-      if (canClone || shrink) {
+      const canClone = (yield* HostProcess.Platform) === "linux";
+      if (canClone) {
         const bin = path.join(root, "bin");
         yield* fs.makeDirectory(bin);
         yield* fs.writeFileString(
           path.join(bin, "cp"),
           `#!${process.execPath}
 const [source, destination] = process.argv.slice(-2);
-if (${shrink} && destination.endsWith(".staging/database")) {
-  const db = new (require("node:sqlite").DatabaseSync)(source);
-  db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-  db.close();
-}
 require("node:fs").copyFileSync(source, destination);
 `,
         );
@@ -1579,42 +1553,42 @@ require("node:fs").copyFileSync(source, destination);
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.update?.status, "rolled-back");
       const observed = JSON.parse(yield* fs.readFileString(observationsPath));
-      // A WAL database's main file is copied before the server is asked to stop; others fall back offline.
-      assert.deepEqual(
-        observed.backupsAtStop,
-        journalMode === "wal" && !crash ? [["database"]] : [],
-      );
-      assert.isAbove(observed.rows, crash ? 500 : 501);
-      if (shrink) {
+      assert.deepEqual(observed.backupsAtStop, !crash ? [["database"]] : []);
+      assert.isAbove(observed.rows, 200);
+      if (scenario === "idle") {
         assert.notInclude(stderr.mock.calls.join(), "backing it up offline");
+        assert.deepEqual(JSON.parse(yield* fs.readFileString(`${observationsPath}.trial`)), [
+          "database",
+        ]);
       }
-      // Only the online copy holds no -shm: the offline fallback copies the one the server left.
-      if (scenario === "wal" || scenario === "delete") {
-        assert.deepEqual(
-          JSON.parse(yield* fs.readFileString(`${observationsPath}.trial`)),
-          journalMode === "wal" ? ["database", "database-wal"] : ["database"],
-        );
-      }
-      const restored = new NodeSqlite.DatabaseSync(databasePath);
+      const restored = hpql.Database.open(actualDatabasePath, {
+        readOnly: true,
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
       try {
-        assert.equal(restored.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
         assert.equal(
-          restored.prepare("SELECT count(*) AS n FROM orchestration_events").get()?.n,
-          observed.rows +
-            (scenario === "wal-bystander" ? 1 : scenario === "wal-idle-connection" ? 2 : 0),
+          Number(
+            restored.query<{ readonly n: number | bigint }>(
+              "GET orchestration_events SCAN SELECT COUNT(*) AS n;",
+            )[0]?.n ?? 0,
+          ),
+          observed.rows + (scenario === "bystander" ? 1 : 0),
         );
         assert.equal(
-          restored
-            .prepare("SELECT count(*) AS n FROM orchestration_events WHERE payload = 'trial'")
-            .get()?.n,
+          Number(
+            restored.query<{ readonly n: number | bigint }>(
+              "GET orchestration_events SCAN WHERE payload = 'trial' SELECT COUNT(*) AS n;",
+            )[0]?.n ?? 0,
+          ),
           0,
         );
         assert.equal(
-          restored
-            .prepare(
-              "SELECT count(*) AS n FROM orchestration_events WHERE payload = 'last write before stopping'",
-            )
-            .get()?.n,
+          Number(
+            restored.query<{ readonly n: number | bigint }>(
+              "GET orchestration_events SCAN WHERE payload = 'last write before stopping' SELECT COUNT(*) AS n;",
+            )[0]?.n ?? 0,
+          ),
           1,
         );
       } finally {
@@ -1631,7 +1605,7 @@ require("node:fs").copyFileSync(source, destination);
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-space-" });
         const statePath = path.join(root, "runtime", "service-state.json");
-        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const databasePath = path.join(root, "userdata", "statev2.hpqldb");
         const replyPath = path.join(root, "rejection.txt");
         const trialMarker = path.join(root, "trial-started");
         yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
@@ -1721,7 +1695,7 @@ if (context.update?.status === "pending") {
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-deferred-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const restartPending = path.join(root, "runtime", ".restart-pending");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
       const replyPath = path.join(root, "reply.txt");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "database");
@@ -1786,7 +1760,7 @@ setInterval(() => {}, 1_000);
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-control-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
       const reportPath = path.join(root, "stopped-with-marker");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "database");
@@ -1855,16 +1829,22 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.dat
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-online-stop-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const databasePath = path.join(root, "userdata", "statev2.hpqldb");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
-      const databaseBytes = 8 * 1024 ** 2;
       const childSource = `
-const { DatabaseSync } = require("node:sqlite");
+import { randomBytes } from "node:crypto";
+import { pathToFileURL } from "node:url";
+const configured = process.env.HPQL_EMBEDDED_MODULE ?? "@hpql/embedded";
+const hpql = await import(configured.startsWith("/") || configured.startsWith(".") ? pathToFileURL(configured).href : configured);
 const databasePath = ${JSON.stringify(databasePath)};
-const db = new DatabaseSync(databasePath);
-db.exec("PRAGMA journal_mode = WAL; CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO orchestration_events DEFAULT VALUES;");
-require("node:fs").truncateSync(databasePath, ${databaseBytes});
-process.on("message", (message) => { if (message.type === "stop") process.exit(0); });
+const db = hpql.Database.open(databasePath, { encryption: { mode: "none" }, strictIndexes: true });
+db.executeBatch("TABLE orchestration_events { sequence i64 PRIMARY KEY AUTO_INCREMENT, payload bytes };");
+const insert = db.prepare("PUT orchestration_events { payload: $1 };");
+for (let i = 0; i < 16; i += 1) {
+  insert.execute([randomBytes(512 * 1024)]);
+}
+db.checkpoint();
+process.on("message", (message) => { if (message.type === "stop") { db.close(); process.exit(0); } });
 process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: databasePath });
 `;
       for (const version of ["1.0.0", "1.1.0"]) {
@@ -1924,6 +1904,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: databaseP
       );
       yield* Effect.promise(() => launcher.run());
 
+      const databaseBytes = Number((yield* fs.stat(databasePath)).size);
       assert.isAbove(copied, 0);
       assert.isBelow(copied, databaseBytes);
       const state = yield* Effect.promise(() => readServiceState(statePath));
@@ -1947,7 +1928,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: databaseP
           childSource,
         );
       }
-      const dbPath = path.join(root, "userdata", "state.sqlite");
+      const dbPath = path.join(root, "userdata", "statev2.hpqldb");
       yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
       yield* fs.writeFileString(dbPath, "database");
       const pending = {
@@ -1984,48 +1965,50 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: databaseP
   );
 
   it.effect.each(["copies", "rejects clone flags"] as const)(
-    "keeps WAL commits in the backup when another process closes the database mid-copy and cp %s",
+    "keeps commits in the backup when another process reads the database mid-copy and cp %s",
     (cp) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-backup-bystander-" });
         const statePath = path.join(root, "runtime", "service-state.json");
-        const dbPath = path.join(root, "userdata", "state.sqlite");
+        const dbPath = path.join(root, "userdata", "statev2.hpqldb");
         yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
 
-        // A server stopped with its latest commits only in the WAL.
-        const server = new NodeSqlite.DatabaseSync(dbPath);
-        server.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
-        server.exec(
-          "CREATE TABLE events (payload TEXT); INSERT INTO events VALUES ('checkpointed');",
+        const hpql = yield* Effect.promise(() => NodeHpqlClient.loadHpqlEmbeddedModule());
+        const server = hpql.Database.open(dbPath, {
+          encryption: { mode: "none" },
+          strictIndexes: true,
+        });
+        server.executeBatch(
+          "TABLE events { id i64 PRIMARY KEY, payload str }; PUT events { id: 1, payload: 'checkpointed' };",
         );
-        server.exec("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO events VALUES ('only in WAL');");
-        for (const suffix of ["", "-wal", "-shm"]) {
-          yield* fs.copyFile(`${dbPath}${suffix}`, `${dbPath}${suffix}.left`);
-        }
+        server.checkpoint();
+        server.execute("PUT events { id: 2, payload: 'committed' };");
         server.close();
-        for (const suffix of ["", "-wal", "-shm"]) {
-          yield* fs.rename(`${dbPath}${suffix}.left`, `${dbPath}${suffix}`);
-        }
 
-        // A CLI command such as `t3 auth session issue` opens and closes the database mid-copy.
+        // A read-only CLI command opens and closes the HPQL database mid-copy.
         const bin = path.join(root, "bin");
         yield* fs.makeDirectory(bin, { recursive: true });
         yield* fs.writeFileString(
           path.join(bin, "cp"),
           `#!${process.execPath}
 const { copyFileSync } = require("node:fs");
+const { pathToFileURL } = require("node:url");
 const args = process.argv.slice(2);
 const [source, destination] = args.slice(-2);
 const rejected = ${cp === "rejects clone flags"} && args.length > 2;
 if (!rejected) copyFileSync(source, destination);
-if (destination.endsWith("/database") || destination.endsWith("/database-wal")) {
-  const bystander = new (require("node:sqlite").DatabaseSync)(source.replace(/-wal$/, ""));
-  bystander.prepare("SELECT count(*) FROM sqlite_schema").get();
-  bystander.close();
-}
-process.exit(rejected ? 1 : 0);
+(async () => {
+  if (destination.endsWith("/database")) {
+    const configured = process.env.HPQL_EMBEDDED_MODULE ?? "@hpql/embedded";
+    const hpql = await import(configured.startsWith("/") || configured.startsWith(".") ? pathToFileURL(configured).href : configured);
+    const bystander = hpql.Database.open(source, { readOnly: true, encryption: { mode: "none" }, strictIndexes: true });
+    bystander.query("GET _hpql_tables SCAN SELECT table_name;");
+    bystander.close();
+  }
+  process.exit(rejected ? 1 : 0);
+})();
 `,
         );
         yield* fs.chmod(path.join(bin, "cp"), 0o755);
@@ -2069,14 +2052,17 @@ process.exit(context.update?.status === "pending" ? 1 : 0);
 
         const state = yield* Effect.promise(() => readServiceState(statePath));
         assert.equal(state.update?.status, "rolled-back");
-        const restored = new NodeSqlite.DatabaseSync(dbPath);
+        const restored = hpql.Database.open(dbPath, {
+          readOnly: true,
+          encryption: { mode: "none" },
+          strictIndexes: true,
+        });
         try {
           assert.deepEqual(
             restored
-              .prepare("SELECT payload FROM events ORDER BY rowid")
-              .all()
+              .query<{ readonly payload: string }>("GET events SCAN ORDER BY id SELECT payload;")
               .map((row) => row.payload),
-            ["checkpointed", "only in WAL"],
+            ["checkpointed", "committed"],
           );
         } finally {
           restored.close();
@@ -2090,13 +2076,19 @@ process.exit(context.update?.status === "pending" ? 1 : 0);
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-restore-full-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const dbPath = path.join(root, "userdata", "statev2.sqlite");
+      const dbPath = path.join(root, "userdata", "statev2.hpqldb");
       yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
-      // An open connection makes the restore copy into a second file.
-      const bystander = new NodeSqlite.DatabaseSync(dbPath);
+      const hpql = yield* Effect.promise(() => NodeHpqlClient.loadHpqlEmbeddedModule());
+      // An open writable HPQL handle makes the restore copy into a staged file.
+      const bystander = hpql.Database.open(dbPath, {
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
       yield* Effect.addFinalizer(() => Effect.sync(() => bystander.close()));
-      bystander.exec("PRAGMA journal_mode = WAL; CREATE TABLE events (payload TEXT)");
-      bystander.exec("INSERT INTO events VALUES ('before trial')");
+      bystander.executeBatch(
+        "TABLE events { id i64 PRIMARY KEY, payload str }; PUT events { id: 1, payload: 'before trial' };",
+      );
+      bystander.checkpoint();
 
       // Refuse cp for that file, so the launcher copies through node:fs, where the disk is full.
       const bin = path.join(root, "bin");
@@ -2189,9 +2181,17 @@ process.send("ready");
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.activeVersion, "1.0.0");
       assert.equal(state.update?.status, "rolled-back");
-      const restored = new NodeSqlite.DatabaseSync(dbPath);
+      const restored = hpql.Database.open(dbPath, {
+        readOnly: true,
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
       try {
-        assert.equal(restored.prepare("SELECT payload FROM events").get()?.payload, "before trial");
+        assert.equal(
+          restored.query<{ readonly payload: string }>("GET events SCAN SELECT payload;")[0]
+            ?.payload,
+          "before trial",
+        );
       } finally {
         restored.close();
       }
@@ -2204,7 +2204,7 @@ process.send("ready");
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-backup-failed-" });
       const statePath = path.join(root, "runtime", "service-state.json");
-      const dbPath = path.join(root, "userdata", "missing.sqlite");
+      const dbPath = path.join(root, "userdata", "missing.hpqldb");
       for (const version of ["1.0.0", "1.1.0"]) {
         yield* writeFakeRuntime(
           fs,
@@ -2249,7 +2249,7 @@ process.send("ready");
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-blocker-" });
-      const databasePath = path.join(root, "state.sqlite");
+      const databasePath = path.join(root, "statev2.hpqldb");
       yield* writeSparseFile(databasePath, 10 * 1024 ** 3);
       const check = (free: number, cloneable: boolean) =>
         Effect.promise(() =>
@@ -2274,7 +2274,7 @@ process.send("ready");
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-metadata-" });
-      const databasePath = path.join(root, "state.sqlite");
+      const databasePath = path.join(root, "statev2.hpqldb");
       yield* writeSparseFile(databasePath, 8 * 1024 ** 3);
       const check = (
         metadata: { readonly free: number; readonly needed: number } | undefined,

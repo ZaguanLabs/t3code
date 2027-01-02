@@ -105,9 +105,9 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
             ? 0
             : (yield* sql<{
                 ordinal: number | null;
-              }>`SELECT MAX(ordinal) AS ordinal FROM orchestration_v2_projection_runs
-              WHERE thread_id = ${threadId} AND ${placement === "newest_run" ? sql`status <> 'queued'` : sql`run_id = ${runId}`}`)[0]
-                ?.ordinal);
+              }>`GET orchestration_v2_projection_runs
+              WHERE thread_id = ${threadId} AND ${placement === "newest_run" ? sql`status <> 'queued'` : sql`run_id = ${runId}`}
+              SELECT MAX(ordinal) AS ordinal`)[0]?.ordinal);
         const base = (run ?? 0) * 1_000_000;
         // An in-memory reservation can be newer than the row. Recheck after every yield.
         const reserved = items.get(turnItemId);
@@ -115,12 +115,16 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
           thread.has(base) && items.has(turnItemId)
             ? undefined
             : (yield* sql<{ existing: number | null; high: number | null; first: number }>`
-            SELECT (SELECT ordinal FROM orchestration_v2_projection_turn_items
-                      WHERE thread_id = ${threadId} AND turn_item_id = ${turnItemId}) AS existing,
-              (SELECT MAX(ordinal) FROM orchestration_v2_projection_turn_items
-                WHERE inline_work_output >= 0 AND thread_id = ${threadId} AND ordinal BETWEEN ${base} AND ${base + 999999}) AS high,
-              EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items
-                WHERE inline_work_output >= 0 AND thread_id = ${threadId} AND ordinal = ${base}) AS first`)[0];
+            GET json_each('[null]')
+            SELECT (GET orchestration_v2_projection_turn_items
+                      WHERE thread_id = ${threadId} AND turn_item_id = ${turnItemId}
+                      SELECT ordinal) AS existing,
+              (GET orchestration_v2_projection_turn_items
+                WHERE inline_work_output >= 0 AND thread_id = ${threadId} AND ordinal BETWEEN ${base} AND ${base + 999999}
+                SELECT MAX(ordinal)) AS high,
+              EXISTS(GET orchestration_v2_projection_turn_items
+                WHERE inline_work_output >= 0 AND thread_id = ${threadId} AND ordinal = ${base}
+                SELECT 1) AS first`)[0];
         return () => {
           const range = thread.get(base) ?? { high: seed?.high ?? base, first: !!seed?.first };
           thread.set(base, range);

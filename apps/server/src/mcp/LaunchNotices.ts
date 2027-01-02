@@ -194,7 +194,7 @@ const make = Effect.gen(function* () {
               cause,
             }),
       ),
-      Effect.andThen(sql`DELETE FROM launch_notices WHERE notice_key = ${noticeKey(notice)}`),
+      Effect.andThen(sql`DELETE launch_notices WHERE notice_key = ${noticeKey(notice)}`),
       Effect.ignoreCause({ log: true }),
       withoutParentSpan,
       Effect.forkIn(waits),
@@ -205,14 +205,17 @@ const make = Effect.gen(function* () {
     function* (notice) {
       const expiresAt = DateTime.formatIso(DateTime.addDuration(yield* DateTime.now, NOTICE_WAIT));
       yield* sql`
-        INSERT INTO launch_notices (
-          notice_key, caller_thread_id, environment_id, thread_id, project_id, run_id, link,
-          expires_at
-        ) VALUES (
-          ${noticeKey(notice)}, ${notice.callerId}, ${notice.environmentId}, ${notice.threadId},
-          ${notice.projectId}, ${notice.runId}, ${notice.link}, ${expiresAt}
-        )
-        ON CONFLICT (notice_key) DO NOTHING
+        PUT launch_notices {
+          notice_key: ${noticeKey(notice)},
+          caller_thread_id: ${notice.callerId},
+          environment_id: ${notice.environmentId},
+          thread_id: ${notice.threadId},
+          project_id: ${notice.projectId},
+          run_id: ${notice.runId},
+          link: ${notice.link},
+          expires_at: ${expiresAt}
+        }
+        ON CONFLICT (notice_key) NOTHING
       `.pipe(
         // The launch already happened, so it is not failed for this; only a restart loses the notice.
         Effect.ignoreCause({ log: true }),
@@ -223,10 +226,10 @@ const make = Effect.gen(function* () {
 
   yield* forkParked(
     sql<StoredNotice>`
-      SELECT caller_thread_id AS "callerId", environment_id AS "environmentId",
-        thread_id AS "threadId", project_id AS "projectId", run_id AS "runId", link,
-        expires_at AS "expiresAt"
-      FROM launch_notices
+      GET launch_notices SCAN
+      SELECT caller_thread_id AS callerId, environment_id AS environmentId,
+        thread_id AS threadId, project_id AS projectId, run_id AS runId, link,
+        expires_at AS expiresAt
     `.pipe(
       Effect.tapError((cause) =>
         Effect.logWarning("Reading the pending launch notices failed; retrying", { cause }),

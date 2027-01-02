@@ -39,7 +39,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import type * as Statement from "effect/sql/Statement";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -642,7 +642,7 @@ const layerBase: Layer.Layer<
           Effect.uninterruptible,
         );
         return restore(
-          NodeSqliteClient.withAtomicBatches(sql, (batch) =>
+          NodeHpqlClient.withAtomicBatches(sql, (batch) =>
             Effect.uninterruptible(
               takeLane.pipe(
                 Effect.andThen(commit(batch)),
@@ -776,9 +776,9 @@ const layerBase: Layer.Layer<
         event.payload.answers === undefined
       ) {
         const rows = yield* sql<{ readonly answers: string | null }>`
-          SELECT json_extract(payload_json, '$.answers') AS answers
-          FROM orchestration_v2_projection_runtime_requests
+          GET orchestration_v2_projection_runtime_requests
           WHERE thread_id = ${event.threadId} AND runtime_request_id = ${event.payload.id}
+          SELECT CAST(json_extract(payload_json, '$.answers') AS TEXT) AS answers
         `;
         const stored = rows[0]?.answers;
         if (stored != null) {
@@ -836,14 +836,14 @@ const layerBase: Layer.Layer<
         readonly delivered_instructions: string | null;
         readonly updated_at: string | null;
       }>`
-        SELECT
-          json_extract(payload_json, '$.contextUsage') AS context_usage,
-          json_extract(payload_json, '$.nativeMetadata.deliveredInstructions')
-            AS delivered_instructions,
-          json_extract(payload_json, '$.updatedAt') AS updated_at
-        FROM orchestration_v2_projection_provider_threads
+        GET orchestration_v2_projection_provider_threads
         WHERE provider_thread_id = ${event.payload.id}
         LIMIT 1
+        SELECT
+          CAST(json_extract(payload_json, '$.contextUsage') AS TEXT) AS context_usage,
+          CAST(json_extract(payload_json, '$.nativeMetadata.deliveredInstructions') AS TEXT)
+            AS delivered_instructions,
+          json_extract(payload_json, '$.updatedAt') AS updated_at
       `;
       const stored = rows[0];
       if (stored === undefined) return event;
@@ -885,10 +885,10 @@ const layerBase: Layer.Layer<
 
     const readStoredProviderThread = Effect.fnUntraced(function* (id: ProviderThreadId) {
       const rows = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json
-        FROM orchestration_v2_projection_provider_threads
+        GET orchestration_v2_projection_provider_threads
         WHERE provider_thread_id = ${id}
         LIMIT 1
+        SELECT payload_json
       `;
       return rows[0] === undefined
         ? undefined
@@ -905,10 +905,10 @@ const layerBase: Layer.Layer<
     ): Effect.fn.Return<OrchestrationV2DomainEvent, unknown> {
       if (event.type !== "provider-thread.updated") return event;
       const rows = yield* sql<{ readonly goal: string | null }>`
-        SELECT json_extract(payload_json, '$.goal') AS goal
-        FROM orchestration_v2_projection_provider_threads
+        GET orchestration_v2_projection_provider_threads
         WHERE provider_thread_id = ${event.payload.id}
         LIMIT 1
+        SELECT CAST(json_extract(payload_json, '$.goal') AS TEXT) AS goal
       `;
       const stored = rows[0];
       if (stored === undefined) return event;
@@ -946,11 +946,11 @@ const layerBase: Layer.Layer<
 
     const isStoredProviderTurnEnded = Effect.fnUntraced(function* (id: ProviderTurnId) {
       const rows = yield* sql<{ readonly status: string }>`
-        SELECT status
-        FROM orchestration_v2_projection_provider_turns
+        GET orchestration_v2_projection_provider_turns
         WHERE provider_turn_id = ${id}
           AND status NOT IN ('pending', 'running')
         LIMIT 1
+        SELECT status
       `;
       return rows.length > 0;
     });
@@ -1174,7 +1174,7 @@ const layerBase: Layer.Layer<
                 .prepare(
                   TurnItemPositionStore.positionInput(event.payload, owner.run.ordinal, false),
                 )
-                .pipe(NodeSqliteClient.readOnly);
+                .pipe(NodeHpqlClient.readOnly);
         prepared.push({ event, runId, owner, claim });
       }
       const result = yield* publishLane.withPermits(1)(
@@ -1308,17 +1308,17 @@ const layerBase: Layer.Layer<
           const imported = input.unlessNativeThreadOwned;
           if (imported?.nativeThreadRef != null) {
             const owners = yield* sql`
-              SELECT 1
-              FROM orchestration_v2_projection_provider_threads
+              GET orchestration_v2_projection_provider_threads
               WHERE driver = ${imported.driver}
                 AND provider_instance_id = ${imported.providerInstanceId}
                 AND thread_id IS NOT ${imported.appThreadId}
                 AND (
                   CASE
-                    WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId')
+                    WHEN json_valid(payload_json) = 1 THEN json_extract(payload_json, '$.nativeThreadRef.nativeId')
                   END
                 ) = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
+              SELECT 1
             `;
             if (owners.length > 0) return { committed: [], outcomes: [] };
           }
@@ -1354,7 +1354,7 @@ const layerBase: Layer.Layer<
             const minSeq = Math.min(...committed.map((stored) => stored.sequence));
             const threads = [...new Set(committed.map((stored) => stored.event.threadId))];
             yield* sql`
-              DELETE FROM orchestration_events
+              DELETE orchestration_events
               WHERE sequence IN ${sql.in(input.replaceProviderSessionSequences)}
                 AND sequence < ${minSeq}
                 AND aggregate_kind = 'thread'
@@ -1394,38 +1394,46 @@ const layerBase: Layer.Layer<
               readonly status: string;
               readonly active_attempt_id: string | null;
             }>`
-              SELECT
-                status,
-                json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
-              FROM orchestration_v2_projection_runs
+              GET orchestration_v2_projection_runs
               WHERE run_id = ${input.runId}
                 AND thread_id = ${input.threadId}
               LIMIT 1
+              SELECT
+                status,
+                json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
             `;
             const guardQueries: Array<Statement.Statement<unknown>> = [runQuery];
             let interruptIdx = -1;
             if (input.unlessInterruptRequested !== undefined) {
               const { requestId, resultId } = input.unlessInterruptRequested;
               interruptIdx = guardQueries.length;
-              guardQueries.push(sql<{ readonly pending: number }>`
-                SELECT EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_turn_items
-                  WHERE thread_id = ${input.threadId} AND turn_item_id = ${requestId}
-                ) AND NOT EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_turn_items
-                  WHERE thread_id = ${input.threadId} AND turn_item_id = ${resultId}
+              guardQueries.push(sql<{ readonly pending: boolean | number }>`
+                GET json_each('[null]')
+                SELECT (
+                  EXISTS (
+                    GET orchestration_v2_projection_turn_items
+                    WHERE thread_id = ${input.threadId} AND turn_item_id = ${requestId}
+                    SELECT 1
+                  ) AND NOT EXISTS (
+                    GET orchestration_v2_projection_turn_items
+                    WHERE thread_id = ${input.threadId} AND turn_item_id = ${resultId}
+                    SELECT 1
+                  )
                 ) AS pending
               `);
             }
             let turnsIdx = -1;
-            if (input.whileProviderTurnsStopped !== undefined) {
+            if (
+              input.whileProviderTurnsStopped !== undefined &&
+              input.whileProviderTurnsStopped.length > 0
+            ) {
               turnsIdx = guardQueries.length;
               guardQueries.push(sql`
-                SELECT 1
-                FROM orchestration_v2_projection_provider_turns
+                GET orchestration_v2_projection_provider_turns
                 WHERE provider_turn_id IN ${sql.in(input.whileProviderTurnsStopped)}
                   AND status NOT IN ('cancelled', 'interrupted')
                 LIMIT 1
+                SELECT 1
               `);
             }
             const guardResults =
@@ -1448,17 +1456,21 @@ const layerBase: Layer.Layer<
             }
             if (interruptIdx !== -1) {
               const pending = guardResults[interruptIdx] as ReadonlyArray<{
-                readonly pending: number;
+                readonly pending: boolean | number;
               }>;
-              if (pending[0]?.pending === 1) {
+              if (pending[0]?.pending === true || pending[0]?.pending === 1) {
                 return {
                   committed: false as const,
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
                 };
               }
             }
-            if (turnsIdx !== -1 && input.whileProviderTurnsStopped !== undefined) {
-              const reported = guardResults[turnsIdx] as ReadonlyArray<unknown>;
+            if (
+              input.whileProviderTurnsStopped !== undefined &&
+              input.whileProviderTurnsStopped.length > 0
+            ) {
+              const reported =
+                turnsIdx === -1 ? [] : (guardResults[turnsIdx] as ReadonlyArray<unknown>);
               const reports =
                 reported.length > 0 ? [] : pendingTurnReports(input.whileProviderTurnsStopped);
               if (reported.length > 0 || reports.length > 0) {
@@ -1563,19 +1575,19 @@ const layerBase: Layer.Layer<
       input: Parameters<EventSinkV2Shape["writeIfProviderThreadOwner"]>[0],
     ): Effect.fn.Return<ReadonlyArray<OrchestrationV2DomainEvent>, unknown> {
       const waiting = yield* sql`
-        SELECT 1
-        FROM orchestration_v2_projection_provider_threads p
-        JOIN orchestration_v2_projection_runs r
+        GET orchestration_v2_projection_provider_threads AS p
+        JOIN orchestration_v2_projection_runs AS r
           ON r.thread_id = p.thread_id
          AND r.ordinal = p.last_run_ordinal
         WHERE p.provider_thread_id = ${input.providerThreadId}
           AND p.last_run_ordinal > ${input.expectedLastRunOrdinal}
           AND NOT EXISTS (
-            SELECT 1
-            FROM orchestration_v2_projection_provider_turns t
+            GET orchestration_v2_projection_provider_turns AS t
             WHERE t.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+            SELECT 1
           )
         LIMIT 1
+        SELECT 1
       `;
       if (waiting.length === 0) return [];
       const stored = yield* readStoredProviderThread(input.providerThreadId);
@@ -1615,15 +1627,15 @@ const layerBase: Layer.Layer<
             readonly active_attempt_id: string | null;
             readonly last_run_ordinal: number | null;
           }>`
-            SELECT
-              json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
-              p.last_run_ordinal
-            FROM orchestration_v2_projection_provider_threads p
-            JOIN orchestration_v2_projection_runs r
+            GET orchestration_v2_projection_provider_threads AS p
+            JOIN orchestration_v2_projection_runs AS r
               ON r.run_id = ${input.runId}
              AND r.thread_id = p.thread_id
             WHERE p.provider_thread_id = ${input.providerThreadId}
             LIMIT 1
+            SELECT
+              json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
+              p.last_run_ordinal
           `;
           const current = rows[0];
           const owned =
@@ -1702,10 +1714,10 @@ const layerBase: Layer.Layer<
       const expectedJson = yield* ProjectionStore.encodeProviderThreadPayload(input.expected);
       return yield* writeIfStoredPayloadMatches(
         sql<{ readonly payload_json: string }>`
-          SELECT payload_json
-          FROM orchestration_v2_projection_provider_threads
+          GET orchestration_v2_projection_provider_threads
           WHERE provider_thread_id = ${input.expected.id}
           LIMIT 1
+          SELECT payload_json
         `,
         expectedJson,
         input.events,
@@ -1723,10 +1735,10 @@ const layerBase: Layer.Layer<
       const expectedJson = yield* ProjectionStore.encodeTurnItemPayload(input.expected);
       return yield* writeIfStoredPayloadMatches(
         sql<{ readonly payload_json: string }>`
-          SELECT payload_json
-          FROM orchestration_v2_projection_turn_items
+          GET orchestration_v2_projection_turn_items
           WHERE turn_item_id = ${input.expected.id}
           LIMIT 1
+          SELECT payload_json
         `,
         expectedJson,
         input.events,
@@ -1743,10 +1755,10 @@ const layerBase: Layer.Layer<
       const expectedJson = yield* ProjectionStore.encodeSubagentPayload(input.expected);
       return yield* writeIfStoredPayloadMatches(
         sql<{ readonly payload_json: string }>`
-          SELECT payload_json
-          FROM orchestration_v2_projection_subagents
+          GET orchestration_v2_projection_subagents
           WHERE subagent_id = ${input.expected.id}
           LIMIT 1
+          SELECT payload_json
         `,
         expectedJson,
         input.events,
@@ -1754,9 +1766,14 @@ const layerBase: Layer.Layer<
     });
 
     // Matches the whole message: another constraint, or a trigger's error, is a failed command.
-    const isCommandIdTaken = ({ reason }: SqlError.SqlError) =>
-      (reason.cause as { readonly message?: unknown } | undefined)?.message ===
-      "UNIQUE constraint failed: orchestration_command_receipts.command_id";
+    const isCommandIdTaken = ({ reason }: SqlError.SqlError) => {
+      const msg = (reason.cause as { readonly message?: unknown } | undefined)?.message;
+      return (
+        msg ===
+          "storage error: unique or primary key conflict on table `orchestration_command_receipts`" ||
+        msg === "UNIQUE constraint failed: orchestration_command_receipts.command_id"
+      );
+    };
 
     const existingCommandResult =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -1845,7 +1862,7 @@ const layerBase: Layer.Layer<
             }
             const existing = yield* sql
               .withTransaction(existingCommandResult(input.commandId))
-              .pipe(NodeSqliteClient.readOnly);
+              .pipe(NodeHpqlClient.readOnly);
             return {
               receipt: existing.receipt,
               storedEvents: existing.storedEvents,
@@ -1893,11 +1910,12 @@ const layerBase: Layer.Layer<
           // Joins commit under the joining thread's lock, so only this transaction excludes them.
           if (input.unlessGroupShared !== undefined) {
             const others = yield* sql`
-              SELECT 1 FROM orchestration_v2_projection_threads
+              GET orchestration_v2_projection_threads SCAN
               WHERE deleted_at IS NULL AND thread_id <> ${input.threadId}
-                AND CASE WHEN json_valid(payload_json)
-                  THEN json_extract(payload_json, '$.group.id') END = ${input.unlessGroupShared}
+                AND (CASE WHEN json_valid(payload_json) = 1
+                  THEN json_extract(payload_json, '$.group.id') END) = ${input.unlessGroupShared}
               LIMIT 1
+              SELECT 1
             `;
             if (others.length > 0) return yield* reject("Another thread is in this group.");
           }
@@ -1922,8 +1940,9 @@ const layerBase: Layer.Layer<
                 sourceId = event.payload.sourceThreadId;
               }
               const source = yield* sql`
-                SELECT 1 FROM orchestration_v2_projection_threads
+                GET orchestration_v2_projection_threads
                 WHERE thread_id = ${sourceId} AND deleted_at IS NULL
+                SELECT 1
               `;
               if (
                 source.length === 0 &&
@@ -2303,7 +2322,7 @@ const layerBase: Layer.Layer<
       let started = false;
       const result = yield* commitThenPublishNow(
         // BEGIN goes out with the first statement, so run one before the body can start.
-        sql`SELECT 1`.pipe(
+        sql`GET json_each('[null]') SELECT 1`.pipe(
           Effect.andThen(
             Effect.sync(() => {
               started = true;

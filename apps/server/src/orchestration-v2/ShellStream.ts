@@ -21,7 +21,7 @@ import {
   isOlderSettledThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { turnItemCanChangeUserWait } from "@t3tools/shared/agentAwareness";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- a synchronous digest of a few project rows.
 import * as NodeCrypto from "node:crypto";
 import type * as Arr from "effect/Array";
@@ -568,7 +568,7 @@ export const loadSubscriberShellSnapshot = Effect.fn("ShellStream.loadSubscriber
           };
         }),
       )
-      .pipe(NodeSqliteClient.readOnly, ProgressBuffer.capture(input.sql));
+      .pipe(NodeHpqlClient.readOnly, ProgressBuffer.capture(input.sql));
     const base = buildActiveShellSnapshot({
       projects: read.projects,
       threads: yield* read.decodeThreads,
@@ -607,7 +607,7 @@ export const loadShellSnapshotParts = Effect.fn("ShellStream.loadShellSnapshotPa
         snapshotSequence: Effect.succeed(snapshotSequence),
       }),
     )
-    .pipe(NodeSqliteClient.readOnly, ProgressBuffer.capture(input.sql));
+    .pipe(NodeHpqlClient.readOnly, ProgressBuffer.capture(input.sql));
   return {
     projects: read.projects,
     threads: yield* read.decodeThreads,
@@ -644,7 +644,7 @@ export const loadOlderSettledThreadsPage = Effect.fn("ShellStream.loadOlderSettl
           };
         }),
       )
-      .pipe(NodeSqliteClient.readOnly, ProgressBuffer.capture(input.sql));
+      .pipe(NodeHpqlClient.readOnly, ProgressBuffer.capture(input.sql));
     const threads = read.decodeThreads === null ? [] : (yield* read.decodeThreads).threads;
     const order = new Map(read.listed.threadIds.map((threadId, index) => [threadId, index]));
     return {

@@ -1917,15 +1917,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         [scriptedProject, null, null, 0, scriptsJson],
       ] as const) {
         yield* sql`
-          INSERT INTO projection_projects (
-            project_id, title, workspace_root, default_model_selection_json,
-            default_thread_env_mode, auto_pull, scripts_json, created_at, updated_at
-          )
-          VALUES (
-            ${projectId}, ${"Project"}, ${`/tmp/${projectId}`}, ${modelColumn},
-            ${envMode}, ${autoPull}, ${scripts},
-            ${"2026-08-25T00:00:00.000Z"}, ${"2026-08-25T00:00:00.000Z"}
-          )
+          PUT projection_projects {
+            project_id: ${projectId},
+            title: ${"Project"},
+            workspace_root: ${`/tmp/${projectId}`},
+            default_model_selection_json: ${modelColumn},
+            default_thread_env_mode: ${envMode},
+            auto_pull: ${autoPull},
+            scripts_json: ${scripts},
+            created_at: ${"2026-08-25T00:00:00.000Z"},
+            updated_at: ${"2026-08-25T00:00:00.000Z"}
+          }
         `;
       }
       yield* fileSystem.writeFileString(
@@ -1979,13 +1981,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       const sql = yield* SqlClient.SqlClient;
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
       yield* sql`
-        INSERT INTO projection_projects (
-          project_id, title, workspace_root, auto_pull, scripts_json, created_at, updated_at
-        )
-        VALUES (
-          ${"project-broken"}, ${"Project"}, ${"/tmp/project-broken"}, ${1}, ${"[]"},
-          ${"2026-08-25T00:00:00.000Z"}, ${"2026-08-25T00:00:00.000Z"}
-        )
+        PUT projection_projects {
+          project_id: ${"project-broken"},
+          title: ${"Project"},
+          workspace_root: ${"/tmp/project-broken"},
+          auto_pull: ${1},
+          scripts_json: ${"[]"},
+          created_at: ${"2026-08-25T00:00:00.000Z"},
+          updated_at: ${"2026-08-25T00:00:00.000Z"}
+        }
       `;
       yield* fileSystem.writeFileString(serverConfig.settingsPath, broken);
 
@@ -2903,4 +2907,41 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect("allows toggling useHpqlStorage on and off and persists explicit false", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    const config = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+
+    assert.isNull((yield* service.getSettings).useHpqlStorage);
+
+    const disabled = yield* service.updateSettings({ useHpqlStorage: false });
+    assert.isFalse(disabled.useHpqlStorage);
+    const savedDisabled = JSON.parse(yield* fs.readFileString(config.settingsPath)) as {
+      useHpqlStorage?: unknown;
+    };
+    assert.strictEqual(savedDisabled.useHpqlStorage, false);
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(layerServerSettings(), ManagedPolicy.layerTest()).pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect("allows toggling useHpqlStorage freely in test service", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    assert.isNull((yield* service.getSettings).useHpqlStorage);
+
+    const enabled = yield* service.updateSettings({ useHpqlStorage: true });
+    assert.isTrue(enabled.useHpqlStorage);
+
+    const reverted = yield* service.updateSettings({ useHpqlStorage: false });
+    assert.isFalse(reverted.useHpqlStorage);
+    assert.isFalse((yield* service.getSettings).useHpqlStorage);
+  }).pipe(Effect.provide(ServerSettingsModule.layerTest())),
 );

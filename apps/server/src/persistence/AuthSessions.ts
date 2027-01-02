@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -233,39 +233,23 @@ export const make = Effect.gen(function* () {
       Request: CreateAuthSessionInput,
       execute: (input) =>
         sql`
-        INSERT INTO auth_sessions (
-          session_id,
-          subject,
-          scopes,
-          method,
-          client_label,
-          client_ip_address,
-          client_user_agent,
-          client_device_type,
-          client_os,
-          client_browser,
-          issued_at,
-          expires_at,
-          revoked_at,
-          proof_key_thumbprint
-        )
-        VALUES (
-          ${input.sessionId},
-          ${input.subject},
-          ${JSON.stringify(input.scopes)},
-          ${input.method},
-          ${input.client.label},
-          ${input.client.ipAddress},
-          ${input.client.userAgent},
-          ${input.client.deviceType},
-          ${input.client.os},
-          ${input.client.browser},
-          ${input.issuedAt},
-          ${input.expiresAt},
-          NULL,
-          ${input.proofKeyThumbprint ?? null}
-        )
-        ${ignoreExisting ? sql`ON CONFLICT(session_id) DO NOTHING` : sql``}
+        PUT auth_sessions {
+          session_id: ${input.sessionId},
+          subject: ${input.subject},
+          scopes: ${JSON.stringify(input.scopes)},
+          method: ${input.method},
+          client_label: ${input.client.label},
+          client_ip_address: ${input.client.ipAddress},
+          client_user_agent: ${input.client.userAgent},
+          client_device_type: ${input.client.deviceType},
+          client_os: ${input.client.os},
+          client_browser: ${input.client.browser},
+          issued_at: ${input.issuedAt},
+          expires_at: ${input.expiresAt},
+          revoked_at: NULL,
+          proof_key_thumbprint: ${input.proofKeyThumbprint ?? null}
+        }
+        ${ignoreExisting ? sql`ON CONFLICT (session_id) NOTHING` : sql``}
       `,
     });
   const createSessionRow = insertSessionRow(false);
@@ -276,24 +260,24 @@ export const make = Effect.gen(function* () {
     Result: AuthSessionRawDbRow,
     execute: ({ sessionId }) =>
       sql`
-        SELECT
-          session_id AS "sessionId",
-          subject AS "subject",
-          scopes AS "scopes",
-          method AS "method",
-          client_label AS "clientLabel",
-          client_ip_address AS "clientIpAddress",
-          client_user_agent AS "clientUserAgent",
-          client_device_type AS "clientDeviceType",
-          client_os AS "clientOs",
-          client_browser AS "clientBrowser",
-          issued_at AS "issuedAt",
-          expires_at AS "expiresAt",
-          last_connected_at AS "lastConnectedAt",
-          revoked_at AS "revokedAt",
-          proof_key_thumbprint AS "proofKeyThumbprint"
-        FROM auth_sessions
+        GET auth_sessions
         WHERE session_id = ${sessionId}
+        SELECT
+          session_id AS sessionId,
+          subject AS subject,
+          scopes AS scopes,
+          method AS method,
+          client_label AS clientLabel,
+          client_ip_address AS clientIpAddress,
+          client_user_agent AS clientUserAgent,
+          client_device_type AS clientDeviceType,
+          client_os AS clientOs,
+          client_browser AS clientBrowser,
+          issued_at AS issuedAt,
+          expires_at AS expiresAt,
+          last_connected_at AS lastConnectedAt,
+          revoked_at AS revokedAt,
+          proof_key_thumbprint AS proofKeyThumbprint
       `,
   });
 
@@ -303,7 +287,6 @@ export const make = Effect.gen(function* () {
     execute: ({ session, revokedAt, replaceSessionId }) =>
       sql`
         UPDATE auth_sessions
-        SET revoked_at = ${revokedAt}
         WHERE ${
           replaceSessionId === undefined
             ? sql`subject = ${session.subject}`
@@ -312,7 +295,8 @@ export const make = Effect.gen(function* () {
           AND method = ${session.method}
           AND revoked_at IS NULL
           AND expires_at > ${revokedAt}
-        RETURNING session_id AS "sessionId"
+        SET revoked_at = ${revokedAt}
+        RETURN session_id AS sessionId
       `,
   });
 
@@ -321,26 +305,26 @@ export const make = Effect.gen(function* () {
     Result: AuthSessionRawDbRow,
     execute: ({ now, connectedSessionIds = [] }) =>
       sql`
-        SELECT
-          session_id AS "sessionId",
-          subject AS "subject",
-          scopes AS "scopes",
-          method AS "method",
-          client_label AS "clientLabel",
-          client_ip_address AS "clientIpAddress",
-          client_user_agent AS "clientUserAgent",
-          client_device_type AS "clientDeviceType",
-          client_os AS "clientOs",
-          client_browser AS "clientBrowser",
-          issued_at AS "issuedAt",
-          expires_at AS "expiresAt",
-          last_connected_at AS "lastConnectedAt",
-          revoked_at AS "revokedAt",
-          proof_key_thumbprint AS "proofKeyThumbprint"
-        FROM auth_sessions
+        GET auth_sessions
         WHERE revoked_at IS NULL
           AND (expires_at > ${now} OR ${sql.in("session_id", connectedSessionIds)})
         ORDER BY issued_at DESC, session_id DESC
+        SELECT
+          session_id AS sessionId,
+          subject AS subject,
+          scopes AS scopes,
+          method AS method,
+          client_label AS clientLabel,
+          client_ip_address AS clientIpAddress,
+          client_user_agent AS clientUserAgent,
+          client_device_type AS clientDeviceType,
+          client_os AS clientOs,
+          client_browser AS clientBrowser,
+          issued_at AS issuedAt,
+          expires_at AS expiresAt,
+          last_connected_at AS lastConnectedAt,
+          revoked_at AS revokedAt,
+          proof_key_thumbprint AS proofKeyThumbprint
       `,
   });
 
@@ -349,9 +333,9 @@ export const make = Effect.gen(function* () {
     execute: ({ sessionId, lastConnectedAt }) =>
       sql`
         UPDATE auth_sessions
-        SET last_connected_at = ${lastConnectedAt}
         WHERE session_id = ${sessionId}
           AND revoked_at IS NULL
+        SET last_connected_at = ${lastConnectedAt}
       `,
   });
 
@@ -361,10 +345,10 @@ export const make = Effect.gen(function* () {
     execute: ({ sessionId, revokedAt }) =>
       sql`
         UPDATE auth_sessions
-        SET revoked_at = ${revokedAt}
         WHERE session_id = ${sessionId}
           AND revoked_at IS NULL
-        RETURNING session_id AS "sessionId"
+        SET revoked_at = ${revokedAt}
+        RETURN session_id AS sessionId
       `,
   });
 
@@ -374,12 +358,12 @@ export const make = Effect.gen(function* () {
     execute: ({ sessionId, expiresAt, now, onlyIfExpiresBy }) =>
       sql`
         UPDATE auth_sessions
-        SET expires_at = ${expiresAt}
         WHERE session_id = ${sessionId}
           AND revoked_at IS NULL
           AND expires_at > ${now}
           AND (${onlyIfExpiresBy ?? null} IS NULL OR expires_at <= ${onlyIfExpiresBy ?? null})
-        RETURNING session_id AS "sessionId"
+        SET expires_at = ${expiresAt}
+        RETURN session_id AS sessionId
       `,
   });
 
@@ -388,10 +372,10 @@ export const make = Effect.gen(function* () {
     Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
     execute: ({ sessionId }) =>
       sql`
-        SELECT proof_key_thumbprint AS "proofKeyThumbprint"
-        FROM auth_sessions
+        GET auth_sessions
         WHERE session_id = ${sessionId}
           AND proof_key_thumbprint IS NOT NULL
+        SELECT proof_key_thumbprint AS proofKeyThumbprint
       `,
   });
 
@@ -401,10 +385,10 @@ export const make = Effect.gen(function* () {
     execute: ({ proofKeyThumbprint, revokedAt }) =>
       sql`
         UPDATE auth_sessions
-        SET revoked_at = ${revokedAt}
         WHERE proof_key_thumbprint = ${proofKeyThumbprint}
           AND revoked_at IS NULL
-        RETURNING session_id AS "sessionId"
+        SET revoked_at = ${revokedAt}
+        RETURN session_id AS sessionId
       `,
   });
 
@@ -414,10 +398,10 @@ export const make = Effect.gen(function* () {
     execute: ({ currentSessionId, revokedAt }) =>
       sql`
         UPDATE auth_sessions
-        SET revoked_at = ${revokedAt}
         WHERE session_id <> ${currentSessionId}
           AND revoked_at IS NULL
-        RETURNING session_id AS "sessionId"
+        SET revoked_at = ${revokedAt}
+        RETURN session_id AS sessionId
       `,
   });
 
@@ -468,7 +452,7 @@ export const make = Effect.gen(function* () {
 
   const getById: AuthSessionRepository["Service"]["getById"] = (input) =>
     getSessionRowById(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthSessionRepository.getById:query",
@@ -496,7 +480,7 @@ export const make = Effect.gen(function* () {
 
   const listActive: AuthSessionRepository["Service"]["listActive"] = (input) =>
     listActiveSessionRows(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthSessionRepository.listActive:query",
@@ -570,7 +554,7 @@ export const make = Effect.gen(function* () {
     input,
   ) =>
     proofKeyThumbprintRows(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthSessionRepository.getProofKeyThumbprint:query",

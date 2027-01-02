@@ -1,4 +1,4 @@
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -79,7 +79,7 @@ const listReports = Effect.fn("cli.feedback.listReports")(function* (flags: CliA
     if (!(yield* fs.exists(dbPath))) return [];
     // Read-only: no setup, no migrations, no writes, whether or not a server runs.
     return yield* readFeedbackReports.pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })),
+      Effect.provide(NodeHpqlClient.layer({ filename: dbPath, readonly: true })),
     );
   }).pipe(
     Effect.provide(ManagedPolicy.layer.pipe(Layer.provideMerge(ServerConfig.layer(config)))),

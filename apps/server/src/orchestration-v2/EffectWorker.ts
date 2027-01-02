@@ -837,8 +837,12 @@ const isLocked = ({ cause }: EffectOutbox.EffectOutboxError) =>
 const isLockedOrFull = (error: EffectOutbox.EffectOutboxError) =>
   isLocked(error) ||
   (SqlError.isSqlError(error.cause) &&
-    Predicate.hasProperty(error.cause.reason.cause, "errcode") &&
-    error.cause.reason.cause.errcode === SQLITE_FULL);
+    Predicate.isObject(error.cause.reason.cause) &&
+    ((Predicate.hasProperty(error.cause.reason.cause, "errcode") &&
+      error.cause.reason.cause.errcode === SQLITE_FULL) ||
+      (Predicate.hasProperty(error.cause.reason.cause, "code") &&
+        (error.cause.reason.cause.code === "STORAGE" ||
+          error.cause.reason.cause.code === "RESOURCE_LIMIT"))));
 const settlementRetrySchedule = Schedule.spaced(Duration.millis(100));
 const retryWhile =
   (waitsOut: (error: EffectOutbox.EffectOutboxError) => boolean) =>

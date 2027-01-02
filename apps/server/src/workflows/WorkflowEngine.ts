@@ -7,7 +7,6 @@ import * as EntityId from "effect/cluster/EntityId";
 import * as EntityType from "effect/cluster/EntityType";
 import * as MessageStorage from "effect/cluster/MessageStorage";
 import * as Sharding from "effect/cluster/Sharding";
-import * as SingleRunner from "effect/cluster/SingleRunner";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -86,6 +85,7 @@ import {
   WorkflowRunNotFoundError,
   Workflows,
 } from "./Workflows.ts";
+import * as HpqlMessageStorage from "./HpqlMessageStorage.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
 import { routineSpan, withoutRoutineSpans } from "@t3tools/shared/observability";
 
@@ -1816,7 +1816,7 @@ export const layer = (
             // Merged so the sweep can prune ended runs' journals from the same storage. Shard locks
             // stay in memory: the server ownership lock already keeps other processes off this
             // database, and a slow SQL lock refresh would otherwise interrupt every running step.
-            Layer.provideMerge(SingleRunner.layer({ runnerStorage: "memory" })),
+            Layer.provideMerge(HpqlMessageStorage.layerSingleRunner),
           ),
     ),
     Layer.provide(Layer.succeed(SqlClient.SafeIntegers, true)),

@@ -1,90 +1,59 @@
 import { assert, describe, it } from "@effect/vitest";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
-import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { migrationManifest, runMigrations } from "./Migrations.ts";
-import PullRequestFilesViewed from "./Migrations/053_PullRequestFilesViewed.ts";
-import RemoveRedundantProjectionIndexes from "./Migrations/056_RemoveRedundantProjectionIndexes.ts";
-import OrchestrationV2 from "./Migrations/055_OrchestrationV2.ts";
+import {
+  reconciledV2PreviewHistory,
+  reconcileV2PreviewMigration,
+} from "./reconcileV2PreviewMigration.ts";
 
-const seedPreview = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  yield* runMigrations({ toMigrationInclusive: 52 });
-  yield* Migrator.make({})({
-    loader: Migrator.fromRecord({ "53_OrchestrationV2": OrchestrationV2 }),
-  });
-  yield* sql`
-    INSERT INTO orchestration_v2_legacy_imports
-      (thread_id, source_updated_at, shell_imported_at, transcript_imported_at, imported_message_count)
-    VALUES ('preview-thread', '2026-09-15', '2026-09-15', '2026-09-16', 42)
-  `;
-  yield* sql`
-    UPDATE effect_sql_migrations SET created_at = '2026-09-15 00:00:00' WHERE migration_id = 53
-  `;
+const memoryLayer = NodeHpqlClient.layer({
+  filename: ":memory:",
+  dialect: "native",
+  strictIndexes: true,
 });
 
-describe("V2 preview upgrade", () => {
-  it.effect("upgrades a published preview without replaying V2 or losing import progress", () =>
+describe("V2 preview compatibility on pure HPQL", () => {
+  it.effect("returns history unchanged and runs pure HPQL migrations cleanly", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* seedPreview;
-      const imports = yield* sql`SELECT * FROM orchestration_v2_legacy_imports`;
-      // The preview ran V2 as migration 53. The upgrade renumbers it to 55 and runs the rest.
-      assert.deepStrictEqual(
-        yield* runMigrations(),
-        migrationManifest.filter(([id]) => id >= 53 && id !== 55),
-      );
-      assert.deepStrictEqual(yield* runMigrations(), []);
-      assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
-      const history = yield* sql<{ readonly migration_id: number; readonly name: string }>`
-        SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
-      `;
-      assert.deepStrictEqual(
-        history.map((row) => [row.migration_id, row.name] as const),
-        migrationManifest,
-      );
-      assert.deepStrictEqual(
-        yield* sql`SELECT created_at FROM effect_sql_migrations WHERE migration_id = 55`,
-        [{ created_at: "2026-09-15 00:00:00" }],
-      );
-      yield* sql`
-        INSERT INTO pull_request_files_viewed
-          (provider, host, repository, number, viewer, path, revision, viewed_at)
-        VALUES ('github', 'github.com', 'owner/repo', 1, 'viewer', 'file.ts', 'revision', '2026-09-17')
-      `;
-      assert.strictEqual((yield* sql`SELECT * FROM pull_request_files_viewed`).length, 1);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
-  );
+      const sample = [{ id: 1, name: "PureHpqlSchemaV1" }];
+      assert.deepStrictEqual(reconciledV2PreviewHistory(sample), sample);
+      assert.deepStrictEqual(yield* reconcileV2PreviewMigration(), []);
 
-  it.effect.each([true])("upgrades preview migration 54 with index cleanup %s", (withIndexes) =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* runMigrations({ toMigrationInclusive: 52 });
-      yield* Migrator.make({})({
-        loader: Migrator.fromRecord({
-          "53_PullRequestFilesViewed": PullRequestFilesViewed,
-          "54_OrchestrationV2": OrchestrationV2,
-          ...(withIndexes
-            ? { "55_RemoveRedundantProjectionIndexes": RemoveRedundantProjectionIndexes }
-            : {}),
-        }),
-      });
-      yield* runMigrations();
+      assert.deepStrictEqual(yield* runMigrations(), migrationManifest);
       assert.deepStrictEqual(yield* runMigrations(), []);
-      const history = yield* sql<{
-        readonly migration_id: number;
-        readonly name: string;
-      }>`SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id`;
+
+      const history = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+        GET t3_schema_migrations SCAN ORDER BY migration_id SELECT migration_id, name
+      `;
       assert.deepStrictEqual(
         history.map((row) => [row.migration_id, row.name] as const),
         migrationManifest,
       );
-      const columns = yield* sql<{
-        readonly name: string;
-      }>`PRAGMA table_info(projection_threads)`;
-      assert.ok(columns.some((column) => column.name === "auto_settle_disabled_at"));
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+
+      yield* sql`
+        PUT pull_request_files_viewed {
+          provider: 'github',
+          host: 'github.com',
+          repository: 'owner/repo',
+          number: 1,
+          viewer: 'viewer',
+          path: 'file.ts',
+          revision: 'revision',
+          viewed_at: '2026-09-17'
+        }
+      `;
+      assert.strictEqual((yield* sql`GET pull_request_files_viewed SCAN SELECT path`).length, 1);
+
+      const columns = yield* sql<{ readonly column_name: string }>`
+        GET _hpql_columns SCAN
+        WHERE table_name = 'projection_threads'
+        SELECT column_name
+      `;
+      assert.ok(columns.some((column) => column.column_name === "auto_settle_disabled_at"));
+    }).pipe(Effect.provide(memoryLayer)),
   );
 });

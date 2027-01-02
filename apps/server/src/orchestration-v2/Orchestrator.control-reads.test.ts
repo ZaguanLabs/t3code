@@ -1,4 +1,4 @@
-import * as NodeSqlite from "node:sqlite";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
 import { assert, it } from "@effect/vitest";
 import {
@@ -57,13 +57,6 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
-
-declare module "node:sqlite" {
-  interface StatementSync {
-    // Node 26 has this; @types/node 24 does not declare it yet.
-    stat(counter: "vmStep"): number;
-  }
-}
 
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
@@ -764,17 +757,27 @@ it.effect(
         assert.ok(shell);
         assert.equal(shell.autoSettleDisabledAt == null, enabled);
       }
-      yield* sql`INSERT INTO orchestration_v2_projection_messages
-      (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
-      VALUES ('obsolete', ${threadId}, NULL, NULL, 'assistant', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_messages {
+          message_id: 'obsolete',
+          thread_id: ${threadId},
+          run_id: NULL,
+          node_id: NULL,
+          role: 'assistant',
+          streaming: 0,
+          created_at: ${DateTime.formatIso(now)},
+          updated_at: ${DateTime.formatIso(now)},
+          payload_json: '{"obsolete":true}'
+        }
+      `;
       assert.equal((yield* Effect.exit(projections.getThreadProjection(threadId)))._tag, "Failure");
-      yield* sql`UPDATE orchestration_v2_projection_messages SET role = 'user' WHERE message_id = 'obsolete'`;
+      yield* sql`UPDATE orchestration_v2_projection_messages WHERE message_id = 'obsolete' SET role = 'user'`;
       yield* orchestrator.dispatch({
         type: "queue.resume",
         commandId: CommandId.make("resume-empty-queue"),
         threadId,
       });
-      yield* sql`UPDATE orchestration_v2_projection_messages SET role = 'assistant' WHERE message_id = 'obsolete'`;
+      yield* sql`UPDATE orchestration_v2_projection_messages WHERE message_id = 'obsolete' SET role = 'assistant'`;
       yield* orchestrator.dispatch({
         type: "thread.metadata.update",
         commandId: CommandId.make("rename-control"),
@@ -987,17 +990,44 @@ it.effect(
         (yield* projections.getThreadProviderContext(threadId)).providerSessions,
         [],
       );
-      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
-        (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          type, status, ordinal, updated_at, payload_json)
-        VALUES ('obsolete-output', ${threadId}, NULL, NULL, NULL, NULL,
-          'command_execution', 'completed', 900, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_plans
-        (plan_id, thread_id, run_id, node_id, kind, status, payload_json)
-        VALUES ('obsolete-plan', ${threadId}, NULL, 'old-node', 'proposed', 'completed', '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_context_handoffs
-        (context_handoff_id, thread_id, target_run_id, to_provider_thread_id, strategy, status, updated_at, payload_json)
-        VALUES ('obsolete-handoff', ${threadId}, 'old-run', 'old-provider-thread', 'full_thread_summary', 'ready', ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_turn_items {
+          turn_item_id: 'obsolete-output',
+          thread_id: ${threadId},
+          run_id: NULL,
+          node_id: NULL,
+          provider_thread_id: NULL,
+          provider_turn_id: NULL,
+          type: 'command_execution',
+          status: 'completed',
+          ordinal: 900,
+          updated_at: ${DateTime.formatIso(now)},
+          payload_json: '{"obsolete":true}'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_plans {
+          plan_id: 'obsolete-plan',
+          thread_id: ${threadId},
+          run_id: NULL,
+          node_id: 'old-node',
+          kind: 'proposed',
+          status: 'completed',
+          payload_json: '{"obsolete":true}'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_context_handoffs {
+          context_handoff_id: 'obsolete-handoff',
+          thread_id: ${threadId},
+          target_run_id: 'old-run',
+          to_provider_thread_id: 'old-provider-thread',
+          strategy: 'full_thread_summary',
+          status: 'ready',
+          updated_at: ${DateTime.formatIso(now)},
+          payload_json: '{"obsolete":true}'
+        }
+      `;
       for (const status of [
         "resolved_native",
         "resolved_portable",
@@ -1005,31 +1035,61 @@ it.effect(
         "consumed",
         "superseded",
       ]) {
-        yield* sql`INSERT INTO orchestration_v2_projection_context_transfers
-          (context_transfer_id, source_thread_id, target_thread_id, target_run_id,
-            type, status, updated_at, payload_json)
-          VALUES (${`obsolete-transfer:${status}`}, 'old-source', ${threadId}, NULL,
-            'merge_back', ${status}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+        yield* sql`
+          PUT orchestration_v2_projection_context_transfers {
+            context_transfer_id: ${`obsolete-transfer:${status}`},
+            source_thread_id: 'old-source',
+            target_thread_id: ${threadId},
+            target_run_id: NULL,
+            type: 'merge_back',
+            status: ${status},
+            updated_at: ${DateTime.formatIso(now)},
+            payload_json: '{"obsolete":true}'
+          }
+        `;
       }
       assert.equal(
         (yield* Effect.exit(projections.getThreadRecords(threadId, ["contextTransfers"])))._tag,
         "Failure",
       );
       // A delegated task that ended and handed its result over.
-      yield* sql`INSERT INTO orchestration_v2_projection_subagents
-        (subagent_id, thread_id, run_id, parent_node_id, provider, provider_thread_id,
-          child_thread_id, origin, status, updated_at, payload_json, completion_delivery_state)
-        VALUES ('obsolete-task', ${threadId}, 'old-run', 'old-node', 'codex', 'obsolete-task-thread',
-          'old-child', 'app_owned', 'completed', ${DateTime.formatIso(now)}, '{"obsolete":true}',
-          'delivered')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_nodes
-        (node_id, thread_id, run_id, root_node_id, kind, status, payload_json)
-        VALUES ('obsolete-task', ${threadId}, 'old-run', 'old-node', 'subagent', 'completed',
-          '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
-        (provider_thread_id, thread_id, provider, status, updated_at, payload_json)
-        VALUES ('obsolete-task-thread', 'old-child', 'codex', 'idle', ${DateTime.formatIso(now)},
-          '{"obsolete":true}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_subagents {
+          subagent_id: 'obsolete-task',
+          thread_id: ${threadId},
+          run_id: 'old-run',
+          parent_node_id: 'old-node',
+          provider: 'codex',
+          provider_thread_id: 'obsolete-task-thread',
+          child_thread_id: 'old-child',
+          origin: 'app_owned',
+          status: 'completed',
+          updated_at: ${DateTime.formatIso(now)},
+          payload_json: '{"obsolete":true}',
+          completion_delivery_state: 'delivered'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_nodes {
+          node_id: 'obsolete-task',
+          thread_id: ${threadId},
+          run_id: 'old-run',
+          root_node_id: 'old-node',
+          kind: 'subagent',
+          status: 'completed',
+          payload_json: '{"obsolete":true}'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_provider_threads {
+          provider_thread_id: 'obsolete-task-thread',
+          thread_id: 'old-child',
+          provider: 'codex',
+          status: 'idle',
+          updated_at: ${DateTime.formatIso(now)},
+          payload_json: '{"obsolete":true}'
+        }
+      `;
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("dispatch-with-old-history"),
@@ -1046,16 +1106,20 @@ it.effect(
       });
       assert.isAbove(fresh.turnItems.at(-1)!.ordinal, 900);
       // Archive and deletion read transfer history to find side chats.
-      yield* sql`DELETE FROM orchestration_v2_projection_context_transfers
-        WHERE target_thread_id = ${threadId}`;
+      yield* sql`
+        DELETE orchestration_v2_projection_context_transfers
+        WHERE target_thread_id = ${threadId}
+      `;
       yield* orchestrator.dispatch({
         type: "thread.archive",
         commandId: CommandId.make("archive-with-old-history"),
         threadId,
       });
       // Deletion still reads the thread's tasks.
-      yield* sql`DELETE FROM orchestration_v2_projection_subagents
-        WHERE subagent_id = 'obsolete-task'`;
+      yield* sql`
+        DELETE orchestration_v2_projection_subagents
+        WHERE subagent_id = 'obsolete-task'
+      `;
       yield* orchestrator.dispatch({
         type: "thread.delete",
         commandId: CommandId.make("delete-with-old-history"),
@@ -1949,14 +2013,29 @@ it.effect("an interrupted task dismisses only its own question, without reading 
       ],
     });
     // Reading either of these rows fails.
-    yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
-      (runtime_request_id, thread_id, node_id, kind, status, created_at, resolved_at, payload_json)
-      VALUES ('request:obsolete', ${threadId}, ${rootNode.id}, 'command', 'resolved',
-        '1969-01-01T00:00:00.000Z', '1969-01-01T00:00:00.000Z', '{"obsolete":true}')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_nodes
-      (node_id, thread_id, run_id, root_node_id, kind, status, payload_json)
-      VALUES ('node:obsolete', ${threadId}, ${run.id}, ${rootNode.id}, 'tool_call', 'completed',
-        '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_runtime_requests {
+        runtime_request_id: 'request:obsolete',
+        thread_id: ${threadId},
+        node_id: ${rootNode.id},
+        kind: 'command',
+        status: 'resolved',
+        created_at: '1969-01-01T00:00:00.000Z',
+        resolved_at: '1969-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
+    yield* sql`
+      PUT orchestration_v2_projection_nodes {
+        node_id: 'node:obsolete',
+        thread_id: ${threadId},
+        run_id: ${run.id},
+        root_node_id: ${rootNode.id},
+        kind: 'tool_call',
+        status: 'completed',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
 
     yield* orchestrator.recoverDelegatedTasks;
     const task = yield* projections.getThreadRecords(parentThreadId, ["subagents"]);
@@ -2392,15 +2471,31 @@ it.effect("a delegated question reads neither the parent's nor the task's old re
       },
     } satisfies OrchestrationV2DomainEvent;
     // An older task of the parent and an older step of the child; reading either fails.
-    yield* sql`INSERT INTO orchestration_v2_projection_subagents
-      (subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
-        completion_delivery_state, payload_json)
-      VALUES ('obsolete-task', ${parentThreadId}, 'old-run', 'old-node', 'codex', 'app_owned',
-        'completed', '2026-01-01T00:00:00.000Z', 'delivered', '{"obsolete":true}')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_nodes
-      (node_id, thread_id, run_id, root_node_id, kind, status, payload_json)
-      VALUES ('obsolete-step', ${task.childThreadId!}, 'old-run', 'old-node', 'tool_call',
-        'completed', '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_subagents {
+        subagent_id: 'obsolete-task',
+        thread_id: ${parentThreadId},
+        run_id: 'old-run',
+        parent_node_id: 'old-node',
+        provider: 'codex',
+        origin: 'app_owned',
+        status: 'completed',
+        updated_at: '2026-01-01T00:00:00.000Z',
+        completion_delivery_state: 'delivered',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
+    yield* sql`
+      PUT orchestration_v2_projection_nodes {
+        node_id: 'obsolete-step',
+        thread_id: ${task.childThreadId!},
+        run_id: 'old-run',
+        root_node_id: 'old-node',
+        kind: 'tool_call',
+        status: 'completed',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
     const wakeStatus = projections
       .getThreadRecords(parentThreadId, ["runs"])
       .pipe(
@@ -2434,8 +2529,10 @@ it.effect("a delegated question reads neither the parent's nor the task's old re
     );
 
     // Cancelling the wake reads the parent's tasks itself.
-    yield* sql`DELETE FROM orchestration_v2_projection_subagents
-      WHERE subagent_id = 'obsolete-task'`;
+    yield* sql`
+      DELETE orchestration_v2_projection_subagents
+      WHERE subagent_id = 'obsolete-task'
+    `;
     const settled = {
       id: EventId.make("event:answered-question-settled"),
       type: "subagent.updated",
@@ -2499,19 +2596,36 @@ it.effect("ending a wait on or stopping a subagent does not read old records", (
       creationSource: "mcp",
     });
     // A message of a long-finished run; reading it fails, so a bounded upgrade never does.
-    yield* sql`INSERT INTO orchestration_v2_projection_messages
-      (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
-      VALUES ('obsolete-message', ${parentThreadId}, 'old-run', 'assistant', 0,
-        '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_messages {
+        message_id: 'obsolete-message',
+        thread_id: ${parentThreadId},
+        run_id: 'old-run',
+        role: 'assistant',
+        streaming: 0,
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
     const childThreadId = (yield* projections.getThreadRecords(parentThreadId, ["subagents"]))
       .subagents[0]!.childThreadId!;
-    const addOldRun = (threadId: ThreadId) =>
-      sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-        VALUES (${`old-run:${threadId}`}, ${threadId}, 0, 'codex', 'completed',
-          '1969-01-01T00:00:00.000Z', '1969-01-01T00:00:00.000Z', '{"obsolete":true}')`;
-    const removeOldRuns = sql`DELETE FROM orchestration_v2_projection_runs
-      WHERE run_id LIKE 'old-run:%'`;
+    const addOldRun = (threadId: ThreadId) => sql`
+      PUT orchestration_v2_projection_runs {
+        run_id: ${`old-run:${threadId}`},
+        thread_id: ${threadId},
+        ordinal: 0,
+        provider: 'codex',
+        status: 'completed',
+        requested_at: '1969-01-01T00:00:00.000Z',
+        completed_at: '1969-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
+    const removeOldRuns = sql`
+      DELETE orchestration_v2_projection_runs SCAN
+      WHERE run_id LIKE 'old-run:%'
+    `;
     const stop = (id: string, subagentId: NodeId) =>
       orchestrator
         .dispatch({
@@ -2597,8 +2711,8 @@ it.effect("ending a wait on or stopping a subagent does not read old records", (
     const event = { threadId: parentThreadId, runId: parentRun.id, occurredAt: now };
     // Run updates keep the binding, so only the stored row can lose it.
     yield* sql`UPDATE orchestration_v2_projection_runs
-      SET payload_json = json_remove(payload_json, '$.delegatedTaskId')
-      WHERE run_id = ${followUp.id}`;
+      WHERE run_id = ${followUp.id}
+      SET payload_json = CAST(json_remove(payload_json, '$.delegatedTaskId') AS TEXT)`;
     assert.deepEqual(yield* stop("stop-orphaned-follow-up", delegatedTaskId!), ["cancelled"]);
 
     // A native stop goes to the latest turn of the provider thread its run used.
@@ -2653,8 +2767,11 @@ it.effect("ending a wait on or stopping a subagent does not read old records", (
         });
       }
     }
-    yield* sql`UPDATE orchestration_v2_projection_provider_turns SET payload_json = '{"obsolete":true}'
-      WHERE provider_turn_id = ${`${providerThreadId}:turn:1`}`;
+    yield* sql`
+      UPDATE orchestration_v2_projection_provider_turns
+      WHERE provider_turn_id = ${`${providerThreadId}:turn:1`}
+      SET payload_json = '{"obsolete":true}'
+    `;
     const nativeId = NodeId.make("node:native-stop");
     yield* projections.apply({
       ...event,
@@ -2964,7 +3081,12 @@ it.effect("records a new thread and delegates work without reading the parent's 
     yield* orchestrator.recoverDelegatedTasks.pipe(recordStatements);
     const finishQueries = statements.slice(beforeFinish).map(([query]) => query);
     assert.isNotEmpty(finishQueries);
-    assert.notMatch(finishQueries.join("\n"), /COUNT\(\*\).*orchestration_v2_projection_messages/);
+    assert.isFalse(
+      finishQueries.some(
+        (query) =>
+          query.includes("orchestration_v2_projection_messages") && /COUNT\(\*\)/i.test(query),
+      ),
+    );
     const finished = yield* projections.getThreadRecords(parentThreadId, [
       "subagents",
       "nodes",
@@ -3011,52 +3133,114 @@ it.effect("records a new thread and delegates work without reading the parent's 
       [parentRun.id, providerTurnId],
     );
 
-    // SQLite VM steps must stay flat as parent history grows.
-    const copyPath = "file:/delegated-task-reads?vfs=memdb";
-    using copy = new NodeSqlite.DatabaseSync(copyPath);
-    yield* sql`VACUUM INTO ${copyPath}`;
-    const reads = statements.filter(([query]) => /^\s*(SELECT|WITH)\b/.test(query));
-    const readSteps = () =>
-      reads.reduce((steps, [query, params]) => {
-        const statement = copy.prepare(query);
-        statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-        return steps + statement.stat("vmStep");
-      }, 0);
-    const shortSteps = readSteps();
-    assert.isAbove(shortSteps, 0);
-    const addHistory = (table: string, key: string, renamed: ReadonlyArray<string> = []) => {
-      const name = `orchestration_v2_projection_${table}`;
-      const columns = copy
-        .prepare(`SELECT name FROM pragma_table_info('${name}')`)
-        .all()
-        .map((column) => String(column.name));
-      const values = columns.map((column) =>
-        column === key || renamed.includes(column)
-          ? `CASE WHEN ${column} = '${parentThreadId}' THEN ${column} ELSE ${column} || ':history:' || history.n END`
-          : column === "ordinal"
-            ? "ordinal + history.n"
-            : column,
+    // HPQL query plans must stay indexed and returned row counts flat as parent history grows.
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const reads = statements.filter(([query]) => /^\s*(GET|WITH)\b/i.test(query));
+    assert.isNotEmpty(reads);
+    const toHpqlParams = (params: ReadonlyArray<unknown>): NodeHpqlClient.HpqlParams =>
+      params.map((value) => (value === undefined ? null : value)) as NodeHpqlClient.HpqlParams;
+    const explainReads = () =>
+      reads.map(([query, params]) => ({
+        query,
+        plan: hpqlDb.explain!(query, toHpqlParams(params)),
+      }));
+    const readRowCount = () =>
+      reads.reduce(
+        (count, [query, params]) => count + hpqlDb.query(query, toHpqlParams(params)).length,
+        0,
       );
-      copy.exec(`WITH RECURSIVE history(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM history WHERE n < 300)
-        INSERT INTO ${name} (${columns.join(", ")})
-        SELECT ${values.join(", ")} FROM ${name}, history
-        WHERE '${parentThreadId}' IN (${columns.filter((column) => column.endsWith("thread_id")).join(", ")})`);
-    };
-    addHistory("nodes", "node_id");
-    addHistory("turn_items", "turn_item_id", ["node_id"]);
-    addHistory("subagents", "subagent_id", ["child_thread_id"]);
-    addHistory("context_transfers", "context_transfer_id", [
-      "source_thread_id",
-      "target_thread_id",
-    ]);
-    addHistory("runs", "run_id");
-    // The history's runs have ended; only the parent's own run is still going.
-    copy.exec(`UPDATE orchestration_v2_projection_runs
-      SET status = 'completed', completed_at = requested_at WHERE run_id LIKE '%:history:%'`);
-    addHistory("run_attempts", "attempt_id", ["run_id"]);
-    addHistory("messages", "message_id");
-    addHistory("provider_turns", "provider_turn_id", ["run_attempt_id"]);
-    assert.isAtMost(readSteps(), shortSteps * 1.1);
+    for (const { query, plan } of explainReads()) {
+      assert.notInclude(plan, "FULL_SCAN", `Unindexed read plan for ${query}: ${plan}`);
+    }
+    const shortRows = readRowCount();
+    const addHistory = Effect.fnUntraced(function* (
+      table: string,
+      key: string,
+      renamed: ReadonlyArray<string> = [],
+      count = 300,
+      tag = "history",
+    ) {
+      const name = `orchestration_v2_projection_${table}`;
+      const columnRows = yield* sql<{
+        readonly column_name: string;
+        readonly generated: boolean;
+      }>`
+        GET _hpql_columns SCAN
+        WHERE table_name = ${name}
+        ORDER BY ordinal
+        SELECT column_name, generated
+      `;
+      const columns = columnRows
+        .filter((column) => !column.generated)
+        .map((column) => column.column_name);
+      const threadColumns = columns.filter((column) => column.endsWith("thread_id"));
+      const existing = yield* sql.unsafe<Record<string, unknown>>(`GET \`${name}\` SCAN SELECT *`);
+      const seedRows = existing.filter(
+        (row) =>
+          typeof row[key] === "string" &&
+          !row[key].includes(":history-") &&
+          threadColumns.some((column) => row[column] === parentThreadId),
+      );
+      const maxOrdinal = existing.reduce(
+        (max, row) => (typeof row.ordinal === "number" ? Math.max(max, row.ordinal) : max),
+        0,
+      );
+      const batch: Array<Record<string, unknown>> = [];
+      for (const [seedIndex, seed] of seedRows.entries()) {
+        for (let n = 1; n <= count; n++) {
+          const clone: Record<string, unknown> = {};
+          for (const column of columns) {
+            const value = seed[column];
+            if ((column === key || renamed.includes(column)) && typeof value === "string") {
+              clone[column] = value === parentThreadId ? value : `${value}:${tag}:${n}`;
+            } else if (column === "ordinal" && typeof value === "number") {
+              clone[column] = maxOrdinal + seedIndex * count + n;
+            } else if (table === "runs" && column === "status") {
+              clone[column] = "completed";
+            } else if (table === "runs" && column === "completed_at") {
+              clone[column] = seed.requested_at;
+            } else {
+              clone[column] = value ?? null;
+            }
+          }
+          batch.push(clone);
+        }
+      }
+      for (let index = 0; index < batch.length; index += 100) {
+        const [firstRow, ...restRows] = batch.slice(index, index + 100);
+        if (firstRow === undefined) continue;
+        yield* sql`PUT ${sql(name)} ${sql.insert([firstRow, ...restRows])}`;
+      }
+    });
+    const seedAllHistory = (count: number, tag: string) =>
+      Effect.gen(function* () {
+        yield* addHistory("nodes", "node_id", [], count, tag);
+        yield* addHistory("turn_items", "turn_item_id", ["node_id"], count, tag);
+        yield* addHistory("subagents", "subagent_id", ["child_thread_id"], count, tag);
+        yield* addHistory(
+          "context_transfers",
+          "context_transfer_id",
+          ["source_thread_id", "target_thread_id"],
+          count,
+          tag,
+        );
+        yield* addHistory("runs", "run_id", [], count, tag);
+        yield* addHistory("run_attempts", "attempt_id", ["run_id"], count, tag);
+        yield* addHistory("messages", "message_id", [], count, tag);
+        yield* addHistory("provider_turns", "provider_turn_id", ["run_attempt_id"], count, tag);
+      });
+    yield* seedAllHistory(150, "history-a");
+    const afterFirstBatch = readRowCount();
+    assert.isAtMost(afterFirstBatch, Math.ceil(shortRows * 1.1));
+    yield* seedAllHistory(150, "history-b");
+    assert.equal(readRowCount(), afterFirstBatch);
+    for (const { query, plan } of explainReads()) {
+      assert.notInclude(
+        plan,
+        "FULL_SCAN",
+        `Unindexed read plan after history for ${query}: ${plan}`,
+      );
+    }
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -3270,14 +3454,29 @@ const finishedThreadToSettle = Effect.fn(function* (threadId: ThreadId, queueWak
     payload: { ...run, status: "completed", startedAt: completedAt, completedAt },
   });
   // Older than the run above; reading either row fails.
-  yield* sql`INSERT INTO orchestration_v2_projection_runs
-    (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-    VALUES ('obsolete-run', ${threadId}, 0, 'codex', 'completed', '2025-01-01T00:00:00.000Z',
-      '2025-01-01T00:00:00.000Z', '{"obsolete":true}')`;
-  yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
-    (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
-    VALUES ('obsolete-request', ${threadId}, 'old-node', 'command', 'resolved',
-      '2025-01-01T00:00:00.000Z', '{"obsolete":true}')`;
+  yield* sql`
+    PUT orchestration_v2_projection_runs {
+      run_id: 'obsolete-run',
+      thread_id: ${threadId},
+      ordinal: 0,
+      provider: 'codex',
+      status: 'completed',
+      requested_at: '2025-01-01T00:00:00.000Z',
+      completed_at: '2025-01-01T00:00:00.000Z',
+      payload_json: '{"obsolete":true}'
+    }
+  `;
+  yield* sql`
+    PUT orchestration_v2_projection_runtime_requests {
+      runtime_request_id: 'obsolete-request',
+      thread_id: ${threadId},
+      node_id: 'old-node',
+      kind: 'command',
+      status: 'resolved',
+      created_at: '2025-01-01T00:00:00.000Z',
+      payload_json: '{"obsolete":true}'
+    }
+  `;
   return run;
 });
 
@@ -3408,8 +3607,10 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
       });
     const nextOrdinal = Effect.gen(function* () {
       const [row] = yield* sql<{ readonly ordinal: number }>`
+        GET orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
         SELECT COALESCE(MAX(ordinal), 0) + 1 AS ordinal
-        FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+      `;
       return row!.ordinal;
     });
     // Settled history: each run leaves completed leaf nodes, tool output and a reply.
@@ -3564,6 +3765,12 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
       },
     });
 
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const explainQuery = (query: string, params: ReadonlyArray<unknown>) =>
+      hpqlDb.explain!(
+        query,
+        params.map((value) => (value === undefined ? null : value)) as NodeHpqlClient.HpqlParams,
+      );
     const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
     const stopReads: typeof statements = [];
     const observe: Statement.Transformer = (statement) => {
@@ -3573,7 +3780,7 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
         statements.push(compiled);
       }
       if (
-        /^\s*SELECT payload_json\s+FROM orchestration_v2_projection_(runs|messages)\b/.test(
+        /^\s*GET\s+orchestration_v2_projection_(runs|messages)\b[\s\S]*\bSELECT\s+payload_json\b/.test(
           compiled[0],
         )
       ) {
@@ -3581,49 +3788,51 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
       }
       return Effect.succeed(statement);
     };
-    const historyWalks = Effect.fnUntraced(function* (commandType: string) {
+    const historyWalks = (commandType: string) => {
       const walks: Array<string> = [];
       for (const [query, params] of statements.splice(0)) {
-        const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
-        for (const { detail } of plan) {
-          // A history-sized read: an ordering pass over every message item for a narrowed
-          // message read, or a node/turn-item row search bounded by nothing but the thread.
-          // Walking only a covering index's ids reads no payloads.
-          if (
-            (detail.includes("TEMP B-TREE FOR GROUP BY") && query.includes("json_each")) ||
-            (/^SEARCH .*(node|turn_item).* \(thread_id=\?\)$/.test(detail) &&
-              !detail.includes("USING COVERING INDEX") &&
-              // Partial indexes hold only active items or failed errors.
-              !detail.includes("turn_items_active_ordinal_idx") &&
-              !detail.includes("failed_error_idx") &&
-              !(detail.includes("message_ordinal_idx") && !query.includes("json_each"))) ||
-            // Every active run in the environment, not only this thread's.
-            /^SEARCH .*runs.* \(status=\?\)$/.test(detail) ||
-            // A status-filtered read that fetches every typed row to check its status.
-            (/^SEARCH .*turn_items USING INDEX .* \(thread_id=\? AND type=\?\)$/.test(detail) &&
-              query.includes("status IN"))
-          ) {
-            walks.push(`${commandType}: ${detail}\n  in: ${query.replace(/\s+/g, " ").trim()}`);
-          }
+        const plan = explainQuery(query, params);
+        // A history-sized read: full scan, or an index scan bounded only by thread_id on
+        // non-covering payload tables (except partial failed_error / message_ordinal indexes).
+        if (
+          plan.includes("FULL_SCAN") ||
+          (/INDEX_SCAN USING \S*(node|turn_item)\S* \(cols=1\)/.test(plan) &&
+            !plan.includes("COVERING") &&
+            !plan.includes("failed_error_idx") &&
+            !(plan.includes("message_ordinal_idx") && !query.includes("json_each")) &&
+            !plan.includes("_live_idx") &&
+            !plan.includes("_active_") &&
+            !plan.includes("_recovery_idx") &&
+            !plan.includes("_stop_request_idx") &&
+            !plan.includes("_waiting_link_idx") &&
+            !plan.includes("_usage_limit_idx")) ||
+          /INDEX_SCAN USING \S*runs_recovery_idx\b.*\(cols=1\)/.test(plan)
+        ) {
+          walks.push(`${commandType}: ${plan}\n  in: ${query.replace(/\s+/g, " ").trim()}`);
         }
       }
-      return walks;
-    });
+      return Effect.succeed(walks);
+    };
     const observed = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(Effect.provideService(Statement.CurrentTransformer, observe));
 
-    const expectBoundedReads = Effect.fnUntraced(function* (commandType: string) {
+    const expectBoundedReads = (commandType: string) => {
       const unbounded: Array<string> = [];
       for (const [query, params] of stopReads.splice(0)) {
-        const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
+        const plan = explainQuery(query, params);
         if (
-          plan.some(({ detail }) => /^SEARCH .*(runs|messages) .*\(thread_id=\?\)$/.test(detail))
+          plan.includes("FULL_SCAN") ||
+          (/INDEX_SCAN USING \S*(runs_thread_ordinal_idx|runs_thread_status_idx|messages_thread_created_idx)\b \(cols=1\)/.test(
+            plan,
+          ) &&
+            !plan.includes("LIMIT"))
         ) {
-          unbounded.push(query.replace(/\s+/g, " ").trim());
+          unbounded.push(`${plan} :: ${query.replace(/\s+/g, " ").trim()}`);
         }
       }
       assert.deepEqual(unbounded, [], `${commandType} read every run or user message`);
-    });
+      return Effect.void;
+    };
 
     yield* observed(dispatch("queued"));
     const walks = yield* historyWalks("message.dispatch");
@@ -4362,15 +4571,30 @@ it.effect("deletes a thread without reading its finished runs' history", () =>
       creationSource: "web",
     });
     // Rows of a long-finished run; reading them fails, so a bounded delete never does.
-    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
-      (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
-        provider_thread_id, status, payload_json)
-      VALUES ('obsolete-attempt', ${threadId}, 'old-run', 1, 'old-node', 'codex',
-        'old-provider-thread', 'completed', '{"obsolete":true}')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_nodes
-      (node_id, thread_id, run_id, root_node_id, kind, status, payload_json)
-      VALUES ('obsolete-tool-call', ${threadId}, 'old-run', 'old-node', 'tool_call', 'completed',
-        '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_run_attempts {
+        attempt_id: 'obsolete-attempt',
+        thread_id: ${threadId},
+        run_id: 'old-run',
+        attempt_ordinal: 1,
+        root_node_id: 'old-node',
+        provider: 'codex',
+        provider_thread_id: 'old-provider-thread',
+        status: 'completed',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
+    yield* sql`
+      PUT orchestration_v2_projection_nodes {
+        node_id: 'obsolete-tool-call',
+        thread_id: ${threadId},
+        run_id: 'old-run',
+        root_node_id: 'old-node',
+        kind: 'tool_call',
+        status: 'completed',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
     yield* orchestrator.dispatch({
       type: "thread.delete",
       commandId: CommandId.make("delete-long-history"),
@@ -4412,14 +4636,29 @@ it.effect("snoozes a thread without reading its finished runs or answered reques
       creationSource: "web",
     });
     // Older than the run above; reading either row fails.
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-      VALUES ('obsolete-run', ${threadId}, 0, 'codex', 'completed', '2026-01-01T00:00:00.000Z',
-        '2026-01-01T00:00:00.000Z', '{"obsolete":true}')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
-      (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
-      VALUES ('obsolete-request', ${threadId}, 'old-node', 'command', 'resolved',
-        '2026-01-01T00:00:00.000Z', '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_runs {
+        run_id: 'obsolete-run',
+        thread_id: ${threadId},
+        ordinal: 0,
+        provider: 'codex',
+        status: 'completed',
+        requested_at: '2026-01-01T00:00:00.000Z',
+        completed_at: '2026-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
+    yield* sql`
+      PUT orchestration_v2_projection_runtime_requests {
+        runtime_request_id: 'obsolete-request',
+        thread_id: ${threadId},
+        node_id: 'old-node',
+        kind: 'command',
+        status: 'resolved',
+        created_at: '2026-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
     yield* orchestrator.dispatch({
       type: "thread.snooze",
       commandId: CommandId.make("snooze-long-history"),
@@ -4444,15 +4683,26 @@ it.effect("control and workspace commands do not read finished runs or answered 
     const workspaceRoot = process.cwd();
 
     for (const projectId of [sourceProjectId, targetProjectId]) {
-      yield* sql`INSERT INTO projection_projects (
-          project_id, title, has_custom_title, workspace_root, default_model_selection_json,
-          default_thread_env_mode, auto_pull, favicon_path, project_icon_json, scripts_json,
-          tracked_folders_json, pinned_at, archived_at, created_at, updated_at, deleted_at
-        ) VALUES (
-          ${projectId}, ${projectId}, 0, ${workspaceRoot}, NULL,
-          'local', 0, NULL, NULL, '[]',
-          '[]', NULL, NULL, ${nowIso}, ${nowIso}, NULL
-        )`;
+      yield* sql`
+        PUT projection_projects {
+          project_id: ${projectId},
+          title: ${projectId},
+          has_custom_title: 0,
+          workspace_root: ${workspaceRoot},
+          default_model_selection_json: NULL,
+          default_thread_env_mode: 'local',
+          auto_pull: 0,
+          favicon_path: NULL,
+          project_icon_json: NULL,
+          scripts_json: '[]',
+          tracked_folders_json: '[]',
+          pinned_at: NULL,
+          archived_at: NULL,
+          created_at: ${nowIso},
+          updated_at: ${nowIso},
+          deleted_at: NULL
+        }
+      `;
     }
 
     yield* orchestrator.dispatch({
@@ -4494,14 +4744,29 @@ it.effect("control and workspace commands do not read finished runs or answered 
       },
     });
     // Unfiltered reads decode these rows and fail.
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-        VALUES ('obsolete-run', ${threadId}, 0, 'codex', 'completed', '2026-01-01T00:00:00.000Z',
-          '2026-01-01T00:00:00.000Z', '{"obsolete":true}')`;
-    yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
-        (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
-        VALUES ('obsolete-request', ${threadId}, 'old-node', 'command', 'resolved',
-          '2026-01-01T00:00:00.000Z', '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_runs {
+        run_id: 'obsolete-run',
+        thread_id: ${threadId},
+        ordinal: 0,
+        provider: 'codex',
+        status: 'completed',
+        requested_at: '2026-01-01T00:00:00.000Z',
+        completed_at: '2026-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
+    yield* sql`
+      PUT orchestration_v2_projection_runtime_requests {
+        runtime_request_id: 'obsolete-request',
+        thread_id: ${threadId},
+        node_id: 'old-node',
+        kind: 'command',
+        status: 'resolved',
+        created_at: '2026-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
 
     yield* orchestrator.dispatch({
       type: "thread.runtime-mode.set",
@@ -4621,11 +4886,19 @@ it.effect("a send to a thread with an unused fork does not read its finished run
       creationSource: "web",
     });
     // An attempt of a long-finished run; reading it fails, so a bounded send never does.
-    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
-      (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
-        provider_thread_id, status, payload_json)
-      VALUES ('obsolete-attempt', ${threadId}, 'old-run', 1, 'old-node', 'codex',
-        'old-provider-thread', 'completed', '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_run_attempts {
+        attempt_id: 'obsolete-attempt',
+        thread_id: ${threadId},
+        run_id: 'old-run',
+        attempt_ordinal: 1,
+        root_node_id: 'old-node',
+        provider: 'codex',
+        provider_thread_id: 'old-provider-thread',
+        status: 'completed',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
     const exit = yield* Effect.exit(send("after-fork"));
     assert.isTrue(Exit.isSuccess(exit), String(exit));
   }).pipe(Effect.provide(layerTest)),
@@ -4678,16 +4951,16 @@ it.effect.each([
       query.includes("orchestration_v2_projection_messages"),
     );
     assert.isTrue(
-      onMessages.some((query) => query.includes("INSERT INTO")),
+      onMessages.some((query) => query.includes("PUT orchestration_v2_projection_messages")),
       "the recording must include the send",
     );
     assert.deepEqual(
       onMessages.filter((query) => /COUNT\(/i.test(query)),
       [],
     );
-    const emptinessChecks = onMessages.filter((query) => /^\s*SELECT 1\b/.test(query));
+    const emptinessChecks = onMessages.filter((query) => /\bSELECT 1\b/.test(query));
     assert.lengthOf(emptinessChecks, checks);
-    assert.isTrue(emptinessChecks.every((query) => /\bLIMIT 1\s*$/.test(query)));
+    assert.isTrue(emptinessChecks.every((query) => /\bLIMIT 1\b/.test(query)));
     assert.equal((yield* projections.getThread(threadId)).title, title);
   }).pipe(Effect.provide(layerTest)),
 );
@@ -4804,14 +5077,38 @@ const forkSourceThread = Effect.fn(function* () {
       capturedAt: now,
     },
   });
-  yield* sql`WITH RECURSIVE copies(i) AS (
-      SELECT 1 UNION ALL SELECT i + 1 FROM copies WHERE i < 25
-    )
-    INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-    SELECT 'failed-' || i, thread_id, ordinal + i, provider, 'failed', requested_at, completed_at,
-      json_set(payload_json, '$.id', 'failed-' || i, '$.ordinal', ordinal + i, '$.status', 'failed')
-    FROM copies, orchestration_v2_projection_runs WHERE run_id = ${run.id}`;
+  const [baseRun] = yield* sql<{
+    readonly thread_id: string;
+    readonly ordinal: number;
+    readonly provider: string;
+    readonly requested_at: string;
+    readonly completed_at: string | null;
+    readonly payload_json: string;
+  }>`
+    GET orchestration_v2_projection_runs
+    WHERE run_id = ${run.id}
+    SELECT thread_id, ordinal, provider, requested_at, completed_at, payload_json
+  `;
+  const [firstFailedRun, ...restFailedRuns] = Array.from({ length: 25 }, (_, index) => {
+    const i = index + 1;
+    const payload = JSON.parse(baseRun!.payload_json) as Record<string, unknown>;
+    return {
+      run_id: `failed-${i}`,
+      thread_id: baseRun!.thread_id,
+      ordinal: baseRun!.ordinal + i,
+      provider: baseRun!.provider,
+      status: "failed",
+      requested_at: baseRun!.requested_at,
+      completed_at: baseRun!.completed_at,
+      payload_json: JSON.stringify({
+        ...payload,
+        id: `failed-${i}`,
+        ordinal: baseRun!.ordinal + i,
+        status: "failed",
+      }),
+    };
+  });
+  yield* sql`PUT orchestration_v2_projection_runs ${sql.insert([firstFailedRun!, ...restFailedRuns])}`;
   return { threadId, run };
 });
 
@@ -4872,39 +5169,100 @@ it.effect.each<{
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const sql = yield* SqlClient.SqlClient;
       const { threadId, run } = yield* forkSourceThread();
-      yield* sql`INSERT INTO projection_projects (
-          project_id, title, has_custom_title, workspace_root, default_thread_env_mode, auto_pull,
-          scripts_json, tracked_folders_json, created_at, updated_at
-        ) VALUES (
-          'project:fork-source', 'Fork source', 0, '/repo', 'local', 0,
-          '[]', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
-        )`;
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
-      (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
-      SELECT 'before-source', thread_id, provider_thread_id, node_id, 1, status,
-        json_set(payload_json, '$.id', 'before-source', '$.ordinal', 1, '$.runAttemptId', NULL)
-      FROM orchestration_v2_projection_provider_turns WHERE thread_id = ${threadId}`;
+      yield* sql`
+        PUT projection_projects {
+          project_id: 'project:fork-source',
+          title: 'Fork source',
+          has_custom_title: 0,
+          workspace_root: '/repo',
+          default_thread_env_mode: 'local',
+          auto_pull: 0,
+          scripts_json: '[]',
+          tracked_folders_json: '[]',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_provider_turns
+          (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+        FROM GET orchestration_v2_projection_provider_turns
+        WHERE thread_id = ${threadId}
+        SELECT 'before-source', thread_id, provider_thread_id, node_id, 1, status,
+          CAST(json_set(payload_json, '$.id', 'before-source', '$.ordinal', 1, '$.runAttemptId', NULL) AS TEXT)
+      `;
       // Older than every run a fork needs, or rolled back; reading any of these fails.
-      yield* sql`INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-      VALUES ('obsolete-run', ${threadId}, 0, 'codex', 'completed', '1969-01-01T00:00:00.000Z',
-        '1969-01-01T00:00:00.000Z', '{"obsolete":true}'),
-        ('rolled-back-run', ${threadId}, -1, 'codex', 'rolled_back', '1969-01-01T00:00:00.000Z',
-        '1969-01-01T00:00:00.000Z', '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
-      (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
-        provider_thread_id, status, payload_json)
-      VALUES ('obsolete-attempt', ${threadId}, 'obsolete-run', 1, 'old-node', 'codex',
-        'old-provider-thread', 'completed', '{"obsolete":true}'),
-        ('rolled-back-attempt', ${threadId}, 'rolled-back-run', 1, 'old-node', 'codex',
-        'old-provider-thread', 'rolled_back', '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
-      (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status,
-        payload_json)
-      VALUES ('obsolete-turn', ${threadId}, ${run.providerThreadId}, 'old-node',
-        'obsolete-attempt', 0, 'completed', '{"obsolete":true}'),
-        ('rolled-back-turn', ${threadId}, ${run.providerThreadId}, 'old-node',
-        'rolled-back-attempt', 2, 'completed', '{"obsolete":true}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_runs
+          {
+            run_id: 'obsolete-run',
+            thread_id: ${threadId},
+            ordinal: 0,
+            provider: 'codex',
+            status: 'completed',
+            requested_at: '1969-01-01T00:00:00.000Z',
+            completed_at: '1969-01-01T00:00:00.000Z',
+            payload_json: '{"obsolete":true}'
+          },
+          {
+            run_id: 'rolled-back-run',
+            thread_id: ${threadId},
+            ordinal: -1,
+            provider: 'codex',
+            status: 'rolled_back',
+            requested_at: '1969-01-01T00:00:00.000Z',
+            completed_at: '1969-01-01T00:00:00.000Z',
+            payload_json: '{"obsolete":true}'
+          }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_run_attempts
+          {
+            attempt_id: 'obsolete-attempt',
+            thread_id: ${threadId},
+            run_id: 'obsolete-run',
+            attempt_ordinal: 1,
+            root_node_id: 'old-node',
+            provider: 'codex',
+            provider_thread_id: 'old-provider-thread',
+            status: 'completed',
+            payload_json: '{"obsolete":true}'
+          },
+          {
+            attempt_id: 'rolled-back-attempt',
+            thread_id: ${threadId},
+            run_id: 'rolled-back-run',
+            attempt_ordinal: 1,
+            root_node_id: 'old-node',
+            provider: 'codex',
+            provider_thread_id: 'old-provider-thread',
+            status: 'rolled_back',
+            payload_json: '{"obsolete":true}'
+          }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_provider_turns
+          {
+            provider_turn_id: 'obsolete-turn',
+            thread_id: ${threadId},
+            provider_thread_id: ${run.providerThreadId},
+            node_id: 'old-node',
+            run_attempt_id: 'obsolete-attempt',
+            ordinal: 0,
+            status: 'completed',
+            payload_json: '{"obsolete":true}'
+          },
+          {
+            provider_turn_id: 'rolled-back-turn',
+            thread_id: ${threadId},
+            provider_thread_id: ${run.providerThreadId},
+            node_id: 'old-node',
+            run_attempt_id: 'rolled-back-attempt',
+            ordinal: 2,
+            status: 'completed',
+            payload_json: '{"obsolete":true}'
+          }
+      `;
       const targetThreadId = ThreadId.make("thread:fork-target");
       yield* orchestrator.dispatch({
         type: "thread.fork",
@@ -4949,7 +5307,7 @@ it.effect.each<{
         creationSource: "web",
       });
       // The source's own start is still queued; only the fork's first turn is under test.
-      yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}`;
+      yield* sql`DELETE orchestration_v2_effect_outbox WHERE thread_id = ${threadId}`;
       yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
       assert.deepEqual(providerCalls, [
         {
@@ -4961,14 +5319,20 @@ it.effect.each<{
       ]);
 
       // A source turn without a native ref, such as a `/goal` control, reaches back to one with it.
-      yield* sql`UPDATE orchestration_v2_projection_provider_turns
-      SET ordinal = 5, payload_json = json_set(payload_json, '$.ordinal', 5, '$.nativeTurnRef', NULL)
-      WHERE provider_turn_id = 'provider-turn:fork-source'`;
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
-      (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
-      SELECT 'control-source', thread_id, provider_thread_id, node_id, 4, status,
-        json_set(payload_json, '$.id', 'control-source', '$.ordinal', 4, '$.nativeTurnRef', NULL)
-      FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id = 'before-source'`;
+      yield* sql`
+        UPDATE orchestration_v2_projection_provider_turns
+        WHERE provider_turn_id = 'provider-turn:fork-source'
+        SET ordinal = 5,
+          payload_json = CAST(json_set(payload_json, '$.ordinal', 5, '$.nativeTurnRef', NULL) AS TEXT)
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_provider_turns
+          (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+        FROM GET orchestration_v2_projection_provider_turns
+        WHERE provider_turn_id = 'before-source'
+        SELECT 'control-source', thread_id, provider_thread_id, node_id, 4, status,
+          CAST(json_set(payload_json, '$.id', 'control-source', '$.ordinal', 4, '$.nativeTurnRef', NULL) AS TEXT)
+      `;
       const { providerTurns } = yield* projections.getThreadRecords(threadId, ["providerTurns"], {
         forkSource: { point: { type: "run", runId: run.id }, withLaterWork: true },
       });
@@ -5000,11 +5364,18 @@ it.effect("starts an agent pull request watch without reading runs Stop cannot h
       creationSource: "web",
     });
     // A run cancelled before it started is never the latest executed run; reading it fails.
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json,
-        provider_instance_id)
-      VALUES ('never-started', ${threadId}, 1, 'codex', 'cancelled', '2026-12-01T00:00:00.000Z',
-        '{"obsolete":true}', 'codex')`;
+    yield* sql`
+      PUT orchestration_v2_projection_runs {
+        run_id: 'never-started',
+        thread_id: ${threadId},
+        ordinal: 1,
+        provider: 'codex',
+        status: 'cancelled',
+        requested_at: '2026-12-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}',
+        provider_instance_id: 'codex'
+      }
+    `;
     const exit = yield* Effect.exit(
       orchestrator.dispatch({
         type: "thread.pull-request.watch",
@@ -5345,10 +5716,17 @@ it.effect("keeps a used side chat without reading its history", () =>
       creationSource: "web",
     });
     // Decoding this row fails, so the used check must not read it.
-    yield* sql`INSERT INTO orchestration_v2_projection_messages
-      (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
-      VALUES ('undecodable-message', ${threadId}, 'user', 0, '2026-01-01', '2026-01-01',
-        '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_messages {
+        message_id: 'undecodable-message',
+        thread_id: ${threadId},
+        role: 'user',
+        streaming: 0,
+        created_at: '2026-01-01',
+        updated_at: '2026-01-01',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
     yield* orchestrator.dispatch({
       type: "thread.delete",
       commandId: CommandId.make("close-used-side-chat"),
@@ -5371,7 +5749,7 @@ it.effect("sends read no execution nodes; a restart looks up only the root node"
     });
     // Per send, whether each read of node payloads is a primary key lookup.
     const nodeReads: Record<string, ReadonlyArray<boolean>> = {};
-    const keyLookup = /WHERE \+node.thread_id = \?\s+AND node.node_id IN .*json_each/;
+    const keyLookup = /WHERE node\.thread_id = \$\d+\s+AND node\.node_id IN .*json_each/;
     type Send = Extract<OrchestrationV2Command, { type: "message.dispatch" }>;
     const from = { threadId, createdBy: "user", creationSource: "server" } as const;
     const queue = { attachments: [], dispatchMode: { type: "queue_after_active" } } as const;
@@ -5380,10 +5758,14 @@ it.effect("sends read no execution nodes; a restart looks up only the root node"
       yield* orchestrator
         .dispatch({ type: "message.dispatch", text: name, ...ids, ...from, ...queue, ...options })
         .pipe(recorded);
-      assert.match(statements.join(), /INSERT INTO orchestration_v2_projection_messages/);
+      assert.match(statements.join(), /PUT orchestration_v2_projection_messages/);
       nodeReads[name] = statements
         .splice(0)
-        .filter((query) => /payload_json\s+FROM \w+_nodes\b/.test(query))
+        .filter(
+          (query) =>
+            /^\s*GET\s+orchestration_v2_projection_nodes\b/.test(query) &&
+            query.includes("payload_json"),
+        )
         .map((query) => keyLookup.test(query));
     });
 
@@ -5549,10 +5931,18 @@ it.effect("a wake reads a delegated child's history only to join an open follow-
     const child = yield* projections.getThreadRecords(childThreadId, ["runs", "providerThreads"]);
     yield* complete(child.runs[0]!);
     // An old finished run; reading it fails, so a wake with nothing to join never does.
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-      VALUES ('obsolete-run', ${childThreadId}, 0, 'codex', 'completed',
-        '1969-01-01T00:00:00.000Z', '1969-01-01T00:00:00.000Z', '{"obsolete":true}')`;
+    yield* sql`
+      PUT orchestration_v2_projection_runs {
+        run_id: 'obsolete-run',
+        thread_id: ${childThreadId},
+        ordinal: 0,
+        provider: 'codex',
+        status: 'completed',
+        requested_at: '1969-01-01T00:00:00.000Z',
+        completed_at: '1969-01-01T00:00:00.000Z',
+        payload_json: '{"obsolete":true}'
+      }
+    `;
 
     const duringOriginal = yield* send("during-original", "wake");
     assert.isUndefined(duringOriginal.delegatedTaskId);
@@ -5564,7 +5954,7 @@ it.effect("a wake reads a delegated child's history only to join an open follow-
     assert.isDefined(first.delegatedTaskId);
     assert.notEqual(first.delegatedTaskId, original.id);
 
-    yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'obsolete-run'`;
+    yield* sql`DELETE orchestration_v2_projection_runs WHERE run_id = 'obsolete-run'`;
     const second = yield* send("user-follow-up", "user");
     yield* closeTask((yield* tasks).find((task) => task.id === second.delegatedTaskId)!);
     // The latest follow-up is closed, so the older open one is not joined.

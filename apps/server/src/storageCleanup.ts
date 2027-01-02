@@ -88,7 +88,7 @@ import {
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { isNetworkPath, isWslSharePath } from "@t3tools/shared/path";
 
 const decodeCleanupThread = Schema.decodeUnknownEffect(
@@ -690,7 +690,7 @@ const make = Effect.gen(function* () {
 
   // Large snapshots take seconds; use the reader worker instead of blocking the event loop.
   const readThreads = Effect.fn("StorageCleanup.readThreads")(function* () {
-    const snapshot = yield* projections.getShellSnapshot().pipe(NodeSqliteClient.readOnly);
+    const snapshot = yield* projections.getShellSnapshot().pipe(NodeHpqlClient.readOnly);
     const projects = yield* projectStore.listShells();
     return { projects, threads: [...snapshot.threads, ...snapshot.archivedThreads] };
   });
@@ -729,15 +729,15 @@ const make = Effect.gen(function* () {
     scratchRoot: string | null,
     trigger: StorageCleanupReport["trigger"],
   ) {
-    // Matches orchestration_v2_projection_threads_worktree_path_idx (migration 089).
+    // Matches orchestration_v2_projection_threads_worktree_path_idx.
     const rows = yield* sql<{ worktreePath: string }>`
-      SELECT DISTINCT
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END
-          AS "worktreePath"
-      FROM orchestration_v2_projection_threads
-      WHERE CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END
-        IS NOT NULL
-    `.pipe(NodeSqliteClient.readOnly);
+      GET DISTINCT orchestration_v2_projection_threads
+      WHERE (CASE WHEN json_valid(payload_json) = 1 THEN json_extract(payload_json, '$.worktreePath') END)
+        >= ''
+      SELECT
+        CASE WHEN json_valid(payload_json) = 1 THEN json_extract(payload_json, '$.worktreePath') END
+          AS worktreePath
+    `.pipe(NodeHpqlClient.readOnly);
     const referenced = new Set<string>();
     yield* Effect.forEach(
       rows,
@@ -1736,9 +1736,10 @@ const make = Effect.gen(function* () {
     let cachedScheduledThreadIds: ReadonlySet<string> | undefined;
     const readScheduledThreadIds = Effect.fn("StorageCleanup.readScheduledThreadIds")(function* () {
       const scheduled = yield* sql<{ threadId: string }>`
-        SELECT thread_id AS "threadId" FROM scheduled_tasks
+        GET scheduled_tasks SCAN
         WHERE enabled = 1 AND thread_id IS NOT NULL
-      `.pipe(NodeSqliteClient.readOnly);
+        SELECT thread_id AS threadId
+      `.pipe(NodeHpqlClient.readOnly);
       return new Set(scheduled.map((task) => task.threadId));
     });
     const scratchKeepReason = Effect.fn("StorageCleanup.scratchKeepReason")(function* (
@@ -1899,14 +1900,13 @@ const make = Effect.gen(function* () {
       return key;
     });
     const deletedRows = yield* sql<{ payload_json: string; workspaceRoot: string }>`
-          SELECT t.payload_json, p.workspace_root AS "workspaceRoot"
-          FROM orchestration_v2_projection_threads t
-            INDEXED BY orchestration_v2_projection_threads_deleted_worktree_idx
-          JOIN projection_projects p ON p.project_id = t.project_id
+          GET orchestration_v2_projection_threads AS t
+          JOIN projection_projects AS p ON p.project_id = t.project_id
           WHERE t.deleted_at IS NOT NULL
-            AND CASE WHEN json_valid(t.payload_json)
-              THEN json_extract(t.payload_json, '$.worktreePath') END IS NOT NULL
-        `.pipe(NodeSqliteClient.readOnly);
+            AND (CASE WHEN json_valid(t.payload_json) = 1
+              THEN json_extract(t.payload_json, '$.worktreePath') END) IS NOT NULL
+          SELECT t.payload_json, p.workspace_root AS workspaceRoot
+        `.pipe(NodeHpqlClient.readOnly);
     // A deleted thread without a branch owns only a scratch folder; any other path is not its own.
     const deletedThreads = yield* Effect.filter(
       yield* Effect.forEach(deletedRows, (row) =>
@@ -1999,13 +1999,10 @@ const make = Effect.gen(function* () {
     });
     const readActiveSessions = Effect.fn("StorageCleanup.readActiveSessions")(function* () {
       const sessionRows = yield* sql<{ payload_json: string }>`
-        SELECT payload_json FROM orchestration_v2_projection_provider_sessions
-        WHERE rowid IN (
-          SELECT rowid FROM orchestration_v2_projection_provider_sessions
-            INDEXED BY orchestration_v2_projection_provider_sessions_instance_status_idx
-          WHERE status <> 'stopped'
-        )
-      `.pipe(NodeSqliteClient.readOnly);
+        GET orchestration_v2_projection_provider_sessions SCAN
+        WHERE status <> 'stopped'
+        SELECT payload_json
+      `.pipe(NodeHpqlClient.readOnly);
       return yield* Effect.forEach(sessionRows, (row) => decodeCleanupSession(row.payload_json));
     });
     let sweepSessions: Effect.Success<ReturnType<typeof readActiveSessions>> | undefined;
@@ -2214,9 +2211,10 @@ const make = Effect.gen(function* () {
               return "thread or cleanup settings changed since check";
             // Durable deletion cleanup must succeed or be explicitly cancelled before removing its checkout.
             const pendingCleanup = yield* sql<{ status: string }>`
-              SELECT status FROM orchestration_v2_effect_outbox
+              GET orchestration_v2_effect_outbox
               WHERE thread_id = ${thread.id} AND status NOT IN ('succeeded', 'cancelled')
-            `.pipe(NodeSqliteClient.readOnly);
+              SELECT status
+            `.pipe(NodeHpqlClient.readOnly);
             // Failed effects never retry, so only running work can finish and free the path.
             if (pendingCleanup.some((row) => row.status !== "failed"))
               return waitForStop("thread deletion is still pending");
@@ -2959,17 +2957,15 @@ const make = Effect.gen(function* () {
   const deletedThreadProviderLogs = Effect.fn("StorageCleanup.deletedThreadProviderLogs")(
     function* (logsRoot: string) {
       const rows = yield* sql<Owner & { deleted: number }>`
-        SELECT thread_id AS "threadId", 0 AS deleted, NULL AS "parentThreadId"
-        FROM orchestration_v2_projection_threads
-          INDEXED BY orchestration_v2_projection_threads_project_settled_idx
+        GET orchestration_v2_projection_threads SCAN
         WHERE deleted_at IS NULL
+        SELECT thread_id AS threadId, 0 AS deleted, NULL AS parentThreadId
         UNION ALL
-        SELECT thread_id, 1, CASE WHEN json_valid(payload_json)
-          THEN json_extract(payload_json, '$.lineage.parentThreadId') END
-        FROM orchestration_v2_projection_threads
-          INDEXED BY orchestration_v2_projection_threads_deleted_idx
+        GET orchestration_v2_projection_threads
         WHERE deleted_at IS NOT NULL
-      `.pipe(NodeSqliteClient.readOnly);
+        SELECT thread_id, 1, CASE WHEN json_valid(payload_json) = 1
+          THEN json_extract(payload_json, '$.lineage.parentThreadId') END
+      `.pipe(NodeHpqlClient.readOnly);
       const relative = (threadId: string) =>
         path.relative(logsRoot, providerThreadLogPath(config.providerEventLogPath, threadId));
       // Thread ids that normalize to the same file name keep it while any of them is live.
@@ -3072,50 +3068,51 @@ const make = Effect.gen(function* () {
       workspaceRoot: string | null;
       scopeId: string | null;
       cwd: string | null;
-      repositoryScope: number | null;
+      repositoryScope: boolean | number | null;
     }>`
-      WITH RECURSIVE retained_checkpoint_threads(thread_id) AS MATERIALIZED (
+      WITH RECURSIVE retained_checkpoint_threads(thread_id) AS (
         -- Only deleted threads are cleaned, so seed from what live run forks show.
-        SELECT CASE WHEN json_valid(payload_json)
-          THEN json_extract(payload_json, '$.forkedFrom.threadId') END
-        FROM orchestration_v2_projection_threads
+        GET orchestration_v2_projection_threads
         WHERE deleted_at IS NULL
-          AND (CASE WHEN json_valid(payload_json)
+          AND (CASE WHEN json_valid(payload_json) = 1
             THEN json_extract(payload_json, '$.forkedFrom.type') END) = 'run'
+        SELECT CASE WHEN json_valid(payload_json) = 1
+          THEN json_extract(payload_json, '$.forkedFrom.threadId') END
         UNION
-        SELECT CASE WHEN json_valid(t.payload_json)
+        GET retained_checkpoint_threads AS retained
+        JOIN orchestration_v2_projection_threads AS t ON t.thread_id = retained.thread_id
+        SELECT CASE WHEN json_valid(t.payload_json) = 1
           THEN CASE WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
             THEN json_extract(t.payload_json, '$.forkedFrom.threadId') END
           -- A damaged fork row no longer names its source, but the transfer that made the fork does.
           ELSE (
-            SELECT transfer.source_thread_id
-            FROM orchestration_v2_projection_context_transfers AS transfer
+            GET orchestration_v2_projection_context_transfers AS transfer
             WHERE transfer.type = 'fork' AND transfer.target_thread_id = t.thread_id
+            SELECT transfer.source_thread_id
           ) END
-        FROM orchestration_v2_projection_threads t
-        JOIN retained_checkpoint_threads retained ON retained.thread_id = t.thread_id
       )
-      SELECT t.thread_id AS "threadId", t.deleted_at AS "deletedAt",
-        json_extract(t.payload_json, '$.lineage.parentThreadId') AS "parentThreadId",
-        json_extract(t.payload_json, '$.worktreePath') AS "worktreePath",
-        p.workspace_root AS "workspaceRoot", s.scope_id AS "scopeId",
-        json_extract(s.payload_json, '$.cwd') AS cwd,
-        json_type(s.payload_json, '$.repositoryPath') = 'text' AS "repositoryScope"
-      FROM orchestration_v2_projection_threads t
-      LEFT JOIN projection_projects p ON p.project_id = t.project_id
-      LEFT JOIN orchestration_v2_projection_checkpoint_scopes s
-        ON s.thread_id = t.thread_id AND json_valid(s.payload_json)
+      GET orchestration_v2_projection_threads AS t
+      LEFT JOIN projection_projects AS p ON p.project_id = t.project_id
+      LEFT JOIN orchestration_v2_projection_checkpoint_scopes AS s
+        ON s.thread_id = t.thread_id AND json_valid(s.payload_json) = 1
       WHERE t.deleted_at IS NOT NULL
         -- One unreadable row must not fail the sweep for every other deleted thread.
-        AND json_valid(t.payload_json)
+        AND json_valid(t.payload_json) = 1
         AND t.thread_id NOT IN (
-          SELECT thread_id FROM retained_checkpoint_threads WHERE thread_id IS NOT NULL
+          GET retained_checkpoint_threads WHERE thread_id IS NOT NULL SELECT thread_id
         )
         AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_effect_outbox e
+          GET orchestration_v2_effect_outbox AS e
           WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')
+          SELECT 1
         )
-    `.pipe(NodeSqliteClient.readOnly);
+      SELECT t.thread_id AS threadId, t.deleted_at AS deletedAt,
+        json_extract(t.payload_json, '$.lineage.parentThreadId') AS parentThreadId,
+        json_extract(t.payload_json, '$.worktreePath') AS worktreePath,
+        p.workspace_root AS workspaceRoot, s.scope_id AS scopeId,
+        json_extract(s.payload_json, '$.cwd') AS cwd,
+        json_type(s.payload_json, '$.repositoryPath') = 'text' AS repositoryScope
+    `.pipe(NodeHpqlClient.readOnly);
     const rows = yield* candidates;
     const deletedAt = new Map(rows.map((row) => [row.threadId, row.deletedAt]));
     const stillEligible = candidates.pipe(
@@ -3307,18 +3304,19 @@ const make = Effect.gen(function* () {
     for (let start = 0; start < cleaned.length; start += CHECKPOINT_ROW_BATCH_SIZE) {
       const batch = cleaned.slice(start, start + CHECKPOINT_ROW_BATCH_SIZE);
       const stillDeleted = (table: string) => sql`EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_threads t
+        GET orchestration_v2_projection_threads AS t
         WHERE t.thread_id = ${sql(table)}.thread_id AND t.deleted_at IS NOT NULL
+        SELECT 1
       )`;
       yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* sql`
-            DELETE FROM orchestration_v2_projection_checkpoints
+            DELETE orchestration_v2_projection_checkpoints
             WHERE ${sql.in("scope_id", batch)}
               AND ${stillDeleted("orchestration_v2_projection_checkpoints")}
           `;
           yield* sql`
-            DELETE FROM orchestration_v2_projection_checkpoint_scopes
+            DELETE orchestration_v2_projection_checkpoint_scopes
             WHERE ${sql.in("scope_id", batch)}
               AND ${stillDeleted("orchestration_v2_projection_checkpoint_scopes")}
           `;

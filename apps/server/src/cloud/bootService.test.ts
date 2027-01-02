@@ -1,5 +1,6 @@
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts/desktopBootstrap";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -14,6 +15,7 @@ import * as Path from "effect/Path";
 import * as CliError from "effect/cli/CliError";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { restoreMarkerPath, serviceLauncherLockPath } from "../serviceLauncher.ts";
@@ -379,11 +381,27 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       yield* service.install();
       const state = yield* fs.readFileString(statePath);
       const path = yield* Path.Path;
-      const db = new NodeSqlite.DatabaseSync(path.join(baseDir, "userdata", "statev2.sqlite"));
-      db.exec(
-        "CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT); INSERT INTO effect_sql_migrations VALUES (9999, 'FutureLayout')",
+      yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap((sql) =>
+          Effect.gen(function* () {
+            yield* sql`
+              TABLE t3_schema_migrations {
+                migration_id i64 PRIMARY KEY,
+                created_at str DEFAULT CURRENT_TIMESTAMP,
+                name str
+              }
+            `;
+            yield* sql`PUT t3_schema_migrations { migration_id: 9999, name: 'FutureLayout' }`;
+          }),
+        ),
+        Effect.provide(
+          NodeHpqlClient.layer({
+            filename: path.join(baseDir, "userdata", "statev2.hpqldb"),
+            dialect: "native",
+            strictIndexes: true,
+          }),
+        ),
       );
-      db.close();
 
       const failure = yield* Effect.flip(service.install({ allowDowngrade: true }));
       expect(failure.message).toContain("FutureLayout");

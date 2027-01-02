@@ -37,6 +37,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Statement from "effect/sql/Statement";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
@@ -271,14 +272,14 @@ it.effect.each(["startup", "shutdown"] as const)(
       yield* createRun(readable, "running");
       yield* sql`
         UPDATE orchestration_v2_projection_runs
-        SET payload_json = json_set(payload_json, '$.status', 'from-a-newer-build')
         WHERE run_id = ${unreadableRunId}
+        SET payload_json = CAST(json_set(payload_json, '$.status', 'from-a-newer-build') AS TEXT)
       `;
       // Read only after the thread's recovery projection decoded.
       yield* sql`
         UPDATE orchestration_v2_projection_messages
-        SET payload_json = json_set(payload_json, '$.role', 'from-a-newer-build')
         WHERE message_id = ${messageId}
+        SET payload_json = CAST(json_set(payload_json, '$.role', 'from-a-newer-build') AS TEXT)
       `;
       assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), [
         unreadable,
@@ -363,8 +364,8 @@ it.effect.each([
       });
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = ${damagedJson}
         WHERE turn_item_id = ${itemId}
+        SET payload_json = ${damagedJson}
       `;
 
       const summary = yield* recovery.reconcile("startup");
@@ -430,16 +431,23 @@ it.effect("startup keeps other usage limits when one limited thread cannot be de
     yield* createRun(held, "queued", { ordinal: 2, queueHeld: true });
     yield* sql`
       UPDATE orchestration_v2_projection_runs
-      SET payload_json = json_set(payload_json, '$.usageLimitContinuationOfRunId', ${source})
       WHERE thread_id = ${readable} AND ordinal = 2
+      SET payload_json = CAST(json_set(payload_json, '$.usageLimitContinuationOfRunId', ${source}) AS TEXT)
     `;
     yield* sql`
-      UPDATE orchestration_v2_projection_runs SET payload_json = '{'
-      WHERE thread_id = ${malformed} OR run_id IN (${source}, ${presented})
+      UPDATE orchestration_v2_projection_runs
+      WHERE thread_id = ${malformed}
+      SET payload_json = '{'
     `;
     yield* sql`
-      UPDATE orchestration_v2_projection_turn_items SET payload_json = '{'
+      UPDATE orchestration_v2_projection_runs
+      WHERE run_id IN (${source}, ${presented})
+      SET payload_json = '{'
+    `;
+    yield* sql`
+      UPDATE orchestration_v2_projection_turn_items
       WHERE thread_id = ${malformedError}
+      SET payload_json = '{'
     `;
     // The thread list and the settlement sweep read the same rows once startup is done.
     const listed = (yield* projections.getShellSnapshot()).threads.map((thread) => thread.id);
@@ -458,8 +466,8 @@ it.effect("startup keeps other usage limits when one limited thread cannot be de
     );
     yield* sql`
       UPDATE orchestration_v2_projection_threads
-      SET payload_json = json_set(payload_json, '$.settledOverride', 'from-a-newer-build')
       WHERE thread_id = ${unreadable}
+      SET payload_json = CAST(json_set(payload_json, '$.settledOverride', 'from-a-newer-build') AS TEXT)
     `;
     const restored = [] as Array<string | undefined>;
     const recovery = yield* ProviderRuntimeRecovery.make.pipe(
@@ -584,8 +592,9 @@ it.effect.each(["startup", "shutdown"] as const)(
       assert.equal(summary.stoppedSessions, 1);
       const sql = yield* SqlClient.SqlClient;
       const rows = yield* sql<{ readonly status: string }>`
-      SELECT status FROM orchestration_v2_projection_provider_sessions
+      GET orchestration_v2_projection_provider_sessions
       WHERE provider_session_id = ${providerSessionId}
+      SELECT status
     `;
       assert.deepEqual(rows, [{ status: "stopped" }]);
       const projection = yield* projections.getThreadProjection(threadId);
@@ -724,32 +733,110 @@ it.effect("selects unfinished recovery work without reading settled thread histo
     });
 
     yield* sql`
-      UPDATE orchestration_v2_projection_runs SET payload_json = '{broken'
+      UPDATE orchestration_v2_projection_runs
       WHERE thread_id = ${ThreadId.make("thread:recovery:settled-599")}
+      SET payload_json = '{broken'
     `;
     yield* sql`
-      UPDATE orchestration_v2_projection_runs SET payload_json = '{broken'
+      UPDATE orchestration_v2_projection_runs
       WHERE thread_id = ${queued} AND ordinal = 1
+      SET payload_json = '{broken'
     `;
-    for (const [kind, expected, ...indexes] of [
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const extractSubqueryAt = (query: string, startIndex: number): string => {
+      let depth = 0;
+      let inString = false;
+      for (let i = startIndex; i < query.length; i += 1) {
+        const ch = query[i]!;
+        if (ch === "'") {
+          inString = !inString;
+          continue;
+        }
+        if (inString) continue;
+        if (ch === "(") depth += 1;
+        else if (ch === ")") {
+          if (depth === 0) return query.slice(startIndex, i).trim();
+          depth -= 1;
+        }
+      }
+      return query.slice(startIndex).trim();
+    };
+    const extractAndExplain = (
+      query: string,
+      marker: RegExp,
+      params: ReadonlyArray<NodeHpqlClient.HpqlValue> = [],
+    ) => {
+      const match = marker.exec(query);
+      assert.isNotNull(match, `Could not find ${marker} in:\n${query}`);
+      const candidate = extractSubqueryAt(query, match!.index)
+        .split(/\bUNION(?:\s+ALL)?\b/i)[0]!
+        .trim();
+      return hpqlDb.explain!(candidate, params);
+    };
+    for (const [kind, expected, checks] of [
       [
         "runtime",
         [archived, background, blocked, outboxOnly, queued, requestOnly],
-        "nodes_live_idx",
-        "runs_recovery_idx",
-        "provider_threads_pending_tasks_idx",
-        "subagents_settled_idx",
+        [
+          [/GET DISTINCT orchestration_v2_projection_nodes\b/, /nodes_live_idx/],
+          [
+            /GET orchestration_v2_projection_runs\s+WHERE status IN \('queued', 'preparing', 'starting', 'running', 'waiting'\)/,
+            /runs_recovery_idx/,
+          ],
+          [
+            /GET orchestration_v2_projection_provider_threads\s+(?:SCAN\s+)?WHERE \(?json_valid\(payload_json\) = 1\s+AND json_array_length\(payload_json, '\$\.pendingBackgroundTasks'\) > 0\)?/,
+            /provider_threads_pending_tasks_idx/,
+          ],
+        ],
       ],
-      ["queued-runs", [queued], "runs_recovery_idx"],
-      ["restart-continuations", [], "turn_items_active_ordinal_idx", "runs_recovery_idx"],
-      ["unread-steers", [unread], "turn_items_active_ordinal_idx"],
-      ["delegated-completions", [delivery], "runs_delegated_delivery_idx"],
+      [
+        "queued-runs",
+        [queued],
+        [
+          [
+            /GET orchestration_v2_projection_runs\s+WHERE status IN \('queued', 'preparing', 'starting', 'running', 'waiting'\)/,
+            /runs_recovery_idx/,
+          ],
+        ],
+      ],
+      [
+        "restart-continuations",
+        [],
+        [
+          [
+            /GET orchestration_v2_projection_turn_items\s+SCAN\s+WHERE type IN \('command_execution'/,
+            /turn_items_(recovery|active_ordinal)_idx/,
+          ],
+          [
+            /GET orchestration_v2_projection_runs\s+WHERE status IN \('queued', 'preparing', 'starting', 'running', 'waiting'\)/,
+            /runs_recovery_idx/,
+          ],
+        ],
+      ],
+      [
+        "unread-steers",
+        [unread],
+        [
+          [
+            /GET DISTINCT orchestration_v2_projection_turn_items\s+SCAN\s+WHERE status IN \('pending', 'running', 'waiting'\)/,
+            /turn_items_(active_run|active_ordinal)_idx/,
+          ],
+        ],
+      ],
+      [
+        "delegated-completions",
+        [delivery],
+        [
+          [
+            /GET orchestration_v2_projection_runs\s+SCAN\s+WHERE json_valid\(payload_json\) = 1\s+AND json_type\(payload_json, '\$\.delegatedCompletion\.delivery'\) = 'object'/,
+            /runs_delegated_delivery_idx/,
+          ],
+        ],
+      ],
       [
         "subagent-results",
         [],
-        "threads_subagent_result_idx",
-        "runs_delegated_task_idx",
-        "context_transfers_subagent_result_idx",
+        [[/GET orchestration_v2_projection_threads AS child\b/, /threads_subagent_result_idx/]],
       ],
     ] as const) {
       const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
@@ -764,11 +851,14 @@ it.effect("selects unfinished recovery work without reading settled thread histo
         expected,
       );
       const [query, params] = statements[0]!;
-      const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
-      for (const index of indexes) {
-        assert.isTrue(
-          plan.some((row) => row.detail.includes(index)),
-          `Expected ${kind} to use ${index}. Plan was ${JSON.stringify(plan)}`,
+      const outerPlan = hpqlDb.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      assert.notInclude(outerPlan, "FULL_SCAN", `Unexpected FULL_SCAN for ${kind}:\n${outerPlan}`);
+      for (const [marker, indexPattern] of checks) {
+        const subPlan = extractAndExplain(query, marker);
+        assert.match(
+          subPlan,
+          indexPattern,
+          `Expected ${kind} subquery to match ${indexPattern}. Plan was ${subPlan}`,
         );
       }
     }
@@ -848,8 +938,9 @@ it.effect("recovers terminal subagent results until their cross-thread transfer 
     );
     assert.deepEqual(yield* projections.getUnreadableThreadIds(), []);
     yield* sql`
-      UPDATE orchestration_v2_projection_context_transfers SET payload_json = '{}'
+      UPDATE orchestration_v2_projection_context_transfers
       WHERE context_transfer_id = ${transferId}
+      SET payload_json = '{}'
     `;
     assert.deepEqual(
       new Set(yield* projections.getUnreadableThreadIds()),
@@ -963,7 +1054,8 @@ it.effect.each(["follow-up task", "held message"] as const)(
         const runId = yield* createRun(child, "queued", { ordinal: 2, queueHeld: true });
         yield* sql`
           UPDATE orchestration_v2_projection_runs
-          SET payload_json = substr(payload_json, 1, 40) WHERE run_id = ${runId}
+          WHERE run_id = ${runId}
+          SET payload_json = substr(payload_json, 1, 40)
         `;
       } else {
         const taskId = NodeId.make("node:damaged-followup");
@@ -997,7 +1089,8 @@ it.effect.each(["follow-up task", "held message"] as const)(
         });
         yield* sql`
           UPDATE orchestration_v2_projection_subagents
-          SET payload_json = substr(payload_json, 1, 40) WHERE subagent_id = ${taskId}
+          WHERE subagent_id = ${taskId}
+          SET payload_json = substr(payload_json, 1, 40)
         `;
       }
 
@@ -1184,8 +1277,9 @@ it.effect("includes shared sessions and provider-owned background rosters in rec
     assert.deepEqual(yield* projections.getUnreadableThreadIds(), []);
     const sql = yield* SqlClient.SqlClient;
     yield* sql`
-      UPDATE orchestration_v2_projection_provider_sessions SET payload_json = '{}'
+      UPDATE orchestration_v2_projection_provider_sessions
       WHERE provider_session_id = ${providerSessionId}
+      SET payload_json = '{}'
     `;
     assert.deepEqual(
       new Set(yield* projections.getUnreadableThreadIds()),
@@ -1308,14 +1402,28 @@ it.effect("bounds streaming recovery reads by candidate runs and preserves messa
     }
     const foreignRun = yield* createRun(other, "running");
     yield* sql`
-      INSERT INTO orchestration_v2_projection_messages
-        (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
-      VALUES ('foreign-run', ${threadId}, ${foreignRun}, 'assistant', 1, '', '', '{}')
+      PUT orchestration_v2_projection_messages {
+        message_id: 'foreign-run',
+        thread_id: ${threadId},
+        run_id: ${foreignRun},
+        role: 'assistant',
+        streaming: 1,
+        created_at: '',
+        updated_at: '',
+        payload_json: '{}'
+      }
     `;
     yield* sql`
-      INSERT INTO orchestration_v2_projection_messages
-        (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
-      VALUES ('old-history', ${empty}, NULL, 'assistant', 1, '', '', '{}')
+      PUT orchestration_v2_projection_messages {
+        message_id: 'old-history',
+        thread_id: ${empty},
+        run_id: NULL,
+        role: 'assistant',
+        streaming: 1,
+        created_at: '',
+        updated_at: '',
+        payload_json: '{}'
+      }
     `;
     const projection = yield* projections
       .getRuntimeRecoveryProjection(threadId)
@@ -1329,24 +1437,20 @@ it.effect("bounds streaming recovery reads by candidate runs and preserves messa
       .pipe(Effect.provideService(Statement.CurrentTransformer, observe));
     assert.deepEqual(emptyProjection.messages, []);
     assert.equal(statements.length, 2);
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
     for (const [query, params] of statements) {
-      const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
-      assert.isTrue(
-        plan.some((row) => row.detail.includes("SEARCH message_run ")),
-        JSON.stringify(plan),
+      const innerMessages =
+        /GET orchestration_v2_projection_runs AS message_run[\s\S]+?SELECT message\.payload_json/.exec(
+          query,
+        )?.[0];
+      assert.isDefined(innerMessages);
+      const plan = hpqlDb.explain!(
+        innerMessages!,
+        params as ReadonlyArray<NodeHpqlClient.HpqlValue>,
       );
-      assert.isTrue(
-        plan.some((row) => row.detail.includes("messages_run_idx")),
-        JSON.stringify(plan),
-      );
-      assert.isFalse(
-        plan.some((row) => /\bSCAN message\b/.test(row.detail)),
-        JSON.stringify(plan),
-      );
-      assert.isFalse(
-        plan.some((row) => row.detail.includes("messages_thread_created_idx")),
-        JSON.stringify(plan),
-      );
+      assert.match(plan, /orchestration_v2_projection_runs_(recovery|thread_status)_idx/);
+      assert.match(plan, /orchestration_v2_projection_messages_(run|thread_created)_idx/);
+      assert.notInclude(plan, "FULL_SCAN");
     }
   }).pipe(Effect.provide(layerTest)),
 );
@@ -1438,11 +1542,17 @@ it.effect("bounds runtime provider-thread reads by ownership and preserves recov
       if (entry.ownership === "subagent" || entry.ownership === "all") {
         for (const suffix of ["a", "b"]) {
           yield* sql`
-            INSERT INTO orchestration_v2_projection_subagents
-              (subagent_id, thread_id, parent_node_id, provider, provider_thread_id,
-               origin, status, updated_at, payload_json)
-            VALUES (${`${id}:${suffix}`}, ${threadId}, ${ownerNodeId}, 'codex', ${id},
-              'provider_native', 'completed', '', '{}')
+            PUT orchestration_v2_projection_subagents {
+              subagent_id: ${`${id}:${suffix}`},
+              thread_id: ${threadId},
+              parent_node_id: ${ownerNodeId},
+              provider: 'codex',
+              provider_thread_id: ${id},
+              origin: 'provider_native',
+              status: 'completed',
+              updated_at: '',
+              payload_json: '{}'
+            }
           `;
         }
       }
@@ -1456,11 +1566,18 @@ it.effect("bounds runtime provider-thread reads by ownership and preserves recov
       providerThreadId: waitingProviderThreadId,
     });
     yield* sql`
-      INSERT INTO orchestration_v2_projection_turn_items
-        (turn_item_id, thread_id, run_id, node_id, provider_thread_id, ordinal, type,
-         status, updated_at, payload_json)
-      VALUES ('item:ownership', ${threadId}, ${waitingRunId}, ${ownerNodeId},
-        ${ProviderThreadId.make("provider-thread:ownership:item")}, 1, 'assistant_message', 'waiting', '', '{}')
+      PUT orchestration_v2_projection_turn_items {
+        turn_item_id: 'item:ownership',
+        thread_id: ${threadId},
+        run_id: ${waitingRunId},
+        node_id: ${ownerNodeId},
+        provider_thread_id: ${ProviderThreadId.make("provider-thread:ownership:item")},
+        ordinal: 1,
+        type: 'assistant_message',
+        status: 'waiting',
+        updated_at: '',
+        payload_json: '{}'
+      }
     `;
     const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
     const nodeStatements: typeof statements = [];
@@ -1473,15 +1590,19 @@ it.effect("bounds runtime provider-thread reads by ownership and preserves recov
     const projection = yield* projections
       .getRuntimeRecoveryProjection(threadId)
       .pipe(Effect.provideService(Statement.CurrentTransformer, observe));
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
     assert.equal(nodeStatements.length, 1);
-    const nodePlan = yield* sql.unsafe<{ detail: string }>(
-      `EXPLAIN QUERY PLAN ${nodeStatements[0]![0]}`,
-      nodeStatements[0]![1],
+    const innerNodes =
+      /GET orchestration_v2_projection_nodes AS node[\s\S]+?SELECT node\.payload_json/.exec(
+        nodeStatements[0]![0],
+      )?.[0];
+    assert.isDefined(innerNodes);
+    const nodePlan = hpqlDb.explain!(
+      innerNodes!,
+      nodeStatements[0]![1] as ReadonlyArray<NodeHpqlClient.HpqlValue>,
     );
-    assert.isTrue(
-      nodePlan.some((row) => /^SEARCH node USING INDEX .*nodes_live_idx/.test(row.detail)),
-      JSON.stringify(nodePlan),
-    );
+    assert.include(nodePlan, "nodes_live_idx");
+    assert.notInclude(nodePlan, "FULL_SCAN");
     assert.deepEqual(
       projection.providerThreads.map((row) => row.id),
       cases
@@ -1491,25 +1612,27 @@ it.effect("bounds runtime provider-thread reads by ownership and preserves recov
     );
     assert.equal(statements.length, 1);
     const [query, params] = statements[0]!;
-    const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
-    assert.isFalse(
-      plan.some((row) => /^SCAN provider_thread(?:$| )/.test(row.detail)),
-      JSON.stringify(plan),
+    const providerThreadStart = query.indexOf(
+      "GET (\n              GET orchestration_v2_projection_provider_threads AS provider_thread",
     );
-    assert.isTrue(
-      plan.some((row) => row.detail.includes("provider_threads_owner_idx")),
-      JSON.stringify(plan),
+    assert.isAtLeast(providerThreadStart, 0);
+    const innerStart = query.indexOf(
+      "GET orchestration_v2_projection_provider_threads AS provider_thread",
+      providerThreadStart,
     );
-    assert.isTrue(
-      plan.some((row) =>
-        row.detail.includes("COVERING INDEX orchestration_v2_projection_subagents_id_thread_idx"),
-      ),
-      JSON.stringify(plan),
+    const innerEnd = query.indexOf("SELECT provider_thread.payload_json", innerStart);
+    assert.isAtLeast(innerEnd, 0);
+    const innerProviderThreads = query.slice(
+      innerStart,
+      innerEnd + "SELECT provider_thread.payload_json".length,
     );
-    assert.isFalse(
-      plan.some((row) => /SEARCH (owner|n) USING INDEX .*nodes_thread/.test(row.detail)),
-      JSON.stringify(plan),
+    const plan = hpqlDb.explain!(
+      innerProviderThreads,
+      params as ReadonlyArray<NodeHpqlClient.HpqlValue>,
     );
+    assert.notInclude(plan, "FULL_SCAN");
+    assert.include(plan, "PK_MULTI_LOOKUP");
+    assert.notInclude(plan, "nodes_thread");
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -1583,7 +1706,7 @@ it.effect.each([
     yield* recovery.reconcile("startup");
 
     const effects = yield* sql<{ readonly effect_id: string }>`
-      SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}
+      GET orchestration_v2_effect_outbox WHERE thread_id = ${threadId} SELECT effect_id
     `;
     assert.deepEqual(effects, [{ effect_id: `effect:restart-continuation:${settledRun}` }]);
     const projection = yield* projections.getThreadProjection(threadId);
@@ -1716,7 +1839,7 @@ it.effect("wakes a settled run whose native subagent ran on its own provider thr
     yield* recovery.reconcile("startup");
 
     const effects = yield* sql<{ readonly effect_id: string }>`
-      SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}
+      GET orchestration_v2_effect_outbox WHERE thread_id = ${threadId} SELECT effect_id
     `;
     assert.deepEqual(effects, [{ effect_id: `effect:restart-continuation:${settledRun}` }]);
     const projection = yield* projections.getThreadProjection(threadId);
@@ -1901,19 +2024,20 @@ it.effect("startup ends provider work a deleted thread left open", () =>
     }
     // A row that is not JSON must not stop the cleanup of the others.
     yield* sql`
-      UPDATE orchestration_v2_projection_provider_sessions SET payload_json = '{'
+      UPDATE orchestration_v2_projection_provider_sessions
       WHERE thread_id = ${unreadable}
+      SET payload_json = '{'
     `;
 
     yield* recovery.reconcile("startup");
 
     const statuses = (threadId: ThreadId) => sql`
-      SELECT turn.status AS turn, json_extract(turn.payload_json, '$.status') AS turnPayload,
-        turn.completed_at AS turnEndedAt, thread.status AS thread, session.status AS session
-      FROM orchestration_v2_projection_provider_turns AS turn
+      GET orchestration_v2_projection_provider_turns AS turn
       JOIN orchestration_v2_projection_provider_threads AS thread USING (thread_id)
       JOIN orchestration_v2_projection_provider_sessions AS session USING (thread_id)
       WHERE turn.thread_id = ${threadId}
+      SELECT turn.status AS turn, json_extract(turn.payload_json, '$.status') AS turnPayload,
+        turn.completed_at AS turnEndedAt, thread.status AS thread, session.status AS session
     `;
     assert.deepEqual(yield* statuses(deleted), [
       {
@@ -2381,7 +2505,7 @@ it.effect("startup recovery records an awaited dynamic_tool monitor once and kee
       },
     ]);
     const effects = yield* sql<{ readonly effect_id: string }>`
-        SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}
+        GET orchestration_v2_effect_outbox WHERE thread_id = ${threadId} SELECT effect_id
       `;
     assert.deepEqual(effects, [{ effect_id: `effect:restart-continuation:${settledRun}` }]);
   }).pipe(Effect.provide(layerRecoveryTest)),

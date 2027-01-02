@@ -54,17 +54,17 @@ export const layer: Layer.Layer<
 
     const verify = Effect.gen(function* () {
       const expectedThreadRows = yield* sql<{ readonly thread_id: string }>`
-        SELECT DISTINCT stream_id AS thread_id
-        FROM orchestration_events INDEXED BY orchestration_events_v2_created_threads_idx
+        GET DISTINCT orchestration_events
         WHERE application_event_version = 2
           AND aggregate_kind = 'thread'
           AND event_type = 'thread.created'
         ORDER BY stream_id ASC
+        SELECT stream_id AS thread_id
       `;
       const projectionRows = yield* sql<{ readonly thread_id: string }>`
-        SELECT thread_id
-        FROM orchestration_v2_projection_threads
+        GET orchestration_v2_projection_threads SCAN
         ORDER BY thread_id ASC
+        SELECT thread_id
       `;
       const actualIds = projectionRows.map((row) => ThreadId.make(row.thread_id));
       const expectedIds = expectedThreadRows.map((row) => ThreadId.make(row.thread_id));
@@ -74,7 +74,10 @@ export const layer: Layer.Layer<
       const unexpectedThreadIds = actualIds.filter((threadId) => !expectedSet.has(threadId));
       const unreadableThreadIds = yield* projectionStore.getUnreadableThreadIds();
       const metadata = yield* sql<ProjectionMetadataRow>`
-        SELECT MAX(last_sequence) AS last_sequence FROM orchestration_v2_projection_threads
+        GET orchestration_v2_projection_threads
+        ORDER BY last_sequence DESC
+        LIMIT 1
+        SELECT last_sequence
       `;
       const expectedSequence = yield* eventStore.latestSequence();
       const schemaVersion = ProjectionStore.ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION;
@@ -98,23 +101,23 @@ export const layer: Layer.Layer<
       yield* sql.withTransaction(
         Effect.gen(function* () {
           const throughSequence = yield* eventStore.latestSequence();
-          yield* sql`DELETE FROM orchestration_v2_projection_context_transfers`;
-          yield* sql`DELETE FROM orchestration_v2_projection_context_handoffs`;
-          yield* sql`DELETE FROM orchestration_v2_projection_checkpoints`;
-          yield* sql`DELETE FROM orchestration_v2_projection_checkpoint_scopes`;
-          yield* sql`DELETE FROM orchestration_v2_projection_turn_items`;
-          yield* sql`DELETE FROM orchestration_v2_projection_plans`;
-          yield* sql`DELETE FROM orchestration_v2_projection_messages`;
-          yield* sql`DELETE FROM orchestration_v2_projection_runtime_requests`;
-          yield* sql`DELETE FROM orchestration_v2_projection_provider_turns`;
-          yield* sql`DELETE FROM orchestration_v2_projection_provider_threads`;
-          yield* sql`DELETE FROM orchestration_v2_projection_provider_session_bindings`;
-          yield* sql`DELETE FROM orchestration_v2_projection_provider_sessions`;
-          yield* sql`DELETE FROM orchestration_v2_projection_subagents`;
-          yield* sql`DELETE FROM orchestration_v2_projection_nodes`;
-          yield* sql`DELETE FROM orchestration_v2_projection_run_attempts`;
-          yield* sql`DELETE FROM orchestration_v2_projection_runs`;
-          yield* sql`DELETE FROM orchestration_v2_projection_threads`;
+          yield* sql`DELETE orchestration_v2_projection_context_transfers SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_context_handoffs SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_checkpoints SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_checkpoint_scopes SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_turn_items SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_plans SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_messages SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_runtime_requests SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_provider_turns SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_provider_threads SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_provider_session_bindings SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_provider_sessions SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_subagents SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_nodes SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_run_attempts SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_runs SCAN WHERE true`;
+          yield* sql`DELETE orchestration_v2_projection_threads SCAN WHERE true`;
 
           const pageSize = 500;
           let lastSequence = 0;

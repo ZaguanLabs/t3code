@@ -26,6 +26,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
@@ -262,19 +263,32 @@ it.effect("controls and replies read only their exact durable targets", () =>
     const now = yield* DateTime.now;
     const events = fixtureEvents(now);
     yield* eventSink.write({ events });
-    yield* sql`INSERT INTO orchestration_v2_projection_messages
-      (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
-      VALUES ('message:unrelated-obsolete', ${threadId}, ${runId}, ${nodeId}, 'assistant', 0,
-        ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":"transcript"}')`;
+    yield* sql`PUT orchestration_v2_projection_messages {
+      message_id: 'message:unrelated-obsolete',
+      thread_id: ${threadId},
+      run_id: ${runId},
+      node_id: ${nodeId},
+      role: 'assistant',
+      streaming: 0,
+      created_at: ${DateTime.formatIso(now)},
+      updated_at: ${DateTime.formatIso(now)},
+      payload_json: '{"obsolete":"transcript"}'
+    }`;
     assert.equal((yield* Effect.exit(store.getThreadProjection(threadId)))._tag, "Failure");
-    const queryPlan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN
-      SELECT payload_json FROM orchestration_v2_projection_turn_items
-      WHERE thread_id = ${threadId} AND node_id = ${nodeId}
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const queryPlan = hpqlDb.explain!(
+      `GET orchestration_v2_projection_turn_items
+      WHERE thread_id = $1 AND node_id = $2
         AND type IN ('approval_request', 'user_input_request')
         AND type NOT IN ('command_execution','reasoning','file_change','file_search','web_search','dynamic_tool')
-        AND json_extract(payload_json, '$.requestId') = ${requestId}
-      ORDER BY ordinal ASC LIMIT 1`;
-    assert.isTrue(queryPlan.some((row) => row.detail.includes("turn_items_node_ordinal_idx")));
+        AND json_extract(payload_json, '$.requestId') = $3
+      ORDER BY ordinal ASC LIMIT 1
+      SELECT payload_json`,
+      [threadId, nodeId, requestId],
+    );
+    assert.match(queryPlan, /turn_items_(node_ordinal|conversation)_idx/);
+    assert.notInclude(queryPlan, "FULL_SCAN");
+    assert.notInclude(queryPlan, "SORT");
 
     const tracedStatements: Array<string> = [];
     const sqlTracer = Tracer.make({
@@ -304,20 +318,19 @@ it.effect("controls and replies read only their exact durable targets", () =>
         .pipe(Effect.withTracer(sqlTracer)),
       [],
     );
-    for (const [needle, index] of [
-      ["status = 'running'", "orchestration_v2_projection_runs_thread_status_idx"],
-      ["status = 'queued'", "orchestration_v2_projection_runs_thread_status_idx"],
+    for (const [needle, indexPattern] of [
+      ["status = 'running'", /orchestration_v2_projection_runs_(recovery|thread_status)_idx/],
+      ["status = 'queued'", /orchestration_v2_projection_runs_(recovery|thread_status)_idx/],
       [
         "orchestration_v2_projection_turn_items AS item",
-        "orchestration_v2_projection_turn_items_active_ordinal_idx",
+        /orchestration_v2_projection_turn_items_(active_ordinal|thread_type)_idx/,
       ],
     ] as const) {
       const statement = tracedStatements.find((query) => query.includes(needle));
       assert.isDefined(statement);
-      const plan = yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${statement}`,
-      );
-      assert.isTrue(plan.some((row) => row.detail.includes(index)));
+      const plan = hpqlDb.explain!(statement);
+      assert.match(plan, indexPattern);
+      assert.notInclude(plan, "FULL_SCAN");
     }
     assert.equal(running.run?.id, runId);
     assert.equal(running.providerThread?.id, providerThreadId);

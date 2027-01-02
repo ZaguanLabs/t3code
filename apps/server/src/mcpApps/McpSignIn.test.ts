@@ -250,7 +250,8 @@ const seedUnreadableSubagent = Effect.fn("seedUnreadableSubagent")(function* () 
     },
   });
   yield* sql`UPDATE orchestration_v2_projection_provider_threads
-    SET payload_json = '{"pendingBackgroundTasks":[{}]}' WHERE provider_thread_id = ${childProviderThreadId}`;
+    WHERE provider_thread_id = ${childProviderThreadId}
+    SET payload_json = '{"pendingBackgroundTasks":[{}]}'`;
   // The thread does see it: reading all of its provider threads fails.
   yield* Effect.flip(projections.getThreadRecords(threadId, ["providerThreads"]));
 });

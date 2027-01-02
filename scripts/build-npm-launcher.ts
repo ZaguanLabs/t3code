@@ -48,18 +48,16 @@ export function npmLauncherPackageManifest(version: string, databaseMigration: n
   };
 }
 
-/** Highest server migration id, from the `NNN_Name.ts` files the server registers. */
+/** Highest server migration id, from the pure HPQL schema version. */
 const latestServerMigrationId = Effect.fn("latestServerMigrationId")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const dir = yield* path.fromFileUrl(
-    new URL("../apps/server/src/persistence/Migrations/", import.meta.url),
+  const schemaPath = yield* path.fromFileUrl(
+    new URL("../apps/server/src/persistence/HpqlSchema.ts", import.meta.url),
   );
-  const ids = (yield* fs.readDirectory(dir)).flatMap((name) => {
-    const id = /^(\d+)_\w+\.ts$/.exec(name)?.[1];
-    return id === undefined ? [] : [Number(id)];
-  });
-  return Math.max(0, ...ids);
+  const content = yield* fs.readFileString(schemaPath);
+  const match = /PURE_HPQL_SCHEMA_VERSION\s*=\s*(\d+)/.exec(content);
+  return match ? Number(match[1]) : 1;
 });
 
 export const buildNpmLauncher = Effect.fn("buildNpmLauncher")(function* (input: {

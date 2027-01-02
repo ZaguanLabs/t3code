@@ -84,6 +84,7 @@ export interface SettingsSearchItem {
   readonly phoneAlertHoldOnly?: boolean;
   /** Listed only while the hidden Labs section shows. */
   readonly hiddenOnly?: boolean;
+  readonly hpqlStorageOnly?: boolean;
   readonly agentFeedbackOnly?: boolean;
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
@@ -104,6 +105,7 @@ export interface SettingsSearchAvailability {
   readonly hasDeleteOldToolCallsEnvironment?: boolean;
   readonly hasPhoneAlertHoldEnvironment?: boolean;
   readonly hiddenSettingsVisible?: boolean;
+  readonly hasHpqlStorageEnvironment?: boolean;
   readonly hasAgentFeedbackEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
@@ -712,6 +714,14 @@ const SETTINGS_ROWS = [
     scope: "environment-defaults",
     deleteOldToolCallsOnly: true,
     searchTerms: [msg("beta database size disk storage cleanup retention tool output reasoning")],
+  },
+  {
+    id: "hpql-storage",
+    title: msg("HPQL database"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    hpqlStorageOnly: true,
+    searchTerms: [msg("beta hpql sqlite database storage embedded rust migration")],
   },
   {
     id: "voice-transcription-destination",
@@ -2060,6 +2070,7 @@ const SETTINGS_SUBSECTIONS = {
       "background-compaction-beta",
       "keep-running-in-tray",
       "delete-old-tool-calls",
+      "hpql-storage",
     ],
   },
   "hidden-settings": {
@@ -2258,6 +2269,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.deleteOldToolCallsOnly || availability.hasDeleteOldToolCallsEnvironment === true) &&
       (!item.phoneAlertHoldOnly || availability.hasPhoneAlertHoldEnvironment === true) &&
       (!item.hiddenOnly || availability.hiddenSettingsVisible === true) &&
+      (!item.hpqlStorageOnly || availability.hasHpqlStorageEnvironment === true) &&
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true),

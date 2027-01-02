@@ -1,7 +1,7 @@
 import * as ProgressBuffer from "../orchestration-v2/ProgressBuffer.ts";
 import type { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -80,16 +80,25 @@ export const layer = Layer.effect(
     }) {
       if (input.text.trim() === "") {
         yield* sql`
-          DELETE FROM mcp_app_model_context
+          DELETE mcp_app_model_context
           WHERE thread_id = ${input.threadId} AND item_id = ${input.itemId}
         `.pipe(Effect.mapError(fail));
         return;
       }
       const updatedAt = DateTime.formatIso(yield* DateTime.now);
       yield* sql`
-        INSERT INTO mcp_app_model_context (thread_id, item_id, server, tool, text, updated_at)
-        VALUES (${input.threadId}, ${input.itemId}, ${input.server}, ${input.tool}, ${input.text}, ${updatedAt})
-        ON CONFLICT(thread_id, item_id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at
+        PUT mcp_app_model_context {
+          thread_id: ${input.threadId},
+          item_id: ${input.itemId},
+          server: ${input.server},
+          tool: ${input.tool},
+          text: ${input.text},
+          updated_at: ${updatedAt}
+        }
+        ON CONFLICT (thread_id, item_id) UPDATE {
+          text: VALUES(text),
+          updated_at: VALUES(updated_at)
+        }
       `.pipe(Effect.mapError(fail));
     });
 
@@ -99,11 +108,10 @@ export const layer = Layer.effect(
       // while a started, not rolled back, non-scheduled /clear (freshContext) run on this thread clears older notes.
       return yield* sql<McpAppModelContextEntry>`
         WITH boundary AS (
-          SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
-          FROM orchestration_v2_projection_runs AS b
+          GET orchestration_v2_projection_runs AS b
           -- Spelled as orchestration_v2_projection_runs_fresh_context_idx so it reads only /clear runs.
           WHERE b.thread_id = ${threadId}
-            AND json_valid(b.payload_json)
+            AND json_valid(b.payload_json) = 1
             AND json_extract(b.payload_json, '$.freshContext') = 1
             AND b.status NOT IN ('queued', 'rolled_back')
             AND NOT (
@@ -116,41 +124,37 @@ export const layer = Layer.effect(
             AND (
               CASE
                 WHEN EXISTS (
-                  SELECT 1
-                  FROM orchestration_v2_projection_turn_items AS own
-                    INDEXED BY orchestration_v2_projection_turn_items_fold_run_idx
+                  GET orchestration_v2_projection_turn_items AS own
                   WHERE own.inline_work_output >= 0 AND own.thread_id = b.thread_id
                     AND own.type = 'user_message'
                     AND own.run_id = b.run_id
+                  SELECT 1
                 )
                 THEN (
-                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
-                  FROM orchestration_v2_projection_turn_items AS ti
-                    INDEXED BY orchestration_v2_projection_turn_items_fold_run_idx
+                  GET orchestration_v2_projection_turn_items AS ti
                   WHERE ti.inline_work_output >= 0 AND ti.thread_id = b.thread_id
                     AND ti.type = 'user_message'
                     AND ti.run_id = b.run_id
                   ORDER BY ti.ordinal
                   LIMIT 1
+                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
                 )
                 ELSE (
-                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
-                  FROM orchestration_v2_projection_turn_items AS ti
-                    INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
+                  GET orchestration_v2_projection_turn_items AS ti
                   WHERE ti.thread_id = b.thread_id
                     AND ti.type = 'user_message'
                     AND ti.type IN ('user_message', 'assistant_message')
-                    AND json_valid(ti.payload_json)
+                    AND json_valid(ti.payload_json) = 1
                     AND json_extract(ti.payload_json, '$.messageId') = json_extract(b.payload_json, '$.userMessageId')
                   ORDER BY ti.ordinal
                   LIMIT 1
+                  SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
                 )
               END
             ) IS NULL
+          SELECT COALESCE(MAX(b.ordinal), 0) AS min_ordinal
         )
-        SELECT context.item_id AS "itemId", context.server, context.tool, context.text,
-          context.updated_at AS "updatedAt"
-        FROM mcp_app_model_context AS context
+        GET mcp_app_model_context AS context
         CROSS JOIN boundary
         JOIN orchestration_v2_projection_turn_items AS item
           ON item.turn_item_id = context.item_id
@@ -167,7 +171,9 @@ export const layer = Layer.effect(
             OR (run.thread_id = context.thread_id AND run.ordinal >= boundary.min_ordinal)
           )
         ORDER BY context.updated_at, context.item_id
-      `.pipe(NodeSqliteClient.readOnly);
+        SELECT context.item_id AS itemId, context.server, context.tool, context.text,
+          context.updated_at AS updatedAt
+      `.pipe(NodeHpqlClient.readOnly);
     }, Effect.mapError(fail));
 
     return McpAppModelContext.of({ set, forThread });

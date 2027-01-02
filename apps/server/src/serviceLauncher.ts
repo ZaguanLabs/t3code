@@ -7,7 +7,9 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
+import type { HpqlEmbeddedModule } from "@t3tools/shared/nodeHpqlClient";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsPowerShellPath, windowsSystem32Path } from "@t3tools/shared/windowsSystem";
@@ -63,7 +65,7 @@ const UPDATE_SELECTION_BUDGET_MS = UPDATE_REPLY_TIMEOUT_MS - 5_000;
  */
 const PREPARED_TIMEOUT_MS = 30 * 60_000;
 const TERMINATE_GRACE_MS = 5_000;
-// Keep SQLite startup and journaling from turning a full filesystem into a restart loop.
+// Keep database startup and compaction from turning a full filesystem into a restart loop.
 const MIN_SERVICE_START_FREE_BYTES = 64 * 1024 ** 2;
 const DISK_SPACE_RETRY_MS = 30_000;
 // A CLI command that has the database open finishes within the busy timeout servers use.
@@ -357,7 +359,7 @@ async function serviceLogPath(
   return contents === undefined ? undefined : serviceUnitLogPathOf(contents);
 }
 
-const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
+const DB_FILE_SUFFIXES = [""] as const;
 const RESTORE_MARKER = ".restore-pending";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
@@ -761,10 +763,57 @@ async function copyWithoutOpening(
   }
 }
 
-// Copies or reflinks the main file while the server runs; an open read transaction stops SQLite
-// resetting the WAL, which `finish` copies after the stop and which overrides any page the copy
-// caught mid-checkpoint. Leave out `-shm`: its backfill count could make SQLite trust pages from a
-// partial checkpoint.
+async function loadHpqlEmbedded(): Promise<HpqlEmbeddedModule | undefined> {
+  const configured = process.env.HPQL_EMBEDDED_MODULE ?? "@hpql/embedded";
+  const specifier =
+    configured.startsWith("/") || configured.startsWith(".")
+      ? NodeURL.pathToFileURL(configured).href
+      : configured;
+  try {
+    const mod = (await import(/* @vite-ignore */ specifier)) as HpqlEmbeddedModule;
+    return typeof mod?.Database?.open === "function" ? mod : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface HpqlDatabaseHead {
+  readonly tableCount: number;
+  readonly eventCount: number;
+  readonly sequence: number | bigint | null;
+}
+
+function readHpqlDatabaseHead(hpql: HpqlEmbeddedModule, filename: string): HpqlDatabaseHead {
+  const db = hpql.Database.open(filename, {
+    readOnly: true,
+    encryption: { mode: "none" },
+    strictIndexes: true,
+  });
+  try {
+    const tables = db.query<{ readonly table_name: string }>(
+      "GET _hpql_tables SCAN SELECT table_name;",
+    );
+    const hasEvents = tables.some((row) => row.table_name === "orchestration_events");
+    if (!hasEvents) {
+      return { tableCount: tables.length, eventCount: 0, sequence: null };
+    }
+    const [head] = db.query<{
+      readonly cnt: number | bigint;
+      readonly seq: number | bigint | null;
+    }>("GET orchestration_events SCAN SELECT COUNT(*) AS cnt, MAX(sequence) AS seq;");
+    return {
+      tableCount: tables.length,
+      eventCount: Number(head?.cnt ?? 0),
+      sequence: head?.seq ?? null,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+// Copies or reflinks the packed HPQL database file while the server runs. After the server stops,
+// `finish` verifies the copy opens cleanly as HPQL and still matches the stopped database head and
+// byte length; if writes landed during the copy or the copy was damaged, it falls back offline.
 async function startOnlineDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
@@ -786,24 +835,8 @@ async function startOnlineDatabaseBackup(
   } catch {
     return undefined;
   }
-  const NodeSqlite = await import("node:sqlite").catch(() => undefined);
-  if (NodeSqlite === undefined) return undefined;
-
-  // Reopen the copy as rollback would, with a fresh WAL index. A full integrity_check would
-  // read the entire history again while the server is down.
-  const databaseHead = (filename: string) => {
-    const db = new NodeSqlite.DatabaseSync(filename, { readOnly: true });
-    try {
-      return db
-        .prepare(`
-          SELECT page_count, (SELECT MAX(sequence) FROM orchestration_events) AS sequence
-          FROM pragma_page_count
-        `)
-        .get();
-    } finally {
-      db.close();
-    }
-  };
+  const hpql = await loadHpqlEmbedded();
+  if (hpql === undefined) return undefined;
 
   const stagingDir = `${backupDir}.staging`;
   const discardStaging = () =>
@@ -817,36 +850,18 @@ async function startOnlineDatabaseBackup(
     );
     return undefined;
   };
-  let snapshot: InstanceType<typeof NodeSqlite.DatabaseSync> | undefined;
-  // SQLite keeps -wal beside the resolved file, not beside a symlink to it.
   let dbPath = pending.dbPath;
   const mainCopy = databaseBackupFile(stagingDir, "");
-  let snapshotSize: number;
-  const release = () => {
-    try {
-      snapshot?.close();
-    } catch {}
-    snapshot = undefined;
-  };
   try {
     await discardStaging();
     await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
     dbPath = await NodeFSP.realpath(pending.dbPath);
-    snapshot = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
-    const mode = String(snapshot.prepare("PRAGMA journal_mode").get()?.journal_mode);
-    if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
-    snapshot.exec("BEGIN");
-    snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
+    // Confirm the live file is a readable packed HPQL database before starting an online copy.
+    readHpqlDatabaseHead(hpql, dbPath);
     const startedAt = performance.now();
     log(
       "[service-launcher] Backing up the database before the update. The server keeps running until the copy finishes.\n",
     );
-    if (clone) await checkpointUpToSnapshot(NodeSqlite.DatabaseSync, dbPath, signal);
-    // A checkpoint mid-copy can truncate the file to the snapshot's page count when a vacuum shrank it.
-    const pages = snapshot
-      .prepare("SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size")
-      .get();
-    snapshotSize = Math.min((await NodeFSP.stat(dbPath)).size, Number(pages?.bytes));
     // The space check only covers a clone, so a failed one must not become a full copy here.
     await copyWithoutOpening(dbPath, mainCopy, signal, clone ? ["--reflink=always"] : []);
     await syncFile(mainCopy);
@@ -855,90 +870,33 @@ async function startOnlineDatabaseBackup(
       `[service-launcher] Copied the database in ${((performance.now() - startedAt) / 1000).toFixed(1)}s. Stopping the server to finish the update.\n`,
     );
   } catch (cause) {
-    release();
     return fallBack(cause);
   }
   return async () => {
     try {
-      const wal = `${dbPath}-wal`;
-      if (!(await pathExists(wal)))
-        throw new Error("the WAL disappeared while the snapshot was open.");
-      const walCopy = databaseBackupFile(stagingDir, "-wal");
-      await copyWithoutOpening(wal, walCopy, signal);
-      await syncFile(walCopy);
-      release();
-      // The WAL can supply both page one and the latest event even if older pages are missing.
-      if ((await NodeFSP.stat(mainCopy)).size < snapshotSize) {
-        throw new Error("The database copy is shorter than the original.");
+      const [liveStat, copyStat] = await Promise.all([
+        NodeFSP.stat(dbPath),
+        NodeFSP.stat(mainCopy),
+      ]);
+      if (copyStat.size < liveStat.size) {
+        throw new Error("The database copy is shorter than the stopped database.");
       }
-      const live = databaseHead(dbPath);
-      const copy = databaseHead(mainCopy);
+      const live = readHpqlDatabaseHead(hpql, dbPath);
+      const copy = readHpqlDatabaseHead(hpql, mainCopy);
       if (
-        !live ||
-        !copy ||
-        live.page_count !== copy.page_count ||
+        live.tableCount !== copy.tableCount ||
+        live.eventCount !== copy.eventCount ||
         live.sequence !== copy.sequence
       ) {
         throw new Error("The backup does not match the stopped database.");
       }
-      await NodeFSP.rm(databaseBackupFile(stagingDir, "-shm"), { force: true });
       await syncDirectory(stagingDir);
       await NodeFSP.rename(stagingDir, backupDir);
       await syncDirectory(NodePath.dirname(backupDir));
     } catch (cause) {
-      release();
       await fallBack(cause);
     }
   };
-}
-
-// No checkpoint can pass the held snapshot, so once one reaches it none writes the main file
-// mid-copy: on XFS one waiting behind the reflink stalls every reader. Best effort, as the WAL
-// overrides pages. A second connection, as SQLite won't checkpoint in a read transaction; closing it
-// while the snapshot is open is safe because SQLite keeps the descriptor for the snapshot's locks.
-async function checkpointUpToSnapshot(
-  DatabaseSync: typeof import("node:sqlite").DatabaseSync,
-  dbPath: string,
-  signal: AbortSignal,
-): Promise<void> {
-  let db: InstanceType<typeof DatabaseSync> | undefined;
-  try {
-    db = new DatabaseSync(dbPath, { timeout: 5_000 });
-    const checkpoint = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
-    // A reader on an older snapshot or a concurrent checkpoint can stop one short. Under steady
-    // writes, frames past the snapshot keep it from ever reporting done, so it runs all attempts.
-    for (let attempt = 0; attempt < 10 && !signal.aborted; attempt++) {
-      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 100));
-      const result = checkpoint.get();
-      if (result?.busy === 0 && result.log === result.checkpointed) return;
-    }
-  } catch {
-  } finally {
-    try {
-      db?.close();
-    } catch {}
-  }
-}
-
-// A read transaction stops another process (a `t3` CLI command) closing the database from
-// checkpointing past the snapshot and deleting the WAL mid-copy. Leave out `-shm`, as the online
-// backup does: its backfill count could make SQLite trust pages the copy caught mid-checkpoint.
-async function openDatabaseSnapshot(
-  dbPath: string,
-): Promise<{ readonly close: () => void } | undefined> {
-  const { DatabaseSync } = await import("node:sqlite");
-  // Another process opening or closing the database holds its locks briefly; wait as servers do.
-  const snapshot = new DatabaseSync(dbPath, { readOnly: true, timeout: 5_000 });
-  try {
-    snapshot.exec("BEGIN");
-    snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
-    return snapshot;
-  } catch (cause) {
-    snapshot.close();
-    // SQLITE_NOTADB: nothing SQLite can lock, so copy the files as they are.
-    if (cause instanceof Error && "errcode" in cause && cause.errcode === 26) return undefined;
-    throw cause;
-  }
 }
 
 // Preserve completed backups; restarted trials may already have changed the live database.
@@ -954,27 +912,11 @@ async function backupDatabaseOnce(
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
-    // SQLite keeps -wal and -shm beside the resolved file, not beside a symlink to it.
     const dbPath = await NodeFSP.realpath(pending.dbPath);
-    const snapshot = await openDatabaseSnapshot(dbPath);
-    try {
-      for (const suffix of DB_FILE_SUFFIXES) {
-        signal.throwIfAborted();
-        if (suffix === "-shm" && snapshot !== undefined) continue;
-        const source = `${dbPath}${suffix}`;
-        if (suffix !== "" && !(await pathExists(source))) continue;
-        const destination = databaseBackupFile(stagingDir, suffix);
-        await copyDatabaseFile(
-          source,
-          destination,
-          signal,
-          snapshot === undefined ? undefined : copyWithoutOpening,
-        );
-        await syncFile(destination);
-      }
-    } finally {
-      snapshot?.close();
-    }
+    signal.throwIfAborted();
+    const destination = databaseBackupFile(stagingDir, "");
+    await copyDatabaseFile(dbPath, destination, signal);
+    await syncFile(destination);
     await syncDirectory(stagingDir);
     await NodeFSP.rename(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
@@ -1027,79 +969,49 @@ async function restoreTarget(path: string): Promise<string> {
   throw new Error(`Too many symbolic links resolving ${path}.`);
 }
 
-// SQLite lets a database leave WAL mode only when no other connection holds state for it. One
-// that is open but has not read yet does not count: under exclusive locking mode, which keeps
-// the lock with no gap, it waits on its busy timeout and continues on the restored file.
-// "busy": another process keeps the database open. undefined: SQLite cannot lock it at all.
+// Probe HPQL's single-writer lock. "busy": another process holds a writable HPQL handle on the
+// file. undefined: the file is missing or not an HPQL database.
 async function lockDatabase(dbPath: string): Promise<(() => void) | "busy" | undefined> {
   if (!(await pathExists(dbPath))) return undefined;
-  const NodeSqlite = await import("node:sqlite").catch(() => undefined);
-  if (NodeSqlite === undefined) return undefined;
+  const hpql = await loadHpqlEmbedded();
+  if (hpql === undefined) return undefined;
   const deadline = performance.now() + DATABASE_LOCK_WAIT_MS;
   for (;;) {
-    let db: InstanceType<typeof NodeSqlite.DatabaseSync> | undefined;
     try {
-      const opened = new NodeSqlite.DatabaseSync(dbPath);
-      db = opened;
-      db.exec("PRAGMA locking_mode = EXCLUSIVE");
-      if (db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode === "delete") {
-        // A database that was already in rollback-journal mode is not locked until here.
-        db.exec("BEGIN EXCLUSIVE");
-        return () => opened.close();
-      }
-      db.close();
+      const opened = hpql.Database.open(dbPath, {
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
+      return () => opened.close();
     } catch (error) {
-      db?.close();
-      // SQLITE_BUSY and SQLITE_LOCKED; node:sqlite reports extended codes whose low byte is the primary code.
-      const code = (error as { readonly errcode?: unknown }).errcode;
-      if (typeof code !== "number" || ((code & 0xff) !== 5 && (code & 0xff) !== 6))
+      const code = (error as { readonly code?: unknown }).code;
+      const message = error instanceof Error ? error.message : String(error);
+      if (code !== "STORAGE" || !/already open|lock|busy/i.test(message)) {
         return undefined;
+      }
     }
     if (performance.now() >= deadline) return "busy";
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
-// The lock on the staged copy can leave a journal that SQLite would replay over the next copy.
 async function removeStagedRestore(staged: string): Promise<void> {
-  for (const suffix of [...DB_FILE_SUFFIXES, "-journal"]) {
-    await NodeFSP.rm(`${staged}${suffix}`, { force: true });
-  }
+  await NodeFSP.rm(staged, { force: true });
 }
 
 // The update's id keeps the cleanup from removing a file this restore did not create.
 const stagedRestorePath = async (pending: PendingServiceUpdate) =>
   `${await restoreTarget(pending.dbPath)}.restore-${pending.id}`;
 
-// Fold the backup's WAL into the staged copy, so the restored database is one file. A process
-// that still has the old files open can delete `<db>-wal` by path when it closes.
-async function applyStagedWal(staged: string): Promise<void> {
-  const NodeSqlite = await import("node:sqlite");
-  const db = new NodeSqlite.DatabaseSync(staged);
-  try {
-    const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
-    if (result?.busy !== 0) throw new Error(`Could not apply the WAL to ${staged}.`);
-  } finally {
-    db.close();
-  }
-  // The last connection to close deletes the WAL and its index. SQLite leaves an empty WAL
-  // beside a database that is not in WAL mode; that file holds nothing.
-  const left = await NodeFSP.stat(`${staged}-wal`).catch(() => undefined);
-  if (left !== undefined && left.size > 0) throw new Error(`The WAL beside ${staged} remained.`);
-  for (const suffix of ["-wal", "-shm"] as const) {
-    await NodeFSP.rm(`${staged}${suffix}`, { force: true });
-  }
-}
-
 const allocatedBytes = ({ size, blocks }: NodeFS.Stats) => Math.min(size, blocks * 512);
 
 function isOutOfSpace(error: unknown): boolean {
-  const { code, errcode } = error as { readonly code?: unknown; readonly errcode?: unknown };
-  // SQLite reports a full disk as SQLITE_FULL; extended codes keep the primary code in the low byte.
+  const { code } = error as { readonly code?: unknown };
+  const message = error instanceof Error ? error.message : "";
   return (
     code === "ENOSPC" ||
     code === "EDQUOT" ||
-    (typeof errcode === "number" && (errcode & 0xff) === 13)
+    (code === "STORAGE" && /no space left|enospc|edquot/i.test(message))
   );
 }
 
@@ -1121,10 +1033,9 @@ async function assertRoomToRestore(
   });
 }
 
-// Copying over files another process holds lets it write stale pages into the restore. Under
-// SQLite's lock no such process exists, so copy in place. Otherwise rename new files into place:
-// the holder keeps the old inodes, and SQLite skips its close-time checkpoint and WAL delete
-// once the file it opened has moved.
+// Copying over a file another writer holds lets it write stale segments into the restore. When no
+// other writer holds HPQL's lock, copy in place; otherwise stage a replacement file and rename it
+// atomically into place so the holder keeps its old inode.
 async function restoreDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
@@ -1133,61 +1044,32 @@ async function restoreDatabaseBackup(
   if (!(await pathExists(backupDir))) return;
 
   await markDatabaseRestorePending(backupDir);
-  // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
   const mainBackup = databaseBackupFile(backupDir, "");
   if (!(await pathExists(mainBackup))) {
     throw new Error(
-      `Cannot restore ${mainTarget}. The main database is missing from ${backupDir}. Stop the service and preserve that folder, ${mainTarget}, and its -wal and -shm files. Recover the matching backup before restarting.`,
+      `Cannot restore ${mainTarget}. The main database is missing from ${backupDir}. Stop the service and preserve that folder and ${mainTarget}. Recover the matching backup before restarting.`,
     );
   }
   const directories = new Set([NodePath.dirname(pending.dbPath), NodePath.dirname(mainTarget)]);
-  const removeSidecars = async () => {
-    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
-      await NodeFSP.rm(`${mainTarget}${suffix}`, { force: true });
-      await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
-    }
-  };
-  const walBackup = databaseBackupFile(backupDir, "-wal");
   const staged = await stagedRestorePath(pending);
   await removeStagedRestore(staged);
 
-  // Windows file locks are mandatory, and this lock is untested there: copy in place as before.
+  // Windows file locks are mandatory: copy in place when unlocked.
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const lock = process.platform === "win32" ? undefined : await lockDatabase(mainTarget);
   if (lock !== "busy") {
-    const copyWal = async () => {
-      if (!(await pathExists(walBackup))) return;
-      await copyDatabaseFile(walBackup, `${mainTarget}-wal`);
-      // Sync the WAL under the lock: once released, a process that writes and closes deletes it.
-      await syncFile(`${mainTarget}-wal`);
-    };
     try {
-      await removeSidecars();
       const replaced = await NodeFSP.stat(mainTarget).catch(() => undefined);
       await assertRoomToRestore(
         mainBackup,
         mainTarget,
         replaced === undefined ? 0 : allocatedBytes(replaced),
       );
-      if (lock === undefined) {
-        // SQLite could not take a lock (not a database, a full disk), and nothing shows another
-        // process: copy in place as before. The rename below needs room for a second copy.
-        await copyDatabaseFile(mainBackup, mainTarget);
-        await copyWal();
-      } else {
-        // The main file goes last: a copy that falls back to this process closes a descriptor
-        // on it, which drops the lock, and macOS `cp -c` replaces the file the lock is on.
-        // Empty the old file first, so the WAL has the space a main-file-first copy frees. Not
-        // on macOS: a connection left on an emptied old file would delete the WAL beside it.
-        // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
-        if (process.platform !== "darwin") await runCp(["/dev/null", mainTarget]);
-        await copyWal();
-        await copyDatabaseFile(mainBackup, mainTarget);
-      }
     } finally {
       lock?.();
     }
+    await copyDatabaseFile(mainBackup, mainTarget);
     await syncFile(mainTarget);
     for (const directory of directories) await syncDirectory(directory);
     return;
@@ -1202,24 +1084,9 @@ async function restoreDatabaseBackup(
     await copyDatabaseFile(mainBackup, staged);
     // Creation applies the umask and a fallback copy takes the backup's mode.
     await NodeFSP.chmod(staged, mode & 0o777);
-    if (await pathExists(walBackup)) {
-      await copyDatabaseFile(walBackup, `${staged}-wal`);
-      await applyStagedWal(staged);
-    }
     await syncFile(staged);
-    // The lock follows the file through the rename: a process that opens the restored database
-    // waits until the leftovers below are gone, so the cleanup cannot remove a WAL it started.
-    const unlockStaged = await lockDatabase(staged);
-    if (typeof unlockStaged !== "function") throw new Error(`Could not lock ${staged}.`);
-    try {
-      // Rename into the symlink target; renaming over the link would replace it. The trial's
-      // database stays in place until here, so no process finds the path empty and creates one.
-      await NodeFSP.rename(staged, mainTarget);
-      // The trial's WAL and journal would replay into the restored database.
-      await removeSidecars();
-    } finally {
-      unlockStaged();
-    }
+    // Rename into the symlink target; renaming over the link would replace it.
+    await NodeFSP.rename(staged, mainTarget);
   } catch (error) {
     // A leftover copy would hold the free space the next start waits for. The retry starts over.
     await removeStagedRestore(staged).catch(() => undefined);
@@ -1749,7 +1616,7 @@ export class Launcher {
     const databasePath =
       this.#state.update?.status === "pending"
         ? this.#state.update.dbPath
-        : NodePath.join(this.#baseDir, "userdata", "statev2.sqlite");
+        : NodePath.join(this.#baseDir, "userdata", "statev2.hpqldb");
     const resolvedDatabasePath = await restoreTarget(databasePath).catch(() => databasePath);
     const readFreeBytes = this.#readStartFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
     const freeBytes = async (directory: string): Promise<number> => {

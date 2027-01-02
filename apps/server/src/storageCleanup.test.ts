@@ -41,6 +41,7 @@ import {
 } from "@t3tools/contracts/settings";
 import type { TerminalSummary } from "@t3tools/contracts/terminal";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as ServerConfig from "./config.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
@@ -808,7 +809,7 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
   const fixture = yield* cleanupFixture(storageCleanup, sqlOverride ?? sql);
   const { repo, worktree, command } = fixture;
   const timestamp = DateTime.formatIso(at(0));
-  yield* sql`INSERT INTO projection_projects ${sql.insert({
+  yield* sql`PUT projection_projects ${sql.insert({
     project_id: "project-1",
     title: "Checkpoint cleanup",
     workspace_root: repo,
@@ -822,7 +823,7 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
     options: { deleted?: boolean; archived?: boolean; source?: string; legacyOnly?: boolean } = {},
   ) {
     const scopeId = CheckpointScopeId.make(`scope:${id}`);
-    yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+    yield* sql`PUT orchestration_v2_projection_threads ${sql.insert({
       thread_id: id,
       project_id: "project-1",
       title: id,
@@ -839,7 +840,7 @@ const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(func
       }),
     })}`;
     if (!options.legacyOnly)
-      yield* sql`INSERT INTO orchestration_v2_projection_checkpoint_scopes ${sql.insert({
+      yield* sql`PUT orchestration_v2_projection_checkpoint_scopes ${sql.insert({
         scope_id: scopeId,
         thread_id: id,
         node_id: `node:${id}`,
@@ -925,7 +926,7 @@ describe("checkpoint ref cleanup", () => {
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([...root, ...intermediate, ...child].sort());
         // A damaged fork row no longer names its source, but its transfer does.
-        yield* sql`INSERT INTO orchestration_v2_projection_context_transfers ${sql.insert({
+        yield* sql`PUT orchestration_v2_projection_context_transfers ${sql.insert({
           context_transfer_id: "transfer:intermediate",
           source_thread_id: "root",
           target_thread_id: "intermediate",
@@ -935,12 +936,14 @@ describe("checkpoint ref cleanup", () => {
           payload_json: "{}",
         })}`;
         yield* sql`UPDATE orchestration_v2_projection_threads
-          SET payload_json = '!' || payload_json WHERE thread_id = 'intermediate'`;
+          WHERE thread_id = 'intermediate'
+          SET payload_json = '!' || payload_json`;
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([...root, ...intermediate, ...child].sort());
         yield* sql`UPDATE orchestration_v2_projection_threads
-          SET payload_json = substr(payload_json, 2) WHERE thread_id = 'intermediate'`;
-        yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = 'deleted' WHERE thread_id = 'child'`;
+          WHERE thread_id = 'intermediate'
+          SET payload_json = substr(payload_json, 2)`;
+        yield* sql`UPDATE orchestration_v2_projection_threads WHERE thread_id = 'child' SET deleted_at = 'deleted'`;
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([]);
       }).pipe(Effect.provide(Sqlite.layerMemory)),
@@ -957,7 +960,7 @@ describe("checkpoint ref cleanup", () => {
         yield* addThread("fork", { source: "deleted-ancestor" });
         yield* addThread("active");
         for (const id of ids) {
-          yield* sql`INSERT INTO orchestration_v2_projection_checkpoints ${sql.insert({
+          yield* sql`PUT orchestration_v2_projection_checkpoints ${sql.insert({
             checkpoint_id: `checkpoint:${id}`,
             thread_id: id,
             scope_id: `scope:${id}`,
@@ -971,9 +974,9 @@ describe("checkpoint ref cleanup", () => {
         yield* service.runNow;
         const remaining = (table: "checkpoints" | "checkpoint_scopes") =>
           sql<{ readonly threadId: string }>`
-            SELECT DISTINCT thread_id AS "threadId"
-            FROM ${sql(`orchestration_v2_projection_${table}`)}
+            GET DISTINCT ${sql(`orchestration_v2_projection_${table}`)} SCAN
             ORDER BY thread_id
+            SELECT thread_id AS threadId
           `.pipe(Effect.map((rows) => rows.map((row) => row.threadId)));
         const kept = ["active", "deleted-ancestor", "fork"];
         expect(yield* remaining("checkpoints")).toEqual(kept);
@@ -996,7 +999,7 @@ describe("checkpoint ref cleanup", () => {
         const ref = yield* checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 0 });
         yield* command(nested, ["update-ref", ref, "HEAD"]);
         yield* addThread("deleted", { deleted: true, legacyOnly: true });
-        yield* sql`INSERT INTO orchestration_v2_projection_checkpoint_scopes ${sql.insert({
+        yield* sql`PUT orchestration_v2_projection_checkpoint_scopes ${sql.insert({
           scope_id: scopeId,
           thread_id: "deleted",
           node_id: "node:nested",
@@ -1007,7 +1010,7 @@ describe("checkpoint ref cleanup", () => {
           payload_json: JSON.stringify({ cwd: nested, repositoryPath: nested }),
         })}`;
         const scopes = sql<{ readonly scopeId: string }>`
-          SELECT scope_id AS "scopeId" FROM orchestration_v2_projection_checkpoint_scopes
+          GET orchestration_v2_projection_checkpoint_scopes SCAN SELECT scope_id AS scopeId
         `.pipe(Effect.map((rows) => rows.map((row) => row.scopeId)));
         // Git now answers from the parent repository, which holds none of the scope's refs.
         yield* command(repo, ["submodule", "deinit", "-f", "nested"]);
@@ -1071,19 +1074,20 @@ describe("checkpoint ref cleanup", () => {
           const statement = statements.find((candidate) => match(candidate.compile()[0]));
           expect(statement).toBeDefined();
           const [text, params] = statement!.compile();
-          return sql
-            .unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${text}`, params)
-            .pipe(Effect.map((rows) => rows.map((row) => row.detail).join("\n")));
+          return Effect.succeed(
+            NodeHpqlClient.getHpqlDatabase(sql)!.explain!(
+              text,
+              params as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+            ),
+          );
         };
-        // A correlated CO-ROUTINE re-runs the recursive CTE once per deleted thread.
         const candidates = yield* planOf((text) => text.includes("retained_checkpoint_threads"));
-        expect(candidates).not.toContain("CO-ROUTINE retained_checkpoint_threads");
-        // A bare SCAN reads every live thread to find the few deleted ones.
-        expect(candidates).not.toMatch(/^SCAN t$/m);
+        expect(candidates).toContain("CTE RECURSIVE retained_checkpoint_threads");
+        expect(candidates).not.toContain("FULL_SCAN");
         const batchDelete = yield* planOf((text) =>
-          text.includes("DELETE FROM orchestration_v2_projection_checkpoint_scopes"),
+          text.includes("DELETE orchestration_v2_projection_checkpoint_scopes"),
         );
-        expect(batchDelete).not.toMatch(/SCAN orchestration_v2_projection_threads/);
+        expect(batchDelete).not.toContain("FULL_SCAN");
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
@@ -1109,17 +1113,18 @@ describe("checkpoint ref cleanup", () => {
         const statement = statements.find((candidate) => {
           const text = candidate.compile()[0];
           return (
-            text.includes('SELECT t.payload_json, p.workspace_root AS "workspaceRoot"') &&
+            text.includes("SELECT t.payload_json, p.workspace_root AS workspaceRoot") &&
             text.includes("t.deleted_at IS NOT NULL")
           );
         });
         expect(statement).toBeDefined();
         const [text, params] = statement!.compile();
-        const plan = yield* sql
-          .unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${text}`, params)
-          .pipe(Effect.map((rows) => rows.map((row) => row.detail)));
-        // A bare SCAN reads and decodes every live thread and worktree-less tombstone.
-        expect(plan).not.toContain("SCAN t");
+        const plan = NodeHpqlClient.getHpqlDatabase(sql)!.explain!(
+          text,
+          params as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+        );
+        expect(plan).toContain("INDEX_SCAN");
+        expect(plan).not.toContain("FULL_SCAN");
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
@@ -1134,15 +1139,17 @@ describe("checkpoint ref cleanup", () => {
           const deleted = yield* addThread("deleted", { deleted: true });
           const active = yield* addThread("active");
           yield* sql`UPDATE ${sql(`orchestration_v2_projection_${table}`)}
-            SET payload_json = '' WHERE thread_id = 'damaged'`;
+            WHERE thread_id = 'damaged'
+            SET payload_json = ''`;
           yield* service.runNow;
           // Whether the damaged thread's own refs go is left open.
           const left = (yield* listRefs()).filter((ref) => !damaged.includes(ref));
           expect(left.filter((ref) => deleted.includes(ref))).toEqual([]);
           expect(left).toEqual(active.toSorted());
           expect(
-            yield* sql`SELECT scope_id FROM orchestration_v2_projection_checkpoint_scopes
-              WHERE thread_id = 'deleted'`,
+            yield* sql`GET orchestration_v2_projection_checkpoint_scopes
+              WHERE thread_id = 'deleted'
+              SELECT scope_id`,
           ).toEqual([]);
         }).pipe(Effect.provide(Sqlite.layerMemory)),
       ),
@@ -2915,8 +2922,7 @@ describe("orphan worktree reports", () => {
           new Proxy(sql, {
             apply(target, thisArg, args) {
               const text = args[0].join("");
-              if (text.includes("SELECT DISTINCT") && text.includes('AS "worktreePath"'))
-                query = text;
+              if (text.includes("GET DISTINCT") && text.includes("AS worktreePath")) query = text;
               return Reflect.apply(target, thisArg, args);
             },
           }),
@@ -2927,11 +2933,18 @@ describe("orphan worktree reports", () => {
           ["malformed", "{not-json"],
         ] as const) {
           yield* sql`
-            INSERT INTO orchestration_v2_projection_threads
-              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-               created_at, updated_at, archived_at, payload_json)
-            VALUES (${id}, 'project-1', ${id}, 'codex', 'full-access', 'default',
-                    ${timestamp}, ${timestamp}, ${timestamp}, ${payload})
+            PUT orchestration_v2_projection_threads {
+              thread_id: ${id},
+              project_id: 'project-1',
+              title: ${id},
+              default_provider: 'codex',
+              runtime_mode: 'full-access',
+              interaction_mode: 'default',
+              created_at: ${timestamp},
+              updated_at: ${timestamp},
+              archived_at: ${timestamp},
+              payload_json: ${payload}
+            }
           `;
         }
         fixture.setThreads([]);
@@ -2946,12 +2959,9 @@ describe("orphan worktree reports", () => {
             .filter((entry) => entry.kind === "worktree" && entry.threadId === null)
             .map((entry) => entry.path),
         ).toEqual([orphan]);
-        const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
-        const details = plan.map((row) => row.detail).join("\n");
-        expect(details).toContain(
-          "USING COVERING INDEX orchestration_v2_projection_threads_worktree_path_idx",
-        );
-        expect(details).not.toContain("TEMP B-TREE");
+        const plan = NodeHpqlClient.getHpqlDatabase(sql)!.explain!(query);
+        expect(plan).toContain("orchestration_v2_projection_threads_worktree_path_idx");
+        expect(plan).not.toContain("FULL_SCAN");
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
@@ -3368,7 +3378,7 @@ describe("storage cleanup reports and local file policies", () => {
         );
         setProjectRoots([repo, wslRoot]);
         const timestamp = DateTime.formatIso(at(0));
-        yield* sql`INSERT INTO projection_projects ${sql.insert({
+        yield* sql`PUT projection_projects ${sql.insert({
           project_id: "project-wsl",
           title: "app",
           workspace_root: wslRoot,
@@ -3377,7 +3387,7 @@ describe("storage cleanup reports and local file policies", () => {
           updated_at: timestamp,
           deleted_at: timestamp,
         })}`;
-        yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+        yield* sql`PUT orchestration_v2_projection_threads ${sql.insert({
           thread_id: "thread-wsl",
           project_id: "project-wsl",
           title: "app",
@@ -3395,7 +3405,7 @@ describe("storage cleanup reports and local file policies", () => {
             }),
           ),
         })}`;
-        yield* sql`INSERT INTO orchestration_v2_projection_provider_sessions ${sql.insert({
+        yield* sql`PUT orchestration_v2_projection_provider_sessions ${sql.insert({
           provider_session_id: "session-wsl",
           provider: "codex",
           status: "error",

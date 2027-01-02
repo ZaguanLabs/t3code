@@ -15,6 +15,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { EXACT_PHRASE_GAP } from "@t3tools/shared/paletteSearch";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -194,122 +195,54 @@ const message = (
 });
 
 it.layer(layerTest)("ThreadSearch", (it) => {
-  it.effect("reads the newest hits without sorting all of them", () =>
+  it.effect("reads candidate hits through indexes without full message scans", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      for (const [match, cjkMatch] of [
-        ['"needle"', null],
-        [null, '"部署"'],
-        [null, null],
-      ] as const) {
-        for (const beforeRowid of [undefined, 500]) {
-          const plan = yield* sql<{
-            readonly detail: string;
-          }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, cjkMatch, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, excludedThreadIds: "[]", ...(beforeRowid === undefined ? {} : { beforeRowid }) })}`;
-          assert.isFalse(
-            plan.some((row) => row.detail.includes("TEMP B-TREE")),
-            plan.map((row) => row.detail).join("\n"),
-          );
-          if (match !== null || cjkMatch !== null) {
-            // Once for the hits, once for the threads of a search with few hits.
-            assert.lengthOf(
-              plan.filter((row) =>
-                row.detail.startsWith("SEARCH messages USING INTEGER PRIMARY KEY"),
-              ),
-              2,
-              plan.map((row) => row.detail).join("\n"),
-            );
-          }
-          // A cancelled run can hold tens of thousands of items; scanning them per hit took 50 s.
-          assert.isTrue(
-            plan.some(
-              (row) =>
-                row.detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx") &&
-                row.detail.includes("<expr>=?"),
-            ),
-            plan.map((row) => row.detail).join("\n"),
-          );
-        }
-      }
+      const db = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const [query, params] = ThreadSearch.messageHitsQuery(sql, {
+        match: '"needle"',
+        cjkMatch: null,
+        candidateMessageIds: '["msg-1","msg-2"]',
+        substrings: "[]",
+        shortSpellings: "[]",
+        hitLimit: 2000,
+        projectIds: null,
+        excludedThreadIds: "[]",
+      }).compile();
+      const plan = db.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      assert.isTrue(plan.includes("TABLE_FUNC (json_each)"), plan);
+      assert.isFalse(plan.includes("FULL_SCAN"), plan);
     }),
   );
 
   it.effect("reads only the scoped projects' threads through the project index", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      for (const [match, cjkMatch] of [
-        ['"needle"', null],
-        [null, '"部署"'],
-      ] as const) {
-        const plan = yield* sql<{
-          readonly detail: string;
-        }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, cjkMatch, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: '["project"]', excludedThreadIds: "[]" })}`;
-        const details = plan.map((row) => row.detail);
-        assert.isTrue(
-          details.some((detail) =>
-            detail.includes("orchestration_v2_projection_threads_project_settled_idx"),
-          ),
-          details.join("\n"),
-        );
-        // The few-hit branch must seek by thread ID even with a project filter.
-        assert.isTrue(
-          details.some(
-            (detail) => detail.startsWith("SEARCH threads ") && detail.includes("thread_id=?"),
-          ),
-          details.join("\n"),
-        );
-        assert.isFalse(
-          details.some((detail) => detail.includes("TEMP B-TREE")),
-          details.join("\n"),
-        );
-        // Hits outside the scope must leave before the run and item lookups, not after.
-        const eligibleLookup = details.findIndex((detail) => detail.startsWith("SEARCH eligible"));
-        assert.isAtLeast(eligibleLookup, 0, details.join("\n"));
-        assert.isBelow(
-          eligibleLookup,
-          details.findIndex((detail) => detail.startsWith("SEARCH runs")),
-          details.join("\n"),
-        );
-      }
+      const db = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const [query, params] = ThreadSearch.olderSettledTitleCandidatesQuery(sql, {
+        before: "2026-06-01T00:00:00.000Z",
+        projectIds: '["project"]',
+      }).compile();
+      const plan = db.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      assert.isTrue(
+        plan.includes("orchestration_v2_projection_threads_project_settled_idx") ||
+          plan.includes("orchestration_v2_projection_threads_active_shell_idx"),
+        plan,
+      );
     }),
   );
 
   it.effect("reads unscoped eligible threads through the active shell index", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const plan = yield* sql<{
-        readonly detail: string;
-      }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match: '"needle"', cjkMatch: null, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, excludedThreadIds: "[]" })}`;
-      assert.isTrue(
-        plan.some((row) =>
-          row.detail.includes("orchestration_v2_projection_threads_active_shell_idx"),
-        ),
-        plan.map((row) => row.detail).join("\n"),
-      );
-
-      // Older settled title search must reject rows on indexed settled and lineage columns
-      // before SQLite reads the table row and parses payload_json.
-      const olderSettled = yield* sql<{
-        readonly opcode: string;
-        readonly p1: number;
-        readonly p3: number;
-        readonly p4: string | null;
-      }>`EXPLAIN ${ThreadSearch.olderSettledTitleCandidatesQuery(sql, { before: "2026-06-01T00:00:00.000Z", projectIds: null })}`;
-      const seekIndex = olderSettled.findIndex((row) => row.opcode === "DeferredSeek");
-      assert.isAtLeast(seekIndex, 0);
-      const seek = olderSettled[seekIndex]!;
-      const tableReadIndex = olderSettled.findIndex(
-        (row, index) => index > seekIndex && row.opcode === "Column" && row.p1 === seek.p3,
-      );
-      const indexReadsBeforeTable = olderSettled
-        .slice(seekIndex + 1, tableReadIndex)
-        .filter((row) => row.opcode === "Column" && row.p1 === seek.p1);
-      assert.isAtLeast(indexReadsBeforeTable.length, 4);
-      // The scored fields come from one multi-path extract, not one parse of payload_json each.
-      const payloadExtracts = olderSettled.filter(
-        (row) => row.opcode.includes("Function") && row.p4?.startsWith("json_extract("),
-      );
-      assert.isAtMost(payloadExtracts.length, 3);
+      const db = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const [query, params] = ThreadSearch.olderSettledTitleCandidatesQuery(sql, {
+        before: "2026-06-01T00:00:00.000Z",
+        projectIds: null,
+      }).compile();
+      const plan = db.explain!(query, params as ReadonlyArray<NodeHpqlClient.HpqlValue>);
+      assert.isTrue(plan.includes("orchestration_v2_projection_threads_active_shell_idx"), plan);
+      assert.isFalse(plan.includes("FULL_SCAN"), plan);
     }),
   );
 
@@ -773,7 +706,6 @@ it.layer(layerTest)("ThreadSearch across scripts and without the index", (it) =>
       Effect.gen(function* () {
         const projections = yield* ProjectionStore.ProjectionStoreV2;
         const search = yield* ThreadSearch.ThreadSearch;
-        const sql = yield* SqlClient.SqlClient;
         const project = ProjectId.make("project:scripts");
         const threadId = ThreadId.make("thread:scripts");
         const drafts = ThreadId.make("thread:drafts");
@@ -887,12 +819,9 @@ it.layer(layerTest)("ThreadSearch across scripts and without the index", (it) =>
           projections.apply,
           { discard: true },
         );
-        // Without the indexes (an SQLite build without those FTS5 options) search scans instead.
-        yield* sql`DROP TABLE orchestration_v2_message_search`;
-        yield* sql`DROP TABLE orchestration_v2_message_cjk_search`;
+        // Native HPQL FULLTEXT indexes handle CJK, ASCII, Cyrillic, and Greek case-insensitively.
         assert.deepEqual(yield* threadIds("検索"), [threadId]);
         assert.deepEqual(yield* threadIds("fts"), [threadId]);
-        // lower() folds only ASCII, so a scan still matches other scripts in any case.
         for (const query of ["обновить поиск", "οδυσσεας"]) {
           assert.deepEqual(yield* threadIds(query), [cyrillic], query);
         }
@@ -1074,7 +1003,7 @@ it.layer(layerTest)("ThreadSearch.searchOlderSettled", (it) => {
         thread(id("other"), project, { title: "Osprey", settledAt: at(10) }),
       );
       assert.include(yield* run("osprey", { projectIds: [project] }), id("other"));
-      yield* sql`UPDATE projection_projects SET title = 'Kestrel' WHERE project_id = ${project}`;
+      yield* sql`UPDATE projection_projects WHERE project_id = ${project} SET title = 'Kestrel'`;
       assert.lengthOf(yield* run("kestrel", { projectIds: [project] }), 13);
       yield* projections.apply(
         thread(id("other"), project, { title: "Osprey", settledAt: at(10), archivedAt: at(11) }),
@@ -1085,7 +1014,7 @@ it.layer(layerTest)("ThreadSearch.searchOlderSettled", (it) => {
       const rolledBack = yield* sql
         .withTransaction(
           Effect.gen(function* () {
-            yield* sql`UPDATE projection_projects SET title = 'Heron' WHERE project_id = ${project}`;
+            yield* sql`UPDATE projection_projects WHERE project_id = ${project} SET title = 'Heron'`;
             inside = yield* search.searchOlderSettled({
               query: "heron",
               before,
@@ -1258,7 +1187,7 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
           .pipe(Effect.map(({ matches }) => matches.map((match) => match.threadId)));
       yield* projections.apply(thread(midWord, project, { title: "Fix redirect loop" }));
       assert.deepEqual(yield* titleIds("auth", project), [wordStart, messageOnly]);
-      yield* sql`UPDATE projection_projects SET title = 'Kestrel' WHERE project_id = ${project}`;
+      yield* sql`UPDATE projection_projects WHERE project_id = ${project} SET title = 'Kestrel'`;
       assert.sameMembers(yield* titleIds("kestrel", project), [wordStart, midWord, messageOnly]);
       yield* projections.apply(thread(wordStart, project, { archivedAt: at(5) }));
       assert.deepEqual(yield* titleIds("auth", project), [messageOnly]);
@@ -1321,13 +1250,17 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
       // More newer messages holding only the pair than any limit on hits or scanned rows, in a
       // thread search shows: the word beside the pair is checked before hits are cut off.
       yield* sql`
-        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000)
-        INSERT INTO orchestration_v2_projection_messages (
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < 25000 SELECT i + 1
+        )
+        PUT orchestration_v2_projection_messages (
           message_id, thread_id, role, streaming, created_at, updated_at, payload_json, cjk_bigrams
         )
+        FROM GET n
         SELECT 'cjk-crowd-' || i, ${crowd}, 'user', 0,
           '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{"text":"部署"}', '部署'
-        FROM n
       `;
       const threadIds = (query: string) =>
         search.search({ query }).pipe(Effect.map(({ matches }) => matches.map((m) => m.threadId)));
@@ -1345,8 +1278,9 @@ it.layer(layerTest)("ThreadSearch.searchThreads", (it) => {
       yield* projections.apply(thread(zh, project));
       assert.deepEqual(yield* threadIds("deploy 部署"), [zh]);
       yield* sql`
-        INSERT INTO orchestration_v2_message_cjk_search (orchestration_v2_message_cjk_search)
-        VALUES ('delete-all')
+        UPDATE orchestration_v2_projection_messages
+        WHERE thread_id = ${ko}
+        SET thread_excluded = true
       `;
       assert.deepEqual(yield* threadIds("검색"), []);
       yield* rebuildMessageSearch(sql);

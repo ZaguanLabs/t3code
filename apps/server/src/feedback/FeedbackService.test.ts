@@ -465,7 +465,7 @@ const withHarness = <A, E>(
       let itemSeq = 0;
       const setTraceItems = (nextItems: ReadonlyArray<OrchestrationV2TurnItem>) =>
         Effect.gen(function* () {
-          yield* sql`DELETE FROM orchestration_v2_projection_turn_items
+          yield* sql`DELETE orchestration_v2_projection_turn_items
             WHERE thread_id = ${threadId} AND type <> 'feedback_request'`;
           for (const turnItem of nextItems) {
             yield* projections.apply({

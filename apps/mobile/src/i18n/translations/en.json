@@ -8144,5 +8144,17 @@
   "57dc123a383c3d0f": [["count"], " working"],
   "2489aef3d8315cca": "Shows its request in the captain's chat",
   "883a983b7d95bde8": "Runs this thread",
-  "62231e7cc643ba4d": "Start an ordinary thread"
+  "62231e7cc643ba4d": "Start an ordinary thread",
+  "5250bf7b21eec1c0": "Switch to HPQL database?",
+  "6c3e5484eba0c7af": "Switch to HPQL",
+  "bcff11c396b1fc61": "HPQL database",
+  "0a95976b2e34f8cd": "hpql",
+  "33566e173fb07b6a": "Store threads and history in HPQL instead of SQLite. Changes take effect on the next server restart. Your SQLite database migrates to HPQL, but there is no HPQL to SQLite migration if you switch back.",
+  "747fc3e2b1736f98": "Enabled. Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration if you switch back.",
+  "314b203ddcc9fd36": "Disabled. This server will switch back to SQLite on the next restart. Changes made in HPQL will not be migrated back to SQLite.",
+  "7613c423fdd5a71d": "Active on this server. Switching back to SQLite does not migrate changes made in HPQL.",
+  "ecc9f2ae1ce90a62": "Your SQLite database will migrate to HPQL on the next server restart. There is no HPQL to SQLite migration, so if you switch back later, changes made in HPQL will not be moved back to SQLite.",
+  "743265b5799331fb": "Switch back to SQLite?",
+  "ea24fe29321dd77a": "This server will switch back to SQLite on the next restart. There is no HPQL to SQLite migration, so changes made in HPQL will not be moved back to SQLite.",
+  "2598d05125c00f06": "Switch to SQLite"
 }

@@ -48,6 +48,17 @@ const SQLITE_RECOVERY_MESSAGES: Readonly<Record<number, string>> = {
   26: "The T3 Code server could not read its database file (SQLITE_NOTADB). Preserve the server data directory and check the configured database path and server logs before restoring a database backup.",
 };
 
+const HPQL_RECOVERY_MESSAGES: Readonly<Record<string, string>> = {
+  CORRUPT:
+    "The T3 Code server database appears damaged (HPQL CORRUPT). Preserve the server data directory and check the server logs before restoring a database backup.",
+  CRYPTO:
+    "The T3 Code server could not decrypt its database (HPQL CRYPTO). Verify the encryption key or passphrase and check the server logs.",
+  RESOURCE_LIMIT:
+    "The T3 Code server database hit a resource limit (HPQL RESOURCE_LIMIT). Wait a moment and retry, or check the server logs.",
+  CONFLICT:
+    "The T3 Code server database encountered a write conflict (HPQL CONFLICT). Wait a moment, then retry.",
+};
+
 function databaseErrorMessage(value: unknown): string | undefined {
   if (!SqlError.isSqlError(value)) return undefined;
 
@@ -55,6 +66,20 @@ function databaseErrorMessage(value: unknown): string | undefined {
   const seen = new Set<unknown>();
   while (Predicate.isObject(cause) && !seen.has(cause)) {
     seen.add(cause);
+    if (typeof cause.code === "string") {
+      if (cause.code === "STORAGE") {
+        const text = typeof cause.message === "string" ? cause.message : "";
+        if (/lock|busy/i.test(text)) {
+          return "The T3 Code server database is busy or locked (HPQL STORAGE). Wait a moment, then retry. If this keeps happening, check for another T3 Code process using the same data directory on the server.";
+        }
+        if (/full|space|no space|enospc/i.test(text)) {
+          return "The T3 Code server could not save this change because its database or disk is full (HPQL STORAGE). Free space on the machine running the server, then retry.";
+        }
+        return "The T3 Code server could not read or write its database (HPQL STORAGE). On the machine running the server, check free disk space and directory permissions, then retry.";
+      }
+      const hpqlMessage = HPQL_RECOVERY_MESSAGES[cause.code];
+      if (hpqlMessage !== undefined) return hpqlMessage;
+    }
     // node:sqlite uses extended result codes; their low byte is the primary code.
     if (typeof cause.errcode === "number" && Number.isInteger(cause.errcode) && cause.errcode > 0) {
       const message = SQLITE_RECOVERY_MESSAGES[cause.errcode & 0xff];

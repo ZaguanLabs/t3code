@@ -15,7 +15,7 @@ import {
   type PeerLinkSummary,
   PeerLinkError,
 } from "@t3tools/contracts/peerLink";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -395,14 +395,14 @@ const make = Effect.gen(function* () {
   }, Effect.catch(failStorage));
 
   const readRows = sql<PeerLinkRow>`
-    SELECT * FROM peer_environment_links ORDER BY label, environment_id
-  `.pipe(NodeSqliteClient.readOnly, Effect.catch(failStorage));
+    GET peer_environment_links SCAN ORDER BY label, environment_id SELECT *
+  `.pipe(NodeHpqlClient.readOnly, Effect.catch(failStorage));
 
   const readRow = (environmentId: EnvironmentId) =>
     sql<PeerLinkRow>`
-      SELECT * FROM peer_environment_links WHERE environment_id = ${environmentId}
+      GET peer_environment_links WHERE environment_id = ${environmentId} SELECT *
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.catch(failStorage),
       Effect.map((rows) => Option.fromNullishOr(rows[0])),
     );
@@ -712,24 +712,29 @@ const make = Effect.gen(function* () {
               : Option.none();
             if (Option.isNone(landed)) {
               yield* sql`
-                INSERT INTO peer_environment_links (
-                  environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
-                  last_reached_at, last_error, fenced
-                ) VALUES (
-                  ${linked.environmentId}, ${secretName}, ${linked.label}, ${urlsJson}, ${linked.access},
-                  ${DateTime.formatIso(linked.linkedAt)}, ${DateTime.formatIso(linked.expiresAt)},
-                  ${DateTime.formatIso(now)}, NULL, 1
-                )
-                ON CONFLICT (environment_id) DO UPDATE SET
-                  secret_name = excluded.secret_name,
-                  fenced = excluded.fenced,
-                  label = excluded.label,
-                  urls_json = excluded.urls_json,
-                  access = excluded.access,
-                  linked_at = excluded.linked_at,
-                  expires_at = excluded.expires_at,
-                  last_reached_at = excluded.last_reached_at,
-                  last_error = NULL
+                PUT peer_environment_links {
+                  environment_id: ${linked.environmentId},
+                  secret_name: ${secretName},
+                  label: ${linked.label},
+                  urls_json: ${urlsJson},
+                  access: ${linked.access},
+                  linked_at: ${DateTime.formatIso(linked.linkedAt)},
+                  expires_at: ${DateTime.formatIso(linked.expiresAt)},
+                  last_reached_at: ${DateTime.formatIso(now)},
+                  last_error: NULL,
+                  fenced: 1
+                }
+                ON CONFLICT (environment_id) UPDATE {
+                  secret_name: VALUES(secret_name),
+                  fenced: VALUES(fenced),
+                  label: VALUES(label),
+                  urls_json: VALUES(urls_json),
+                  access: VALUES(access),
+                  linked_at: VALUES(linked_at),
+                  expires_at: VALUES(expires_at),
+                  last_reached_at: VALUES(last_reached_at),
+                  last_error: NULL
+                }
               `;
             }
             return { previous, landed };
@@ -775,8 +780,9 @@ const make = Effect.gen(function* () {
     label === link.label
       ? Effect.succeed(link)
       : sql`
-          UPDATE peer_environment_links SET label = ${label}
+          UPDATE peer_environment_links
           WHERE environment_id = ${link.environmentId}
+          SET label = ${label}
         `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
 
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
@@ -869,8 +875,9 @@ const make = Effect.gen(function* () {
   const unlink: PeerLinks["Service"]["unlink"] = Effect.fn("PeerLinks.unlink")(
     function* (environmentId) {
       const deleted = yield* sql<{ secret_name: string; urls_json: string }>`
-        DELETE FROM peer_environment_links WHERE environment_id = ${environmentId}
-        RETURNING secret_name, urls_json
+        DELETE peer_environment_links
+        WHERE environment_id = ${environmentId}
+        RETURN secret_name, urls_json
       `.pipe(Effect.catch(failStorage));
       let endedThere = false;
       for (const row of deleted) {
@@ -980,12 +987,13 @@ const make = Effect.gen(function* () {
         outcome.error === null
           ? sql`
               UPDATE peer_environment_links
-              SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
               WHERE environment_id = ${environmentId}
+              SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
             `
           : sql`
-              UPDATE peer_environment_links SET last_error = ${outcome.error}
+              UPDATE peer_environment_links
               WHERE environment_id = ${environmentId}
+              SET last_error = ${outcome.error}
             `,
       ),
       Effect.asVoid,
@@ -994,8 +1002,9 @@ const make = Effect.gen(function* () {
 
   const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (environmentId, expiresAt) =>
     sql`
-      UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
+      UPDATE peer_environment_links
       WHERE environment_id = ${environmentId} AND expires_at < ${DateTime.formatIso(expiresAt)}
+      SET expires_at = ${DateTime.formatIso(expiresAt)}
     `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
 
   return PeerLinks.of({

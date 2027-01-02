@@ -3523,8 +3523,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           // The digest decodes only history rows, so a bad tool or reasoning body cannot drop it.
           const sql = yield* SqlClient.SqlClient;
           yield* sql`
-            UPDATE orchestration_v2_projection_turn_items SET payload_json = '{}'
+            UPDATE orchestration_v2_projection_turn_items
             WHERE turn_item_id = ${itemBase(8, completedRun.id).id}
+            SET payload_json = '{}'
           `.pipe(Effect.orDie);
         }),
       });
@@ -3768,8 +3769,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
             });
             const sql = yield* SqlClient.SqlClient;
             yield* sql`
-              UPDATE orchestration_v2_projection_runs SET payload_json = '{}'
+              UPDATE orchestration_v2_projection_runs
               WHERE run_id = ${RunId.make(`run:${parentId}:2`)}
+              SET payload_json = '{}'
             `.pipe(Effect.orDie);
           }),
         threadId,

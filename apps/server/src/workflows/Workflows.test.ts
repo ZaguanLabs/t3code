@@ -1,7 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -41,17 +41,8 @@ import {
   type WorkflowDefinition,
 } from "./workflow.ts";
 import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
-import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
-import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_WorkflowSkippedRuns.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import WorkflowRunTagsMigration from "../persistence/Migrations/115_WorkflowRunTags.ts";
-import WorkflowMailSenderMigration from "../persistence/Migrations/117_WorkflowMailSender.ts";
-import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.ts";
-import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowRunSubject.ts";
-import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
-import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
-import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
-import WorkflowStepMessageMigration from "../persistence/Migrations/182_WorkflowStepMessage.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as WorkflowRuntime from "./WorkflowRuntime.ts";
 import {
@@ -1110,29 +1101,13 @@ const harness = Effect.fnUntraced(function* (
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-workflows-" });
-  // The server's journal and sync settings; SQLite's defaults sync the disk on every write.
-  const database = Layer.effectDiscard(
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`PRAGMA journal_mode = WAL;`;
-      yield* sql`PRAGMA synchronous = NORMAL;`;
-    }),
-  ).pipe(
-    Layer.provideMerge(NodeSqliteClient.layer({ filename: path.join(directory, "state.sqlite") })),
-  );
-  yield* Effect.provide(
-    Effect.andThen(WorkflowsMigration, WorkflowSkippedRunsMigration).pipe(
-      Effect.andThen(WorkflowRunTagsMigration),
-      Effect.andThen(WorkflowMailSenderMigration),
-      Effect.andThen(WorkflowPoolsMigration),
-      Effect.andThen(WorkflowRunSubjectMigration),
-      Effect.andThen(WorkflowOpenedRunReceiptsMigration),
-      Effect.andThen(WorkflowRunTagIndexMigration),
-      Effect.andThen(WorkflowRunResultPreviewsMigration),
-      Effect.andThen(WorkflowStepMessageMigration),
-    ),
-    database,
-  );
+  const database = NodeHpqlClient.layer({
+    filename: path.join(directory, "state.hpqldb"),
+    dialect: "native",
+    strictIndexes: true,
+    durability: "normal",
+  });
+  yield* Effect.provide(runMigrations(), database);
   const counts = yield* Ref.make<Record<string, number>>({});
   const failures = yield* Ref.make(0);
   const latch: Latch = {
@@ -1259,7 +1234,7 @@ it.effect(
           const journal = Effect.flatMap(
             SqlClient.SqlClient,
             (sql) => sql<{ readonly n: number | bigint }>`
-              SELECT COUNT(*) AS n FROM cluster_messages WHERE entity_id = ${runId}
+              GET cluster_messages SCAN WHERE entity_id = ${runId} SELECT COUNT(*) AS n
             `,
           ).pipe(
             Effect.map((rows) => Number(rows[0]?.n ?? 0)),
@@ -1508,7 +1483,7 @@ it.effect.each(["stays live", "expires", "is delivered concurrently"] as const)(
           );
           if (how === "expires") {
             const sql = yield* Effect.provide(SqlClient.SqlClient, database);
-            assert.lengthOf(yield* sql`SELECT 1 FROM workflow_signals WHERE signal_id = 's9'`, 0);
+            assert.lengthOf(yield* sql`GET workflow_signals WHERE signal_id = 's9' SELECT 1`, 0);
 
             assert.equal(
               yield* workflows.signal(address, { merge: false }, { id: "replacement" }),
@@ -2639,8 +2614,9 @@ it.effect("cancelling a run stops its agent, and a turn a person stopped is not 
       Effect.flatMap(
         SqlClient.SqlClient,
         (sql) => sql`
-          UPDATE cluster_replies SET payload = replace(payload, '"even"', 'null')
-          WHERE request_id IN (SELECT id FROM cluster_messages WHERE entity_id = ${upgradedRunId})
+          UPDATE cluster_replies SCAN
+          WHERE request_id IN (GET cluster_messages SCAN WHERE entity_id = ${upgradedRunId} SELECT id)
+          SET payload = replace(payload, '"even"', 'null')
         `,
       ),
       database,
@@ -2729,11 +2705,11 @@ it.effect.each(["live list", "parent detail"] as const)(
           yield* store.runEnded("new", "completed", null, report);
           yield* sql`
           UPDATE workflow_runs
-          SET status = 'completed', ended_at = started_at, result_json = ${JSON.stringify(report)}
           WHERE run_id = 'older'
+          SET status = 'completed', ended_at = started_at, result_json = ${JSON.stringify(report)}
         `;
           const stored = sql<{ run_id: string; preview_json: string }>`
-          SELECT run_id, preview_json FROM workflow_run_result_previews ORDER BY run_id
+          GET workflow_run_result_previews SCAN ORDER BY run_id SELECT run_id, preview_json
         `;
           assert.deepStrictEqual(yield* stored, [
             { run_id: "new", preview_json: JSON.stringify(preview) },
@@ -3228,17 +3204,26 @@ it.effect("a daily schedule written another way after a restart keeps its next t
       ] as never;
     const swept = Effect.flatMap(Workflows.Workflows, (workflows) => workflows.sweep).pipe(
       Effect.andThen(
-        db((sql) => sql<{ idempotency_key: string }>`SELECT idempotency_key FROM workflow_runs`),
+        db(
+          (sql) => sql<{ idempotency_key: string }>`GET workflow_runs SCAN SELECT idempotency_key`,
+        ),
       ),
       Effect.map((runs) => runs.map((run) => run.idempotency_key)),
     );
     const saved = db(
-      (sql) => sql<{ trigger_id: string; next_at: string }>`SELECT * FROM workflow_triggers`,
+      (sql) => sql<{ trigger_id: string; next_at: string }>`GET workflow_triggers SCAN SELECT *`,
     );
     // Saved by a server from before ids stopped following the spelling.
     assert.deepStrictEqual(yield* boot(swept, standup("09:00")), []);
     const [first] = yield* saved;
-    yield* db((sql) => sql`UPDATE workflow_triggers SET trigger_id = 'standup/daily:9:00:all'`);
+    yield* db((sql) =>
+      sql.withTransaction(
+        Effect.andThen(
+          sql`DELETE workflow_triggers WHERE trigger_id = ${first!.trigger_id}`,
+          sql`PUT workflow_triggers { trigger_id: 'standup/daily:9:00:all', next_at: ${first!.next_at} }`,
+        ),
+      ),
+    );
     // Down until a minute past the time, which is within what a daily schedule catches up on.
     yield* TestClock.setTime(Date.parse(first!.next_at) + 60_000);
     const key = `trigger:standup/daily:9:00:all:${first!.next_at}`;
@@ -3248,7 +3233,9 @@ it.effect("a daily schedule written another way after a restart keeps its next t
     assert.equal(moved!.trigger_id, "standup/daily:9:00:all");
     assert.isAbove(Date.parse(moved!.next_at), Date.parse(first!.next_at));
     // A crash between the start and moving on left the time it had started: not started again.
-    yield* db((sql) => sql`UPDATE workflow_triggers SET next_at = ${first!.next_at}`);
+    yield* db(
+      (sql) => sql`UPDATE workflow_triggers SCAN WHERE true SET next_at = ${first!.next_at}`,
+    );
     assert.deepStrictEqual(yield* boot(swept, standup(" 9:00", { weekdays: [] })), [key]);
     // Down across the next time and back five minutes into the one after: that one still starts.
     const dayAfter = DateTime.formatIso(
@@ -3264,23 +3251,23 @@ it.effect("a daily schedule written another way after a restart keeps its next t
     const early = DateTime.formatIso(
       DateTime.subtract(DateTime.makeUnsafe(upcoming!.next_at), { hours: 1 }),
     );
-    yield* db((sql) => sql`UPDATE workflow_triggers SET next_at = ${early}`);
+    yield* db((sql) => sql`UPDATE workflow_triggers SCAN WHERE true SET next_at = ${early}`);
     yield* TestClock.setTime(Date.parse(early) + 60_000);
     assert.lengthOf(yield* boot(swept, standup("09:00")), 2);
     assert.deepStrictEqual(yield* saved, [upcoming!]);
     // If its run had started before a crash, 09:00 here is that same run, not a second one.
     const earlyKey = `trigger:standup/daily:9:00:all:${early}`;
     yield* db(
-      (sql) => sql`UPDATE workflow_runs SET idempotency_key = ${earlyKey}
-        WHERE idempotency_key = ${key}`,
+      (sql) => sql`UPDATE workflow_runs SCAN WHERE idempotency_key = ${key}
+        SET idempotency_key = ${earlyKey}`,
     );
-    yield* db((sql) => sql`UPDATE workflow_triggers SET next_at = ${early}`);
+    yield* db((sql) => sql`UPDATE workflow_triggers SCAN WHERE true SET next_at = ${early}`);
     assert.lengthOf(yield* boot(swept, standup("09:00")), 2);
     yield* TestClock.setTime(Date.parse(upcoming!.next_at) + 60_000);
     assert.lengthOf(yield* boot(swept, standup("09:00")), 2);
     // Same crash, but the first sweep is at 09:01 here, inside the catch-up window.
     const nextDay = yield* saved;
-    yield* db((sql) => sql`UPDATE workflow_triggers SET next_at = ${early}`);
+    yield* db((sql) => sql`UPDATE workflow_triggers SCAN WHERE true SET next_at = ${early}`);
     assert.lengthOf(yield* boot(swept, standup("09:00")), 2);
     assert.deepStrictEqual(yield* saved, nextDay);
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
@@ -3597,13 +3584,18 @@ it.effect("a list by tag keeps the runs that did something apart from skipped on
         yield* Effect.flatMap(
           SqlClient.SqlClient,
           (sql) => sql`
-            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
-            INSERT INTO workflow_runs (run_id, workflow, version, engine_tag, idempotency_key,
+            WITH RECURSIVE n(i) AS (
+              GET json_each('[null]') SELECT 1
+              UNION ALL
+              GET n WHERE i < 500 SELECT i + 1
+            )
+            PUT workflow_runs (run_id, workflow, version, engine_tag, idempotency_key,
               title, status, pauses, started_at, updated_at, ended_at, held, tags_json)
-            SELECT 'skip-' || i, workflow, version, engine_tag, 'skip-' || i, title, 'skipped',
-              0, '2999-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z',
-              '2999-01-01T00:00:00.000Z', 0, tags_json
-            FROM n, workflow_runs WHERE run_id = ${run.runId}
+            FROM GET n CROSS JOIN workflow_runs AS r
+            WHERE r.run_id = ${run.runId}
+            SELECT 'skip-' || n.i, r.workflow, r.version, r.engine_tag, 'skip-' || n.i, r.title,
+              'skipped', 0, '2999-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z',
+              '2999-01-01T00:00:00.000Z', 0, r.tags_json
           `,
         ).pipe(Effect.provide(database));
         assert.include(
@@ -4281,7 +4273,7 @@ it.effect(
       const places = Effect.flatMap(
         SqlClient.SqlClient,
         (sql) => sql<{ readonly state: string; readonly n: number | bigint }>`
-        SELECT state, COUNT(*) AS n FROM workflow_pool_places GROUP BY state ORDER BY state
+        GET workflow_pool_places SCAN GROUP BY state ORDER BY state SELECT state, COUNT(*) AS n
       `,
       ).pipe(
         Effect.map((rows) => rows.map((row) => `${row.state} ${Number(row.n)}`)),
@@ -4423,7 +4415,7 @@ it.effect("a workflow's concurrency place is held until its cleanup is done", ()
     const states = Effect.flatMap(
       SqlClient.SqlClient,
       (sql) => sql<{ readonly state: string }>`
-        SELECT state FROM workflow_pool_places ORDER BY seq
+        GET workflow_pool_places SCAN ORDER BY seq SELECT state
       `,
     ).pipe(
       Effect.map((rows) => rows.map((row) => row.state)),
@@ -4759,7 +4751,7 @@ it.effect("a run cancelled while its start is in flight never executes a step", 
         const journal = yield* Effect.flatMap(
           SqlClient.SqlClient,
           (sql) => sql<{ readonly n: number | bigint }>`
-            SELECT COUNT(*) AS n FROM cluster_messages WHERE entity_id = ${runId}
+            GET cluster_messages SCAN WHERE entity_id = ${runId} SELECT COUNT(*) AS n
           `,
         ).pipe(Effect.provide(database));
         assert.equal(Number(journal[0]?.n ?? 0), 0, "the cancelled run was handed to the engine");

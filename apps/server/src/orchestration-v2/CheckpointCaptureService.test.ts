@@ -259,14 +259,22 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
         });
         const sql = yield* SqlClient.SqlClient;
         if (ordinal > 1) {
-          yield* sql`WITH RECURSIVE history(ordinal) AS (
-            SELECT 1 UNION ALL SELECT ordinal + 1 FROM history WHERE ordinal < ${ordinal - 1}
-          )
-          INSERT INTO orchestration_v2_projection_checkpoints
-            (checkpoint_id, thread_id, scope_id, node_id, ordinal_within_scope, status,
-              captured_at, payload_json)
-          SELECT 'checkpoint:history:' || ordinal, ${threadId}, ${scopeId}, ${rootNodeId},
-            ordinal, 'ready', ${DateTime.formatIso(now)}, '{}' FROM history`;
+          const [firstHistory, ...restHistory] = Array.from(
+            { length: ordinal - 1 },
+            (_, index) => ({
+              checkpoint_id: `checkpoint:history:${index + 1}`,
+              thread_id: threadId,
+              scope_id: scopeId,
+              node_id: rootNodeId,
+              ordinal_within_scope: index + 1,
+              status: "ready",
+              captured_at: DateTime.formatIso(now),
+              payload_json: "{}",
+            }),
+          );
+          if (firstHistory !== undefined) {
+            yield* sql`PUT orchestration_v2_projection_checkpoints ${sql.insert([firstHistory, ...restHistory])}`;
+          }
         }
         const baselineContext = yield* projectionStore.getCheckpointCaptureContext(
           threadId,
@@ -277,14 +285,40 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
           [...baselineContext.preservedCheckpointOrdinals].toSorted((a, b) => a - b),
           ordinal === 1 ? [0] : [0, ordinal - 1],
         );
-        yield* sql`INSERT OR REPLACE INTO orchestration_v2_projection_turn_items
-          (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-            parent_item_id, ordinal, type, status, updated_at, payload_json)
-          VALUES ('obsolete-history', ${threadId}, ${runId}, ${rootNodeId}, NULL, NULL,
-            NULL, 1, 'assistant_message', 'completed', ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
-        yield* sql`UPDATE orchestration_v2_projection_checkpoints
-          SET payload_json = json_set(payload_json, '$.files', 'obsolete file summary')
-          WHERE checkpoint_id = ${readyBaseline.id}`;
+        yield* sql`
+          PUT orchestration_v2_projection_turn_items {
+            turn_item_id: 'obsolete-history',
+            thread_id: ${threadId},
+            run_id: ${runId},
+            node_id: ${rootNodeId},
+            provider_thread_id: NULL,
+            provider_turn_id: NULL,
+            parent_item_id: NULL,
+            ordinal: 1,
+            type: 'assistant_message',
+            status: 'completed',
+            updated_at: ${DateTime.formatIso(now)},
+            payload_json: '{"obsolete":true}'
+          }
+          ON CONFLICT (turn_item_id) UPDATE {
+            thread_id: VALUES(thread_id),
+            run_id: VALUES(run_id),
+            node_id: VALUES(node_id),
+            provider_thread_id: VALUES(provider_thread_id),
+            provider_turn_id: VALUES(provider_turn_id),
+            parent_item_id: VALUES(parent_item_id),
+            ordinal: VALUES(ordinal),
+            type: VALUES(type),
+            status: VALUES(status),
+            updated_at: VALUES(updated_at),
+            payload_json: VALUES(payload_json)
+          }
+        `;
+        yield* sql`
+          UPDATE orchestration_v2_projection_checkpoints
+          WHERE checkpoint_id = ${readyBaseline.id}
+          SET payload_json = CAST(json_set(payload_json, '$.files', 'obsolete file summary') AS TEXT)
+        `;
         assert.equal(
           (yield* Effect.exit(projectionStore.getThreadProjection(threadId)))._tag,
           "Failure",

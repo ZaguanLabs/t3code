@@ -1,8 +1,5 @@
 import { isReplayGap } from "./RecentEvents.ts";
 import { LIVE_STREAM_MAX_ITEMS } from "./LiveStreamBudget.ts";
-import * as NodeSqlite from "node:sqlite";
-import * as NodeWorkerThreads from "node:worker_threads";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -32,6 +29,7 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -154,7 +152,7 @@ const progressFixture = Effect.gen(function* () {
   });
   const saved = sql<{
     text: string;
-  }>`SELECT json_extract(payload_json,'$.text') AS text FROM orchestration_v2_projection_messages WHERE message_id=${message.id}`.pipe(
+  }>`GET orchestration_v2_projection_messages WHERE message_id = ${message.id} SELECT json_extract(payload_json, '$.text') AS text`.pipe(
     Effect.map((rows) => rows[0]?.text),
   );
   return {
@@ -229,7 +227,7 @@ it.effect("keeps progress live across a rollback and rebuilds active steps until
       snapshot.projection.nodes.find((n) => n.id === node.id)?.rootNodeId,
       attempt.rootNodeId,
     );
-    const storedNodes = sql`SELECT node_id FROM orchestration_v2_projection_nodes WHERE node_id=${node.id}`;
+    const storedNodes = sql`GET orchestration_v2_projection_nodes WHERE node_id = ${node.id} SELECT node_id`;
     assert.isEmpty(yield* storedNodes);
     const [superseded] = yield* sink.write({
       events: [
@@ -247,7 +245,7 @@ it.effect("keeps progress live across a rollback and rebuilds active steps until
     assert.equal(superseded?.sequence, head + 5);
     assert.lengthOf(yield* storedNodes, 1);
     assert.isEmpty(
-      yield* sql`SELECT sequence FROM orchestration_events WHERE sequence BETWEEN ${head + 1} AND ${head + 4}`,
+      yield* sql`GET orchestration_events WHERE sequence >= ${head + 1} AND sequence <= ${head + 4} SELECT sequence`,
     );
   }).pipe(Effect.provide(Layer.fresh(layerTest))),
 );
@@ -259,7 +257,7 @@ it.effect.each(["RAISE(ABORT,'bad progress')", "json_extract('malformed', '$.key
       const { sink, sql, projections, now, threadId, run, item, message, saved } =
         yield* progressFixture;
       yield* sql`CREATE TRIGGER reject_message BEFORE INSERT ON orchestration_v2_projection_messages
-      BEGIN SELECT ${sql.literal(refuse)}; END`;
+      BEGIN GET json_each('[null]') SELECT ${sql.literal(refuse)}; END`;
       const published = yield* Deferred.make<void>();
       const ingest = yield* sink
         .consumeProviderEvents(
@@ -310,7 +308,7 @@ it.effect("a terminal waits for a concurrent save to report a rejected row", () 
   Effect.gen(function* () {
     const { sink, sql, run, attempt, threadId, projections, message, now } = yield* progressFixture;
     yield* sql`CREATE TRIGGER reject_message BEFORE INSERT ON orchestration_v2_projection_messages
-      BEGIN SELECT RAISE(ABORT,'bad progress'); END`;
+      BEGIN GET json_each('[null]') SELECT RAISE(ABORT,'bad progress'); END`;
     yield* sink.write({ events: [messageUpdatedEvent("bad", message)] });
     const committed = yield* Deferred.make<void>();
     const release = yield* Deferred.make<void>();
@@ -464,8 +462,9 @@ it.effect("guards sparse provider rows without ignoring changes or unknown field
       events: [providerThreadUpdatedEvent("cleared", empty)],
     });
     const readPayload = sql<{ readonly payload_json: string }>`
-      SELECT payload_json FROM orchestration_v2_projection_provider_threads
+      GET orchestration_v2_projection_provider_threads
       WHERE provider_thread_id = ${empty.id}
+      SELECT payload_json
     `.pipe(Effect.map((rows) => rows[0]?.payload_json));
     const original = yield* readPayload;
     assert.isDefined(original);
@@ -476,15 +475,17 @@ it.effect("guards sparse provider rows without ignoring changes or unknown field
       "$.nativeMetadata.title",
       "$.pendingBackgroundTasks[0].kind",
     ]) {
-      yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json =
-        json_set(${original}, ${field}, 'new') WHERE provider_thread_id = ${empty.id}`;
+      yield* sql`UPDATE orchestration_v2_projection_provider_threads
+        WHERE provider_thread_id = ${empty.id}
+        SET payload_json = CAST(json_set(${original}, ${field}, 'new') AS TEXT)`;
       const changed = yield* readPayload;
       assert.notEqual(changed, original, field);
       assert.isFalse((yield* clearTasks).committed, field);
       assert.equal(yield* readPayload, changed);
     }
-    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET payload_json =
-      ${original} WHERE provider_thread_id = ${empty.id}`;
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads
+      WHERE provider_thread_id = ${empty.id}
+      SET payload_json = ${original}`;
     assert.isTrue((yield* clearTasks).committed);
   }).pipe(Effect.provide(Layer.fresh(layerTest))),
 );
@@ -942,7 +943,7 @@ describe("EventSinkV2 batching and isolation", () => {
         yield* store.getThreadSnapshot(threadId);
         assert.equal(committed[0]?.event.type, "node.updated");
         const sql = yield* SqlClient.SqlClient;
-        const stored = sql`SELECT node_id FROM orchestration_v2_projection_nodes WHERE node_id = ${nodeId}`;
+        const stored = sql`GET orchestration_v2_projection_nodes WHERE node_id = ${nodeId} SELECT node_id`;
         assert.isEmpty(yield* stored);
         assert.deepEqual(
           yield* sink.withProviderBatch(
@@ -1025,8 +1026,23 @@ describe("EventSinkV2 batching and isolation", () => {
       );
       const { threadId, message, sequence } = yield* Effect.gen(function* () {
         const { sink, message, saved, threadId, sql, projections } = yield* progressFixture;
-        yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
-          SELECT project_id, 'Test', '/project', '[]', '', '' FROM orchestration_v2_projection_threads`;
+        const threadRows = yield* sql<{ readonly project_id: string }>`
+          GET orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId}
+          SELECT project_id
+        `;
+        for (const row of threadRows) {
+          yield* sql`
+            PUT projection_projects {
+              project_id: ${row.project_id},
+              title: 'Test',
+              workspace_root: '/project',
+              scripts_json: '[]',
+              created_at: '',
+              updated_at: ''
+            }
+          `;
+        }
         yield* sink.write({
           events: [messageUpdatedEvent("find", { ...message, text: "find me" })],
         });
@@ -1062,41 +1078,33 @@ describe("EventSinkV2 batching and isolation", () => {
 
   it.effect("does not start a provider batch while another process locks the database", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-provider-batch-" });
-      const filename = path.join(directory, "statev2.sqlite");
-      const layerDatabase = SqlitePersistence.layerFromPath(filename);
-      const layerSink = EventSink.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            EventStore.layer,
-            ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
-          ),
+      const sink = yield* EventSink.EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const db = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const originalBeginTransaction = db.beginTransaction.bind(db);
+      let locked = true;
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(db, "beginTransaction").mockImplementation((options) => {
+            if (locked) {
+              throw Object.assign(new Error("database is locked"), { code: "STORAGE" });
+            }
+            return originalBeginTransaction(options);
+          }),
         ),
-        Layer.provideMerge(layerDatabase),
+        (spy) => Effect.sync(() => spy.mockRestore()),
       );
-      yield* Effect.gen(function* () {
-        const sink = yield* EventSink.EventSinkV2;
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`PRAGMA busy_timeout = 0`;
-        const other = yield* Effect.acquireRelease(
-          Effect.sync(() => new NodeSqlite.DatabaseSync(filename)),
-          (database) => Effect.sync(() => database.close()),
-        );
-        yield* Effect.sync(() => other.exec("BEGIN IMMEDIATE"));
-        let runs = 0;
-        const batch = sink.withProviderBatch(Effect.sync(() => ++runs));
-        const error = yield* Effect.flip(batch);
-        assert.isTrue(
-          SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError",
-        );
-        // Normalization mutates run-local state, so a retry is only safe before it starts.
-        assert.equal(runs, 0);
-        yield* Effect.sync(() => other.exec("ROLLBACK"));
-        assert.equal(yield* batch, 1);
-      }).pipe(Effect.provide(layerSink));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      let runs = 0;
+      const batch = sink.withProviderBatch(Effect.sync(() => ++runs));
+      const error = yield* Effect.flip(batch);
+      assert.isTrue(
+        SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError",
+      );
+      // Normalization mutates run-local state, so a retry is only safe before it starts.
+      assert.equal(runs, 0);
+      locked = false;
+      assert.equal(yield* batch, 1);
+    }).pipe(Effect.scoped, Effect.provide(Layer.fresh(layerTest))),
   );
 
   it.effect(
@@ -1261,7 +1269,7 @@ describe("EventSinkV2 batching and isolation", () => {
       assert.equal(commits, 3);
 
       const receipts =
-        yield* sql`SELECT aggregate_id FROM orchestration_command_receipts WHERE command_type = 'provider-runtime.reconcile' ORDER BY aggregate_id`;
+        yield* sql`GET orchestration_command_receipts SCAN WHERE command_type = 'provider-runtime.reconcile' ORDER BY aggregate_id SELECT aggregate_id`;
       assert.deepEqual(
         receipts.map((row) => row.aggregate_id),
         threads.filter((_, i) => i !== 1 && i !== 32),
@@ -1447,14 +1455,16 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
         ],
       });
       const original = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_events WHERE sequence = ${history[0]!.sequence}
+        GET orchestration_events WHERE sequence = ${history[0]!.sequence} SELECT payload_json
       `;
       yield* Effect.acquireRelease(
-        sql`UPDATE orchestration_events SET payload_json = 'unreadable unrelated payload'
-            WHERE sequence = ${history[0]!.sequence}`,
+        sql`UPDATE orchestration_events
+            WHERE sequence = ${history[0]!.sequence}
+            SET payload_json = 'unreadable unrelated payload'`,
         () =>
-          sql`UPDATE orchestration_events SET payload_json = ${original[0]!.payload_json}
-              WHERE sequence = ${history[0]!.sequence}`.pipe(Effect.orDie),
+          sql`UPDATE orchestration_events
+              WHERE sequence = ${history[0]!.sequence}
+              SET payload_json = ${original[0]!.payload_json}`.pipe(Effect.orDie),
       );
 
       const pull = yield* Stream.toPull(
@@ -1729,8 +1739,9 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
           [],
         );
         const checkpointRows = yield* sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count FROM orchestration_v2_projection_checkpoints
+          GET orchestration_v2_projection_checkpoints
           WHERE thread_id = ${threadId}
+          SELECT COUNT(*) AS count
         `;
         assert.equal(checkpointRows[0]?.count, 0);
       }),
@@ -2303,23 +2314,37 @@ const layerWorkerSink = (layerOutbox = EffectOutbox.layer) =>
     ),
   );
 
-/** Calls `onRequest` with every statement or batch sent to a SQLite worker. */
+/** Calls `onRequest` with every atomic batch executed on the HPQL database. */
 const observeWorkerRequests = (
   onRequest: (request: { readonly batch?: unknown; readonly atomic?: boolean }) => void,
 ) =>
   Effect.acquireRelease(
-    Effect.sync(() => {
-      const post = NodeWorkerThreads.Worker.prototype.postMessage;
-      return vi
-        .spyOn(NodeWorkerThreads.Worker.prototype, "postMessage")
-        .mockImplementation(function (this: NodeWorkerThreads.Worker, ...args) {
-          post.apply(this, args);
-          // The checkpoint worker gets a bare 0 on a timer after a write; it is not a SQLite request.
-          if (typeof args[0] !== "object") return;
-          const request = args[0] as Parameters<typeof onRequest>[0] & { readonly type?: string };
-          if (request.type !== "close" && request.type !== "check") onRequest(request);
+    Effect.promise(() => NodeHpqlClient.loadHpqlEmbeddedModule()).pipe(
+      Effect.map((hpqlMod) => {
+        const hpqlProto = (
+          hpqlMod.Database as unknown as {
+            readonly prototype: {
+              executeManyAsync: (
+                items: ReadonlyArray<NodeHpqlClient.HpqlBatchStatementItem>,
+                options?: NodeHpqlClient.HpqlExecuteManyOptions,
+              ) => Promise<Array<NodeHpqlClient.HpqlExecOutcome>>;
+            };
+          }
+        ).prototype;
+        const original = hpqlProto.executeManyAsync;
+        return vi.spyOn(hpqlProto, "executeManyAsync").mockImplementation(function (
+          this: unknown,
+          items,
+          options,
+        ) {
+          onRequest({
+            batch: items,
+            ...(options?.atomic !== undefined ? { atomic: options.atomic } : {}),
+          });
+          return original.call(this, items, options);
         });
-    }),
+      }),
+    ),
     (spy) => Effect.sync(() => spy.mockRestore()),
   );
 
@@ -2642,7 +2667,7 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
             CREATE TRIGGER fail_batch_outbox BEFORE INSERT ON orchestration_v2_effect_outbox
             WHEN NEW.effect_id = 'effect:batch-commit:fail'
             BEGIN
-              SELECT RAISE(ABORT, 'simulated outbox failure');
+              GET json_each('[null]') SELECT RAISE(ABORT, 'simulated outbox failure');
             END;
           `);
         const failedCmdId = CommandId.make("command:batch-commit:fail");
@@ -2818,8 +2843,9 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
         }),
       );
       const metaRows = yield* sql<{ readonly last_sequence: number }>`
-            SELECT last_sequence FROM orchestration_v2_projection_threads
+            GET orchestration_v2_projection_threads
             WHERE thread_id = ${threadId}
+            SELECT last_sequence
           `;
       assert.equal(metaRows[0]?.last_sequence, lastBatchSeq);
       assert.equal(

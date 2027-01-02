@@ -21,11 +21,11 @@ const decodeTrace = Schema.decodeUnknownEffect(Schema.NullOr(Schema.fromJsonStri
  */
 export const readFeedbackReports = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const [table] = yield* sql<{ readonly count: number }>`
-    SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table' AND name = 'agent_feedback'`.pipe(
+  const tables = yield* sql<{ readonly table_name: string }>`
+    GET _hpql_tables SCAN WHERE table_name = 'agent_feedback' SELECT table_name`.pipe(
     Effect.mapError((cause) => new FeedbackStorageError({ cause })),
   );
-  if ((table?.count ?? 0) === 0) return [];
+  if (tables.length === 0) return [];
   const rows = yield* sql<
     Omit<FeedbackReport, "sent" | "userRequested" | "trace"> & {
       readonly sent: number;
@@ -33,9 +33,11 @@ export const readFeedbackReports = Effect.gen(function* () {
       readonly trace: string | null;
     }
   >`
-    SELECT id, thread_id AS "threadId", created_at AS "createdAt", kind, subject,
-      expected, actual, workaround, user_requested AS "userRequested", trace, source, sent
-    FROM agent_feedback ORDER BY rowid DESC LIMIT ${LIST_LIMIT}`.pipe(
+    GET agent_feedback SCAN
+    ORDER BY created_at DESC, id DESC
+    LIMIT ${LIST_LIMIT}
+    SELECT id, thread_id AS threadId, created_at AS createdAt, kind, subject,
+      expected, actual, workaround, user_requested AS userRequested, trace, source, sent`.pipe(
     Effect.mapError((cause) => new FeedbackStorageError({ cause })),
   );
   return yield* Effect.forEach(rows, (row) =>

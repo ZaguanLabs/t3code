@@ -13441,5 +13441,17 @@
   "d5bca7e6f5971a0d": [["count", "plural", { "=1": "Confié,", "other": [["count"], " confiés,"] }]],
   "7c25781fb54f6d63": [["count", "plural", { "=1": "Retiré,", "other": [["count"], " retirés,"] }]],
   "40bd74cc95beb06e": "Impossible de retirer le fil au capitaine",
-  "5aabe752b834d77e": "Impossible de confier le fil au capitaine"
+  "5aabe752b834d77e": "Impossible de confier le fil au capitaine",
+  "bcff11c396b1fc61": "Base de données HPQL",
+  "5250bf7b21eec1c0": "Passer à la base de données HPQL ?",
+  "6c3e5484eba0c7af": "Passer à HPQL",
+  "5f76edd8b3ece11c": "beta hpql sqlite base de données stockage intégré rust migration",
+  "33566e173fb07b6a": "Stockez les fils et l'historique dans HPQL au lieu de SQLite. Les changements prennent effet au prochain redémarrage du serveur. Votre base SQLite migre vers HPQL, mais il n'existe pas de migration de HPQL vers SQLite en cas de retour arrière.",
+  "747fc3e2b1736f98": "Activé. Votre base de données SQLite migrera vers HPQL au prochain redémarrage du serveur. Il n'existe aucune migration de HPQL vers SQLite en cas de retour arrière.",
+  "314b203ddcc9fd36": "Désactivé. Ce serveur repassera sur SQLite au prochain redémarrage. Les modifications faites dans HPQL ne seront pas migrées vers SQLite.",
+  "7613c423fdd5a71d": "Actif sur ce serveur. Repasser à SQLite ne migre pas les modifications faites dans HPQL.",
+  "ecc9f2ae1ce90a62": "Votre base de données SQLite migrera vers HPQL au prochain redémarrage du serveur. Il n'existe pas de migration de HPQL vers SQLite : si vous revenez en arrière plus tard, les modifications effectuées dans HPQL ne seront pas transférées vers SQLite.",
+  "743265b5799331fb": "Revenir à SQLite ?",
+  "ea24fe29321dd77a": "Ce serveur repassera sur SQLite au prochain redémarrage. Il n'existe pas de migration de HPQL vers SQLite, les modifications effectuées dans HPQL ne seront donc pas transférées vers SQLite.",
+  "2598d05125c00f06": "Passer à SQLite"
 }

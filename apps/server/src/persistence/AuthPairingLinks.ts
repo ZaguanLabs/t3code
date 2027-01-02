@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -189,38 +189,46 @@ function toPersistenceSqlOrDecodeError(
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
+  const selectColumns = sql`
+    SELECT
+      id AS id,
+      credential AS credential,
+      method AS method,
+      scopes AS scopes,
+      subject AS subject,
+      label AS label,
+      proof_key_thumbprint AS proofKeyThumbprint,
+      created_at AS createdAt,
+      expires_at AS expiresAt,
+      consumed_at AS consumedAt,
+      revoked_at AS revokedAt,
+      requires_connect_approval AS requiresConnectApproval,
+      CASE WHEN EXISTS (
+        GET auth_connect_devices
+        WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
+        SELECT 1
+      ) THEN 1 ELSE 0 END AS connectApproved,
+      requested_client_json AS requestedClient
+  `;
+
   const createPairingLinkRow = SqlSchema.void({
     Request: CreateAuthPairingLinkInput,
     execute: (input) =>
       sql`
-        INSERT INTO auth_pairing_links (
-          id,
-          credential,
-          method,
-          scopes,
-          subject,
-          label,
-          proof_key_thumbprint,
-          requires_connect_approval,
-          created_at,
-          expires_at,
-          consumed_at,
-          revoked_at
-        )
-        VALUES (
-          ${input.id},
-          ${input.credential},
-          ${input.method},
-          ${JSON.stringify(input.scopes)},
-          ${input.subject},
-          ${input.label},
-          ${input.proofKeyThumbprint},
-          ${input.requiresConnectApproval ? 1 : 0},
-          ${input.createdAt},
-          ${input.expiresAt},
-          NULL,
-          NULL
-        )
+        PUT auth_pairing_links {
+          id: ${input.id},
+          credential: ${input.credential},
+          method: ${input.method},
+          scopes: ${JSON.stringify(input.scopes)},
+          subject: ${input.subject},
+          label: ${input.label},
+          proof_key_thumbprint: ${input.proofKeyThumbprint},
+          requires_connect_approval: ${input.requiresConnectApproval ? 1 : 0},
+          created_at: ${input.createdAt},
+          expires_at: ${input.expiresAt},
+          consumed_at: NULL,
+          revoked_at: NULL
+        }
       `,
   });
 
@@ -238,7 +246,6 @@ export const make = Effect.gen(function* () {
     }) =>
       sql`
         UPDATE auth_pairing_links
-        SET consumed_at = ${consumedAt}
         WHERE credential = ${credential}
           AND revoked_at IS NULL
           AND consumed_at IS NULL
@@ -253,40 +260,46 @@ export const make = Effect.gen(function* () {
           )
           AND (
             requires_connect_approval = 0
-            OR proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices)
-          )
-          AND (${requestedScopes === undefined ? 1 : 0} OR EXISTS (
-            SELECT 1
-            FROM json_each(${JSON.stringify(requestedScopes ?? [])}) AS requested
-            WHERE requested.value IN (
-              SELECT value FROM json_each(auth_pairing_links.scopes)
+            OR EXISTS (
+              GET auth_connect_devices
+              WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
+              SELECT 1
             )
+          )
+          AND (${requestedScopes === undefined ? 1 : 0} = 1 OR EXISTS (
+            GET json_each(${JSON.stringify(requestedScopes ?? [])}) AS requested
+            WHERE requested.value IN (
+              GET json_each(auth_pairing_links.scopes) SELECT value
+            )
+            SELECT 1
           ))
           AND NOT EXISTS (
-            SELECT 1
-            FROM json_each(${JSON.stringify(requiredScopes ?? [])}) AS required
+            GET json_each(${JSON.stringify(requiredScopes ?? [])}) AS required
             WHERE required.value NOT IN (
-              SELECT value FROM json_each(auth_pairing_links.scopes)
+              GET json_each(auth_pairing_links.scopes) SELECT value
             )
+            SELECT 1
           )
-        RETURNING
-          id AS "id",
-          credential AS "credential",
-          method AS "method",
-          scopes AS "scopes",
-          subject AS "subject",
-          label AS "label",
-          proof_key_thumbprint AS "proofKeyThumbprint",
-          created_at AS "createdAt",
-          expires_at AS "expiresAt",
-          consumed_at AS "consumedAt",
-          revoked_at AS "revokedAt",
-          requires_connect_approval AS "requiresConnectApproval",
-          EXISTS (
-            SELECT 1 FROM auth_connect_devices
+        SET consumed_at = ${consumedAt}
+        RETURN
+          id AS id,
+          credential AS credential,
+          method AS method,
+          scopes AS scopes,
+          subject AS subject,
+          label AS label,
+          proof_key_thumbprint AS proofKeyThumbprint,
+          created_at AS createdAt,
+          expires_at AS expiresAt,
+          consumed_at AS consumedAt,
+          revoked_at AS revokedAt,
+          requires_connect_approval AS requiresConnectApproval,
+          CASE WHEN EXISTS (
+            GET auth_connect_devices
             WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
-          ) AS "connectApproved",
-          requested_client_json AS "requestedClient"
+            SELECT 1
+          ) THEN 1 ELSE 0 END AS connectApproved,
+          requested_client_json AS requestedClient
       `,
   });
 
@@ -295,29 +308,12 @@ export const make = Effect.gen(function* () {
     Result: AuthPairingLinkRawDbRow,
     execute: ({ now }) =>
       sql`
-        SELECT
-          id AS "id",
-          credential AS "credential",
-          method AS "method",
-          scopes AS "scopes",
-          subject AS "subject",
-          label AS "label",
-          proof_key_thumbprint AS "proofKeyThumbprint",
-          created_at AS "createdAt",
-          expires_at AS "expiresAt",
-          consumed_at AS "consumedAt",
-          revoked_at AS "revokedAt",
-          requires_connect_approval AS "requiresConnectApproval",
-          EXISTS (
-            SELECT 1 FROM auth_connect_devices
-            WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
-          ) AS "connectApproved",
-          requested_client_json AS "requestedClient"
-        FROM auth_pairing_links
+        GET auth_pairing_links
         WHERE revoked_at IS NULL
           AND consumed_at IS NULL
           AND expires_at > ${now}
         ORDER BY created_at DESC, id DESC
+        ${selectColumns}
       `,
   });
 
@@ -327,18 +323,22 @@ export const make = Effect.gen(function* () {
     execute: ({ id, revokedAt }) =>
       sql`
         UPDATE auth_pairing_links
-        SET revoked_at = ${revokedAt},
-          -- Revoking a waiting approval request is a denial; see findPendingConnect.
-          connect_denied = requires_connect_approval
         WHERE id = ${id}
           AND revoked_at IS NULL
           AND consumed_at IS NULL
           -- An approved request is answered; denying it now would leave the device trusted.
           AND NOT (
             requires_connect_approval = 1
-            AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices)
+            AND EXISTS (
+              GET auth_connect_devices
+              WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
+              SELECT 1
+            )
           )
-        RETURNING id AS "id"
+        SET revoked_at = ${revokedAt},
+          -- Revoking a waiting approval request is a denial; see findPendingConnect.
+          connect_denied = requires_connect_approval
+        RETURN id AS id
       `,
   });
 
@@ -347,61 +347,23 @@ export const make = Effect.gen(function* () {
     Result: AuthPairingLinkRawDbRow,
     execute: ({ credential }) =>
       sql`
-        SELECT
-          id AS "id",
-          credential AS "credential",
-          method AS "method",
-          scopes AS "scopes",
-          subject AS "subject",
-          label AS "label",
-          proof_key_thumbprint AS "proofKeyThumbprint",
-          created_at AS "createdAt",
-          expires_at AS "expiresAt",
-          consumed_at AS "consumedAt",
-          revoked_at AS "revokedAt",
-          requires_connect_approval AS "requiresConnectApproval",
-          EXISTS (
-            SELECT 1 FROM auth_connect_devices
-            WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
-          ) AS "connectApproved",
-          requested_client_json AS "requestedClient"
-        FROM auth_pairing_links
+        GET auth_pairing_links
         WHERE credential = ${credential}
+        ${selectColumns}
       `,
   });
-
-  const selectRow = sql`
-    SELECT
-      id AS "id",
-      credential AS "credential",
-      method AS "method",
-      scopes AS "scopes",
-      subject AS "subject",
-      label AS "label",
-      proof_key_thumbprint AS "proofKeyThumbprint",
-      created_at AS "createdAt",
-      expires_at AS "expiresAt",
-      consumed_at AS "consumedAt",
-      revoked_at AS "revokedAt",
-      requires_connect_approval AS "requiresConnectApproval",
-      EXISTS (
-        SELECT 1 FROM auth_connect_devices
-        WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
-      ) AS "connectApproved",
-      requested_client_json AS "requestedClient"
-    FROM auth_pairing_links
-  `;
 
   const getActivePairingLinkRowById = SqlSchema.findOneOption({
     Request: GetActiveAuthPairingLinkByIdInput,
     Result: AuthPairingLinkRawDbRow,
     execute: ({ id, now }) =>
       sql`
-        ${selectRow}
+        GET auth_pairing_links
         WHERE id = ${id}
           AND revoked_at IS NULL
           AND consumed_at IS NULL
           AND expires_at > ${now}
+        ${selectColumns}
       `,
   });
 
@@ -410,7 +372,7 @@ export const make = Effect.gen(function* () {
     Result: AuthPairingLinkRawDbRow,
     execute: ({ proofKeyThumbprint, now }) =>
       sql`
-        ${selectRow}
+        GET auth_pairing_links SCAN
         WHERE proof_key_thumbprint = ${proofKeyThumbprint}
           AND requires_connect_approval = 1
           -- A denied request stays the device's answer until it expires, so retries get a
@@ -420,6 +382,7 @@ export const make = Effect.gen(function* () {
           AND expires_at > ${now}
         ORDER BY created_at DESC, id DESC
         LIMIT 1
+        ${selectColumns}
       `,
   });
 
@@ -429,11 +392,11 @@ export const make = Effect.gen(function* () {
     execute: ({ id, client }) =>
       sql`
         UPDATE auth_pairing_links
-        SET requested_client_json = ${client}
         WHERE id = ${id}
           AND requires_connect_approval = 1
           AND requested_client_json IS NULL
-        RETURNING id AS "id"
+        SET requested_client_json = ${client}
+        RETURN id AS id
       `,
   });
 
@@ -452,7 +415,7 @@ export const make = Effect.gen(function* () {
 
   const getActiveById: AuthPairingLinkRepository["Service"]["getActiveById"] = (input) =>
     getActivePairingLinkRowById(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.getActiveById:query",
@@ -465,7 +428,7 @@ export const make = Effect.gen(function* () {
 
   const findPendingConnect: AuthPairingLinkRepository["Service"]["findPendingConnect"] = (input) =>
     findPendingConnectPairingLinkRow(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.findPendingConnect:query",
@@ -495,7 +458,6 @@ export const make = Effect.gen(function* () {
       sql`
         -- Only T3 Connect mints bind a proof key, so bound links are that key's connect credentials.
         UPDATE auth_pairing_links
-        SET revoked_at = ${revokedAt}
         WHERE revoked_at IS NULL
           AND consumed_at IS NULL
           AND (
@@ -506,7 +468,8 @@ export const make = Effect.gen(function* () {
             )
             OR (proof_key_thumbprint IS NULL AND ${includeUnbound ? 1 : 0} = 1)
           )
-        RETURNING id AS "id"
+        SET revoked_at = ${revokedAt}
+        RETURN id AS id
       `,
   });
 
@@ -562,7 +525,7 @@ export const make = Effect.gen(function* () {
 
   const listActive: AuthPairingLinkRepository["Service"]["listActive"] = (input) =>
     listActivePairingLinkRows(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.listActive:query",
@@ -598,7 +561,7 @@ export const make = Effect.gen(function* () {
 
   const getByCredential: AuthPairingLinkRepository["Service"]["getByCredential"] = (input) =>
     getPairingLinkRowByCredential(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.getByCredential:query",

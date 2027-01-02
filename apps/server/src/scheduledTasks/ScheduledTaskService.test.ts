@@ -33,6 +33,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
@@ -110,7 +111,7 @@ const insertRow = (
   },
   now: string,
 ) =>
-  sql`INSERT INTO scheduled_tasks ${sql.insert({
+  sql`PUT scheduled_tasks ${sql.insert({
     task_id: row.id,
     title: "task",
     prompt: row.prompt ?? "Run task",
@@ -139,11 +140,14 @@ it.effect("loads only due tasks and skips corrupt due rows without decoding sett
     const now = "2026-09-09T12:00:00.000Z";
     const secret = "PROMPT-SECRET-DO-NOT-LOG";
     const credential = "CREDENTIAL-SECRET-DO-NOT-LOG";
+    // Native HPQL rejects NULL primary keys at insert time.
+    yield* Effect.flip(
+      insertRow(sql, { id: null, next: now, enabled: 1, status: "never", prompt: secret }, now),
+    );
     for (const row of [
       { id: "due-now", next: now, enabled: 1, status: "never" },
       { id: "", next: now, enabled: 1, status: "never" },
       { id: "   ", next: now, enabled: 1, status: "never" },
-      { id: null, next: now, enabled: 1, status: "never" },
       {
         id: "due-earlier",
         next: "2026-09-09T11:00:00.000Z",
@@ -205,18 +209,18 @@ it.effect("loads only due tasks and skips corrupt due rows without decoding sett
       tasks.map((task) => task.id),
       ["due-earlier", "due-now"],
     );
-    assert.equal(warnings.length, 6);
+    assert.equal(warnings.length, 5);
     const annotations = warnings.map(
       (warning) => (warning as ReadonlyArray<unknown>)[1] as Record<string, unknown>,
     );
     assert.deepEqual(
       annotations.map((annotation) => annotation.taskId),
-      ["due-bad-date", null, "", "   ", "due-corrupt", "due-cred"],
+      ["due-bad-date", "", "   ", "due-corrupt", "due-cred"],
     );
     const causes = annotations.map((annotation) => annotation.cause);
     assert.deepEqual(
       causes.map((cause) => (isScheduledTaskError(cause) ? cause.taskId : undefined)),
-      [undefined, undefined, undefined, undefined, "due-corrupt", "due-cred"],
+      [undefined, undefined, undefined, "due-corrupt", "due-cred"],
     );
     for (const cause of causes) {
       if (cause !== undefined) assert.isTrue(isScheduledTaskError(cause));
@@ -226,7 +230,7 @@ it.effect("loads only due tasks and skips corrupt due rows without decoding sett
     assert.isFalse(rendered.includes(credential));
     const running = yield* sql<{
       last_run_status: string;
-    }>`SELECT last_run_status FROM scheduled_tasks WHERE task_id = 'running'`;
+    }>`GET scheduled_tasks WHERE task_id = 'running' SELECT last_run_status`;
     assert.equal(running[0]?.last_run_status, "running");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -243,10 +247,10 @@ it.effect("recovers a run whose release write failed without launching it again"
     );
     yield* sql`CREATE TRIGGER fail_write BEFORE UPDATE OF last_run_status ON scheduled_tasks
       WHEN OLD.last_run_status = 'running'
-      BEGIN SELECT RAISE(ABORT, 'disk full'); END`;
+      BEGIN GET json_each('[null]') SELECT RAISE(ABORT, 'disk full'); END`;
     const read = sql<{ status: string; next: string | null; count: number }>`
+      GET scheduled_tasks WHERE task_id = 'blocked'
       SELECT last_run_status AS status, next_run_at AS next, run_count AS count
-      FROM scheduled_tasks WHERE task_id = 'blocked'
     `;
     let launches = 0;
     yield* Effect.gen(function* () {
@@ -288,7 +292,6 @@ it.effect(
         { id: "stuck-valid", next: now, status: "running" },
         { id: "stuck-corrupt", next: now, status: "running", scheduleJson: "broken" },
         { id: "stuck-huge", next: now, status: "running", scheduleJson: hugeInterval },
-        { id: null, next: now, status: "running" },
         { id: "due-bad-date", next: "", status: "never" },
         { id: "due-healthy", next: now, status: "never" },
         { id: "due-huge", next: now, status: "never", scheduleJson: hugeInterval },
@@ -299,7 +302,7 @@ it.effect(
         yield* insertRow(sql, { ...row, enabled: 1 }, now);
       }
       yield* sql`CREATE TRIGGER fail_recovery BEFORE UPDATE OF last_run_status ON scheduled_tasks
-        WHEN OLD.task_id = 'stuck-huge' BEGIN SELECT RAISE(ABORT, 'disk full'); END`;
+        WHEN OLD.task_id = 'stuck-huge' BEGIN GET json_each('[null]') SELECT RAISE(ABORT, 'disk full'); END`;
 
       yield* TestClock.setTime(Date.parse(now) + 1_000);
       const dispatched = yield* Ref.make(0);
@@ -328,7 +331,7 @@ it.effect(
             }),
           ).pipe(Effect.provideService(ServerActivation, Deferred.await(activation)));
           const stuck = yield* sql`
-            SELECT task_id FROM scheduled_tasks WHERE last_run_status = 'running'
+            GET scheduled_tasks SCAN WHERE last_run_status = 'running' SELECT task_id
           `;
           assert.deepEqual(stuck, [{ task_id: "stuck-huge" }]);
           yield* sql`DROP TRIGGER fail_recovery`;
@@ -336,7 +339,7 @@ it.effect(
           yield* Deferred.await(lastDispatched);
           const inflight = yield* sql<{
             last_run_status: string;
-          }>`SELECT last_run_status FROM scheduled_tasks WHERE task_id = 'due-third'`;
+          }>`GET scheduled_tasks WHERE task_id = 'due-third' SELECT last_run_status`;
           assert.equal(inflight[0]?.last_run_status, "running");
           yield* Deferred.succeed(releaseLast, undefined);
         }),
@@ -348,19 +351,18 @@ it.effect(
         last_run_error: string | null;
         next_run_at: string | null;
         run_count: number;
-      }>`SELECT task_id, last_run_status, last_run_error, next_run_at, run_count
-       FROM scheduled_tasks ORDER BY task_id`;
+      }>`GET scheduled_tasks SCAN ORDER BY task_id
+       SELECT task_id, last_run_status, last_run_error, next_run_at, run_count`;
       const byId = new Map(rows.map((row) => [row.task_id, row]));
-      assert.equal(rows.length, 10);
+      assert.equal(rows.length, 9);
       assert.isNotNull(byId.get("on-without-next")?.next_run_at);
       assert.equal(byId.get("stuck-valid")?.last_run_status, "failed");
       assert.isNotNull(byId.get("stuck-valid")?.next_run_at);
       assert.equal(byId.get("stuck-corrupt")?.last_run_status, "failed");
-      assert.equal(byId.get(null)?.last_run_status, "failed");
       const stuckHuge = byId.get("stuck-huge");
       assert.equal(stuckHuge?.last_run_status, "failed");
       assert.isNull(stuckHuge?.next_run_at);
-      for (const id of ["stuck-valid", "stuck-corrupt", "stuck-huge", null]) {
+      for (const id of ["stuck-valid", "stuck-corrupt", "stuck-huge"]) {
         const row = byId.get(id);
         assert.equal(row?.last_run_error, "Run was interrupted by a server restart.");
         assert.equal(row?.run_count, 1);
@@ -400,13 +402,19 @@ const restartAfterInterruptedRun = (
       },
       runAt,
     );
-    yield* sql`UPDATE scheduled_tasks SET last_run_at = ${startedAt} WHERE task_id = 'once-interrupted'`;
+    yield* sql`UPDATE scheduled_tasks WHERE task_id = 'once-interrupted' SET last_run_at = ${startedAt}`;
     if (accepted) {
       yield* sql`
-        INSERT INTO orchestration_command_receipts
-          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
-        VALUES (${`scheduled-task:once-interrupted:${Date.parse(startedAt)}:scheduled`}, 'thread',
-          'thread:once', 'thread.launch', ${startedAt}, 1, 'accepted', NULL)
+        PUT orchestration_command_receipts {
+          command_id: ${`scheduled-task:once-interrupted:${Date.parse(startedAt)}:scheduled`},
+          aggregate_kind: 'thread',
+          aggregate_id: 'thread:once',
+          command_type: 'thread.launch',
+          accepted_at: ${startedAt},
+          result_sequence: 1,
+          status: 'accepted',
+          error: NULL
+        }
       `;
     }
 
@@ -433,7 +441,7 @@ const restartAfterInterruptedRun = (
     const [row] = yield* sql<{
       last_run_status: string;
       next_run_at: string | null;
-    }>`SELECT last_run_status, next_run_at FROM scheduled_tasks WHERE task_id = 'once-interrupted'`;
+    }>`GET scheduled_tasks WHERE task_id = 'once-interrupted' SELECT last_run_status, next_run_at`;
     return { launches: yield* Ref.get(launches), row };
   }).pipe(Effect.provide(SqlitePersistence.layerMemory));
 
@@ -565,42 +573,60 @@ it.effect.each([
   "a $trigger $threadMode run (enabled=$enabled) reuses its first thread when the first binding write fails",
   ({ threadMode, trigger, enabled }) =>
     Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const { service, id } = yield* createRecurringTask(threadMode, enabled);
-      // FAIL preserves the trigger's insert, so only the first write is rejected.
-      yield* sql`CREATE TEMP TABLE failed_binding (thread_id TEXT)`;
-      yield* sql`
-        CREATE TEMP TRIGGER fail_first_binding BEFORE UPDATE OF thread_id ON scheduled_tasks
-        WHEN NEW.thread_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM failed_binding)
+      const realSql = yield* SqlClient.SqlClient;
+      let failedThreadId: string | undefined;
+      const interceptSql = new Proxy(realSql, {
+        apply(target, thisArg, argArray) {
+          const stmt = Reflect.apply(target, thisArg, argArray) as Statement.Statement<unknown>;
+          if (failedThreadId === undefined) {
+            const [query, params] = stmt.compile();
+            if (/UPDATE\s+scheduled_tasks\b[\s\S]*SET\s+thread_id\s*=/i.test(query)) {
+              const candidate = params.at(-1);
+              if (typeof candidate === "string") {
+                return stmt.pipe(
+                  Effect.tapError(() => {
+                    failedThreadId = candidate;
+                    return realSql`DROP TRIGGER IF EXISTS fail_first_binding`.pipe(Effect.ignore);
+                  }),
+                );
+              }
+            }
+          }
+          return stmt;
+        },
+      });
+      yield* realSql`
+        CREATE TRIGGER fail_first_binding BEFORE UPDATE OF thread_id ON scheduled_tasks
+        WHEN NEW.thread_id IS NOT NULL
         BEGIN
-          INSERT INTO failed_binding VALUES (NEW.thread_id);
-          SELECT RAISE(FAIL, 'binding write failed');
+          GET json_each('[null]') SELECT RAISE(ABORT, 'binding write failed');
         END
       `;
-
-      const run = (count: number) =>
-        Effect.gen(function* () {
-          if (trigger === "manual") {
-            yield* TestClock.adjust("1 second");
-            return (yield* service.runNow({ id })).task;
-          }
-          yield* TestClock.adjust("1 minute");
-          return yield* service.subscribeList().pipe(
-            Stream.map(({ tasks }) => tasks[0]),
-            Stream.filter((task) => task?.runCount === count),
-            Stream.runHead,
-            Effect.map(Option.getOrThrow),
-          );
-        });
-      const first = yield* run(1);
-      const second = yield* run(2);
-      const [failed] = yield* sql<{ thread_id: string }>`SELECT thread_id FROM failed_binding`;
-      assert.isDefined(failed);
-      assert.equal(first?.lastRunStatus, "succeeded");
-      assert.equal(first?.threadId, failed.thread_id);
-      assert.equal(second?.lastRunStatus, "succeeded");
-      assert.equal(second?.threadId, failed.thread_id);
-    }).pipe(Effect.provide(makeScheduledTaskServiceLayer())),
+      yield* Effect.gen(function* () {
+        const { service, id } = yield* createRecurringTask(threadMode, enabled);
+        const run = (count: number) =>
+          Effect.gen(function* () {
+            if (trigger === "manual") {
+              yield* TestClock.adjust("1 second");
+              return (yield* service.runNow({ id })).task;
+            }
+            yield* TestClock.adjust("1 minute");
+            return yield* service.subscribeList().pipe(
+              Stream.map(({ tasks }) => tasks[0]),
+              Stream.filter((task) => task?.runCount === count),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+          });
+        const first = yield* run(1);
+        const second = yield* run(2);
+        assert.isDefined(failedThreadId);
+        assert.equal(first?.lastRunStatus, "succeeded");
+        assert.equal(first?.threadId, failedThreadId);
+        assert.equal(second?.lastRunStatus, "succeeded");
+        assert.equal(second?.threadId, failedThreadId);
+      }).pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql: interceptSql })));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("completion respects an edit that cleared the first binding during dispatch", () =>
@@ -609,11 +635,12 @@ it.effect("completion respects an edit that cleared the first binding during dis
     const { service, id } = yield* createRecurringTask("continue");
     // Simulate clearing the thread after the binding landed but before completion.
     yield* sql`
-      CREATE TEMP TRIGGER clear_binding AFTER UPDATE OF thread_id ON scheduled_tasks
+      CREATE TRIGGER clear_binding AFTER UPDATE OF thread_id ON scheduled_tasks
       WHEN NEW.thread_id IS NOT NULL AND NEW.updated_at = NEW.last_run_at
       BEGIN
-        UPDATE scheduled_tasks SET thread_id = NULL, updated_at = '2026-09-09T12:00:01.000Z'
-        WHERE task_id = NEW.task_id;
+        UPDATE scheduled_tasks
+        WHERE task_id = NEW.task_id
+        SET thread_id = NULL, updated_at = '2026-09-09T12:00:01.000Z';
       END
     `;
     const { task, threadId } = yield* service.runNow({ id });
@@ -633,7 +660,7 @@ it.effect("a server stop after a continue task's first launch was accepted keeps
       { id: "continue-stopped", next: runAt, enabled: 1, status: "never" },
       runAt,
     );
-    yield* sql`UPDATE scheduled_tasks SET thread_mode = 'continue' WHERE task_id = 'continue-stopped'`;
+    yield* sql`UPDATE scheduled_tasks WHERE task_id = 'continue-stopped' SET thread_mode = 'continue'`;
     yield* TestClock.setTime(Date.parse(runAt));
     const first = ThreadId.make("thread:continue-first");
     const second = ThreadId.make("thread:continue-second");
@@ -651,11 +678,16 @@ it.effect("a server stop after a continue task's first launch was accepted keeps
               n > 1
                 ? Effect.succeed(makeStubLaunchResult(second, input))
                 : sql`
-                    INSERT INTO orchestration_command_receipts
-                      (command_id, aggregate_kind, aggregate_id, command_type, accepted_at,
-                        result_sequence, status, error)
-                    VALUES (${input.commandId}, 'thread', ${first}, 'thread.create', ${runAt},
-                      1, 'accepted', NULL)
+                    PUT orchestration_command_receipts {
+                      command_id: ${input.commandId},
+                      aggregate_kind: 'thread',
+                      aggregate_id: ${first},
+                      command_type: 'thread.create',
+                      accepted_at: ${runAt},
+                      result_sequence: 1,
+                      status: 'accepted',
+                      error: NULL
+                    }
                   `.pipe(
                     Effect.orDie,
                     Effect.andThen(Deferred.succeed(accepted, undefined)),
@@ -692,7 +724,7 @@ it.effect("a server stop after a continue task's first launch was accepted keeps
     );
     const [row] = yield* sql<{
       thread_id: string | null;
-    }>`SELECT thread_id FROM scheduled_tasks WHERE task_id = 'continue-stopped'`;
+    }>`GET scheduled_tasks WHERE task_id = 'continue-stopped' SELECT thread_id`;
     assert.equal(row?.thread_id, first);
     assert.equal(yield* Ref.get(launches), 1);
     assert.deepEqual(yield* Ref.get(sends), [first]);
@@ -744,15 +776,21 @@ const restartAfterInterruptedFixedTimeRun = (options: {
     );
     yield* sql`
       UPDATE scheduled_tasks
-      SET last_run_at = ${startedAtIso}, run_count = ${initialRunCount}
       WHERE task_id = 'fixed-interrupted'
+      SET last_run_at = ${startedAtIso}, run_count = ${initialRunCount}
     `;
     if (options.accepted) {
       yield* sql`
-        INSERT INTO orchestration_command_receipts
-          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
-        VALUES (${`scheduled-task:fixed-interrupted:${DateTime.toEpochMillis(startedAt)}:scheduled`}, 'thread',
-          'thread:fixed', 'thread.launch', ${startedAtIso}, 1, 'accepted', NULL)
+        PUT orchestration_command_receipts {
+          command_id: ${`scheduled-task:fixed-interrupted:${DateTime.toEpochMillis(startedAt)}:scheduled`},
+          aggregate_kind: 'thread',
+          aggregate_id: 'thread:fixed',
+          command_type: 'thread.launch',
+          accepted_at: ${startedAtIso},
+          result_sequence: 1,
+          status: 'accepted',
+          error: NULL
+        }
       `;
     }
 
@@ -784,7 +822,7 @@ const restartAfterInterruptedFixedTimeRun = (options: {
       last_run_status: string;
       next_run_at: string | null;
       run_count: number;
-    }>`SELECT last_run_status, next_run_at, run_count FROM scheduled_tasks WHERE task_id = 'fixed-interrupted'`;
+    }>`GET scheduled_tasks WHERE task_id = 'fixed-interrupted' SELECT last_run_status, next_run_at, run_count`;
     return { launches: yield* Ref.get(launches), row, nextSlotIso };
   }).pipe(Effect.provide(SqlitePersistence.layerMemory));
 
@@ -1142,9 +1180,10 @@ it.effect.each([
       assert.isTrue((yield* service.list()).tasks[0]?.lastRunInProgress);
 
       if (outcome.heldWarning) {
-        yield* sql`UPDATE scheduled_tasks SET last_run_status = 'failed',
-          last_run_error = 'A previous occurrence is held in the thread queue. Resume or remove it to run this task again.'
-          WHERE task_id = ${task.id}`;
+        yield* sql`UPDATE scheduled_tasks
+          WHERE task_id = ${task.id}
+          SET last_run_status = 'failed',
+            last_run_error = 'A previous occurrence is held in the thread queue. Resume or remove it to run this task again.'`;
       }
 
       const finishAt = yield* DateTime.now;

@@ -73,7 +73,7 @@ it.layer(layer)("HomeWidgetService", (it) => {
       const sql = yield* SqlClient.SqlClient;
       const content = { title: "Notes", elements: [{ type: "text", text: "hello" }] } as const;
       const unreadable = yield* widgets.set({ content });
-      yield* sql`UPDATE home_widgets SET elements_json = '[{"type":"from-a-newer-version"}]' WHERE widget_id = ${unreadable.id}`;
+      yield* sql`UPDATE home_widgets WHERE widget_id = ${unreadable.id} SET elements_json = '[{"type":"from-a-newer-version"}]'`;
 
       const created = yield* widgets.set({ content });
       assert.deepStrictEqual(created.elements, content.elements);
@@ -149,7 +149,7 @@ it.layer(layer)("HomeWidgetService", (it) => {
       const widget = yield* widgets.set({
         content: { title: "Future", elements: [{ type: "text", text: "kept" }] },
       });
-      yield* sql`UPDATE home_widgets SET elements_json = '[{"type":"text","text":"kept"},{"type":"from-a-newer-version"}]' WHERE widget_id = ${widget.id}`;
+      yield* sql`UPDATE home_widgets WHERE widget_id = ${widget.id} SET elements_json = '[{"type":"text","text":"kept"},{"type":"from-a-newer-version"}]'`;
 
       const listed = (yield* widgets.list()).widgets.find(({ id }) => id === widget.id);
       assert.deepStrictEqual(listed?.elements, [{ type: "text", text: "kept" }]);
@@ -158,7 +158,7 @@ it.layer(layer)("HomeWidgetService", (it) => {
         .pipe(Effect.flip);
       assert.strictEqual(editError.message, "Could not save the widget's changes.");
 
-      yield* sql`UPDATE home_widgets SET elements_json = '{not-json' WHERE widget_id = ${widget.id}`;
+      yield* sql`UPDATE home_widgets WHERE widget_id = ${widget.id} SET elements_json = '{not-json'`;
       const corruptError = yield* widgets.list().pipe(Effect.flip);
       assert.strictEqual(corruptError.message, "Stored Home Screen widgets are unreadable.");
       yield* widgets.delete(widget.id);

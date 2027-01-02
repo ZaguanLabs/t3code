@@ -1,5 +1,5 @@
-import * as NodeSqlite from "node:sqlite";
 import { assert, it, vi } from "@effect/vitest";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import {
   CheckpointScopeId,
   ContextHandoffId,
@@ -41,7 +41,7 @@ const layerDatabase = Layer.mergeAll(
 );
 
 it.effect(
-  "loads turn startup state from SQLite without decoding obsolete message and tool payloads",
+  "loads turn startup state from HPQL without decoding obsolete message and tool payloads",
   () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -205,15 +205,30 @@ it.effect(
         payload: item,
       });
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`INSERT INTO orchestration_v2_projection_messages
-        (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
-        VALUES ('obsolete-history', ${threadId}, NULL, NULL, 'assistant', 0,
-          ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
-        (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
-          type, status, ordinal, updated_at, payload_json)
-        VALUES ('obsolete-tool', ${threadId}, ${oldRunId}, NULL, NULL, NULL,
-          'tool_call', 'completed', 2, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+      yield* sql`PUT orchestration_v2_projection_messages {
+        message_id: 'obsolete-history',
+        thread_id: ${threadId},
+        run_id: NULL,
+        node_id: NULL,
+        role: 'assistant',
+        streaming: 0,
+        created_at: ${DateTime.formatIso(now)},
+        updated_at: ${DateTime.formatIso(now)},
+        payload_json: '{"obsolete":true}'
+      }`;
+      yield* sql`PUT orchestration_v2_projection_turn_items {
+        turn_item_id: 'obsolete-tool',
+        thread_id: ${threadId},
+        run_id: ${oldRunId},
+        node_id: NULL,
+        provider_thread_id: NULL,
+        provider_turn_id: NULL,
+        type: 'tool_call',
+        status: 'completed',
+        ordinal: 2,
+        updated_at: ${DateTime.formatIso(now)},
+        payload_json: '{"obsolete":true}'
+      }`;
       assert.equal((yield* Effect.exit(store.getThreadProjection(threadId)))._tag, "Failure");
       const selected = yield* store.getThreadRecords(threadId, ["runs", "messages"], {
         runIds: [runId],
@@ -270,7 +285,9 @@ it.effect(
         [],
       );
       assert.deepEqual(yield* store.getThreadAttachmentIds(threadId), []);
-      yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text', ${"x".repeat(512_000)}, 'attachments', json_array(json_object('id', 'attachment:old'))) WHERE message_id = 'obsolete-history'`;
+      yield* sql`UPDATE orchestration_v2_projection_messages
+        WHERE message_id = 'obsolete-history'
+        SET payload_json = CAST(json_object('text', ${"x".repeat(512_000)}, 'attachments', json_array(json_object('id', 'attachment:old'))) AS TEXT)`;
       assert.deepEqual(yield* store.getThreadAttachmentIds(threadId), ["attachment:old"]);
       const page = yield* store.getTimelinePage(threadId, { view: "activity", limit: 1 });
       assert.deepEqual(
@@ -329,10 +346,12 @@ it.effect(
       yield* store.sumTurnStartHistory(threadId, () => ++visited, 1);
       assert.equal(visited, 1);
       assert.isFalse(yield* store.hasUnpairedRunInterruptRequest(threadId, item.id, resultId));
-      const original = yield* sql<{ payload_json: string }>`SELECT payload_json
-        FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${item.id}`;
+      const original = yield* sql<{
+        payload_json: string;
+      }>`GET orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${item.id} SELECT payload_json`;
       yield* sql`UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = 'invalid JSON' WHERE turn_item_id = ${item.id}`;
+        WHERE turn_item_id = ${item.id} SET payload_json = 'invalid JSON'`;
       assert.isTrue(
         yield* store.hasUnpairedRunInterruptRequest(
           threadId,
@@ -341,7 +360,7 @@ it.effect(
         ),
       );
       yield* sql`UPDATE orchestration_v2_projection_turn_items
-        SET payload_json = ${original[0]!.payload_json} WHERE turn_item_id = ${item.id}`;
+        WHERE turn_item_id = ${item.id} SET payload_json = ${original[0]!.payload_json}`;
       yield* store.apply({
         id: EventId.make("cancel-interrupt-result"),
         type: "turn-item.updated",
@@ -689,21 +708,49 @@ it.effect(
         htmlRender: { attachmentId: pageId, title: "Page", height: 400 },
       });
 
-      const all = NodeSqlite.StatementSync.prototype.all;
+      const sql = yield* SqlClient.SqlClient;
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+      const sampleStmt = hpqlDb.prepare("GET json_each('[null]') SELECT 1");
+      const stmtProto = Object.getPrototypeOf(sampleStmt) as NodeHpqlClient.HpqlPreparedStatement;
+      const sampleTx = hpqlDb.beginTransaction();
+      const txProto = Object.getPrototypeOf(sampleTx) as NodeHpqlClient.HpqlTransaction;
+      sampleTx.rollback();
       let largestRead = 0;
-      const spy = vi.spyOn(NodeSqlite.StatementSync.prototype, "all").mockImplementation(function (
-        this: NodeSqlite.StatementSync,
-        ...params
-      ) {
-        const rows = Reflect.apply(all, this, params);
+      const recordRows = (rows: unknown) => {
         largestRead = Math.max(largestRead, JSON.stringify(rows).length);
+      };
+      const origStmtQuery = stmtProto.query;
+      const origTxQueryPrepared = txProto.queryPrepared;
+      const stmtSpy = vi.spyOn(stmtProto, "query").mockImplementation(function (
+        this: NodeHpqlClient.HpqlPreparedStatement,
+        ...args
+      ) {
+        const rows = Reflect.apply(origStmtQuery, this, args);
+        recordRows(rows);
         return rows;
       });
-      const attachmentIds = yield* store
-        .getThreadAttachmentIds(threadId)
-        .pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
+      const txSpy =
+        origTxQueryPrepared === undefined
+          ? undefined
+          : vi.spyOn(txProto, "queryPrepared").mockImplementation(function (
+              this: NodeHpqlClient.HpqlTransaction,
+              ...args
+            ) {
+              const rows = Reflect.apply(origTxQueryPrepared, this, args);
+              recordRows(rows);
+              return rows;
+            });
+      const attachmentIds = yield* store.getThreadAttachmentIds(threadId).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            stmtSpy.mockRestore();
+            txSpy?.mockRestore();
+          }),
+        ),
+      );
 
       assert.deepEqual(attachmentIds, [pageId]);
+      assert.isAbove(largestRead, 0);
       // The outputs total 24 MB. A page of them may be in memory, never all of them.
       assert.isBelow(largestRead, 10_000_000);
     }).pipe(Effect.provide(layerDatabase)),

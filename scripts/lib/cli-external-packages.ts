@@ -9,6 +9,7 @@ const CLI_RUNTIME_EXTERNAL_PREFIXES = [
   "ffi-rs",
   "@yuuang/",
   "@ff-labs/",
+  "@hpql/embedded",
   "transcribe-cpp",
   "@transcribe-cpp/",
   "koffi",

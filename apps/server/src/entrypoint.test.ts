@@ -3,10 +3,10 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { describe, expect, it, onTestFinished } from "vite-plus/test";
 
 import { renderBootServiceUnit } from "./cloud/bootService.ts";
@@ -67,7 +67,7 @@ describe("t3 CLI", () => {
   });
 
   // regression: #62813
-  it.skipIf(!isLinux)("doctor restarts the service when its terminal hangs up", () => {
+  it.skipIf(!isLinux)("doctor restarts the service when its terminal hangs up", async () => {
     const dir = makeTempDir();
     const baseDir = NodePath.join(dir, "t3-home");
     const stateDir = NodePath.join(baseDir, "userdata");
@@ -77,8 +77,16 @@ describe("t3 CLI", () => {
     for (const path of [stateDir, binDir, NodePath.dirname(unitPath)]) {
       NodeFS.mkdirSync(path, { recursive: true });
     }
-    const database = new NodeSqlite.DatabaseSync(NodePath.join(stateDir, "statev2.sqlite"));
-    database.exec("CREATE TABLE fixture (id INTEGER)");
+    const hpql = await NodeHpqlClient.loadHpqlEmbeddedModule();
+    const database = hpql.Database.open(NodePath.join(stateDir, "statev2.hpqldb"), {
+      encryption: { mode: "none" },
+      strictIndexes: true,
+    });
+    database.executeBatch("TABLE fixture { id i64 PRIMARY KEY };");
+    database.execute("PUT fixture { id: 1 };");
+    database.checkpoint();
+    database.execute("PUT fixture { id: 2 };");
+    database.checkpoint();
     database.close();
     NodeFS.writeFileSync(
       unitPath,
@@ -102,7 +110,16 @@ describe("t3 CLI", () => {
     const result = NodeChildProcess.spawnSync(
       process.execPath,
       [binPath, "doctor", "--fix", "--base-dir", baseDir],
-      { encoding: "utf8", env: { HOME: dir, PATH: `${binDir}:/usr/bin:/bin` } },
+      {
+        encoding: "utf8",
+        env: {
+          HOME: dir,
+          PATH: `${binDir}:/usr/bin:/bin`,
+          ...(process.env.HPQL_EMBEDDED_MODULE
+            ? { HPQL_EMBEDDED_MODULE: process.env.HPQL_EMBEDDED_MODULE }
+            : {}),
+        },
+      },
     );
 
     const steps = NodeFS.readFileSync(calls, "utf8").trim().split("\n");

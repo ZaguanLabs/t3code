@@ -20,7 +20,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { StoredProjectIcon } from "@t3tools/contracts/project";
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import * as SqlSchema from "effect/sql/SqlSchema";
@@ -365,24 +365,50 @@ const makeEventStore = Effect.gen(function* () {
   // Recorded before this run appends: a cursor from the previous run is good up to here, and one
   // from a run this database never recorded belongs to a history a restore dropped.
   const runs = yield* Effect.gen(function* () {
-    yield* sql`
-      INSERT INTO orchestration_v2_projection_metadata (
-        projection_name, schema_version, last_sequence, updated_at
-      )
-      SELECT ${EVENT_LOG_RUN_PREFIX} || lower(hex(randomblob(8))), 1,
-        MAX(COALESCE((SELECT MAX(sequence) FROM orchestration_events), 0),
-            COALESCE((SELECT MAX(last_sequence) FROM orchestration_v2_projection_threads), 0),
-            COALESCE((SELECT MAX(last_sequence) FROM orchestration_v2_projection_metadata
-              WHERE projection_name LIKE ${`${EVENT_LOG_RUN_PREFIX}%`}), 0)),
-        ${DateTime.formatIso(yield* DateTime.now)}
+    const existing = yield* sql<{
+      readonly id: string;
+      readonly startedAfter: number;
+      readonly runOrder: number;
+    }>`
+      GET orchestration_v2_projection_metadata
+      WHERE projection_name STARTS WITH ${EVENT_LOG_RUN_PREFIX}
+      ORDER BY schema_version ASC, updated_at ASC, projection_name ASC
+      SELECT
+        substr(projection_name, ${EVENT_LOG_RUN_PREFIX.length + 1}) AS id,
+        last_sequence AS startedAfter,
+        schema_version AS runOrder
     `;
-    return yield* sql<{ readonly id: string; readonly startedAfter: number }>`
-      SELECT substr(projection_name, ${EVENT_LOG_RUN_PREFIX.length + 1}) AS id,
-        last_sequence AS "startedAfter"
-      FROM orchestration_v2_projection_metadata
-      WHERE projection_name LIKE ${`${EVENT_LOG_RUN_PREFIX}%`}
-      ORDER BY rowid
+    const nextOrder = (existing.at(-1)?.runOrder ?? 0) + 1;
+    const [eventsHeadRow] = yield* sql<{ readonly seq: number | null }>`
+      GET orchestration_events
+      WHERE sequence > 0
+      ORDER BY sequence DESC
+      LIMIT 1
+      SELECT sequence AS seq
     `;
+    const [threadsHeadRow] = yield* sql<{ readonly seq: number | null }>`
+      GET orchestration_v2_projection_threads
+      ORDER BY last_sequence DESC
+      LIMIT 1
+      SELECT last_sequence AS seq
+    `;
+    const startedAfter = Math.max(
+      eventsHeadRow?.seq ?? 0,
+      threadsHeadRow?.seq ?? 0,
+      existing.reduce((max, row) => Math.max(max, row.startedAfter), 0),
+    );
+    const [inserted] = yield* sql<{ readonly id: string; readonly startedAfter: number }>`
+      PUT orchestration_v2_projection_metadata {
+        projection_name: ${EVENT_LOG_RUN_PREFIX} || lower(hex(randomblob(8))),
+        schema_version: ${nextOrder},
+        last_sequence: ${startedAfter},
+        updated_at: ${DateTime.formatIso(yield* DateTime.now)}
+      }
+      RETURN
+        substr(projection_name, ${EVENT_LOG_RUN_PREFIX.length + 1}) AS id,
+        last_sequence AS startedAfter
+    `;
+    return [...existing, inserted!];
   }).pipe(sql.withTransaction, Effect.orDie);
   const recent = new RecentEvents(runs.at(-1)!.startedAfter);
   const eventLogId = runs.at(-1)!.id;
@@ -391,20 +417,20 @@ const makeEventStore = Effect.gen(function* () {
   );
   if (runs.length > RETAINED_EVENT_LOG_RUNS) {
     yield* sql`
-      DELETE FROM orchestration_v2_projection_metadata
+      DELETE orchestration_v2_projection_metadata
       WHERE projection_name = ${EVENT_LOG_RUN_PREFIX + runs[0]!.id}
     `.pipe(Effect.orDie);
   }
   const promptHints = new Map<string, number>();
   const hasPromptReference = sql`orchestration_events.event_type IN ('subagent.updated', 'turn-item.updated')
       AND json_type(orchestration_events.payload_json, '$.promptSequence') = 'integer'`;
-  const payloadWithPrompt = sql`json_set(
+  const payloadWithPrompt = sql`CAST(json_set(
       json_remove(orchestration_events.payload_json, '$.promptSequence'),
       '$.prompt',
-      (SELECT json_extract(anchor.payload_json, '$.prompt')
-       FROM orchestration_events AS anchor
-       WHERE anchor.sequence = json_extract(orchestration_events.payload_json, '$.promptSequence'))
-    )`;
+      (GET orchestration_events AS anchor
+       WHERE anchor.sequence = json_extract(orchestration_events.payload_json, '$.promptSequence')
+       SELECT json_extract(anchor.payload_json, '$.prompt'))
+    ) AS TEXT)`;
   const restoredPayloadJson = sql`CASE
     WHEN ${hasPromptReference} THEN ${payloadWithPrompt}
     ELSE orchestration_events.payload_json
@@ -421,60 +447,44 @@ const makeEventStore = Effect.gen(function* () {
     Result: ProjectEventPersistedRowSchema,
     execute: (request) =>
       sql`
-        INSERT INTO orchestration_events (
-        sequence,
-          event_id,
-          aggregate_kind,
-          stream_id,
-          stream_version,
-          event_type,
-          occurred_at,
-          command_id,
-          causation_event_id,
-          correlation_id,
-          actor_kind,
-          payload_json,
-          metadata_json,
-          application_event_version
-        )
-        VALUES (
-          ${request.sequence},
-          ${request.eventId},
-          'project',
-          ${request.streamId},
-          COALESCE(
+        PUT orchestration_events {
+          sequence: ${request.sequence},
+          event_id: ${request.eventId},
+          aggregate_kind: 'project',
+          stream_id: ${request.streamId},
+          stream_version: COALESCE(
             (
-              SELECT stream_version + 1
-              FROM orchestration_events
+              GET orchestration_events
               WHERE aggregate_kind = 'project'
                 AND stream_id = ${request.streamId}
               ORDER BY stream_version DESC
               LIMIT 1
+              SELECT stream_version + 1
             ),
             0
           ),
-          ${request.type},
-          ${request.occurredAt},
-          ${request.commandId},
-          ${request.causationEventId},
-          ${request.correlationId},
-          ${request.actorKind},
-          ${request.payloadJson},
-          ${request.metadataJson},
-          2
-        )
-        RETURNING
+          event_type: ${request.type},
+          occurred_at: ${request.occurredAt},
+          command_id: ${request.commandId},
+          causation_event_id: ${request.causationEventId},
+          correlation_id: ${request.correlationId},
+          actor_kind: ${request.actorKind},
+          payload_json: ${request.payloadJson},
+          metadata_json: ${request.metadataJson},
+          application_event_version: 2
+        }
+        RETURN
           sequence,
-          event_id AS "eventId",
-          event_type AS "type",
-          aggregate_kind AS "aggregateKind",
-          stream_id AS "aggregateId",
-          occurred_at AS "occurredAt",
-          command_id AS "commandId",
-          causation_event_id AS "causationEventId",
-          correlation_id AS "correlationId",
-          payload_json AS "payload",
-          metadata_json AS "metadata"
+          event_id AS eventId,
+          event_type AS type,
+          aggregate_kind AS aggregateKind,
+          stream_id AS aggregateId,
+          occurred_at AS occurredAt,
+          command_id AS commandId,
+          causation_event_id AS causationEventId,
+          correlation_id AS correlationId,
+          payload_json AS payload,
+          metadata_json AS metadata
       `,
   });
 
@@ -517,6 +527,26 @@ const makeEventStore = Effect.gen(function* () {
     readonly limit: number;
   }) =>
     sql<ApplicationEventRow>`
+      GET orchestration_events
+      WHERE sequence > ${input.afterSequence}
+        AND sequence <= ${input.throughSequence ?? Number.MAX_SAFE_INTEGER}
+        AND (
+          ${
+            input.onlyAgentEvents === true
+              ? sql`application_event_version = 2 AND aggregate_kind = 'thread'`
+              : sql`aggregate_kind = 'project'
+                    OR (application_event_version = 2 AND aggregate_kind = 'thread')`
+          }
+        )
+        AND ${sql.and([
+          ...(input.threadId === undefined ? [] : [sql`stream_id = ${input.threadId}`]),
+          ...(input.commandId === undefined
+            ? []
+            : [sql`command_id IS NOT NULL AND command_id = ${input.commandId}`]),
+          ...(input.eventType === undefined ? [] : [sql`event_type = ${input.eventType}`]),
+        ])}
+      ORDER BY sequence ASC
+      LIMIT ${input.limit}
       SELECT
         sequence,
         event_id,
@@ -530,35 +560,7 @@ const makeEventStore = Effect.gen(function* () {
         application_event_version,
         causation_event_id,
         correlation_id
-      FROM orchestration_events
-      ${
-        // Otherwise the sequence index wins, and command and thread lookups scan every V2 event.
-        input.commandId !== undefined
-          ? sql`INDEXED BY idx_orch_events_command_id`
-          : input.onlyAgentEvents === true
-            ? input.threadId === undefined
-              ? sql``
-              : sql`INDEXED BY idx_orchestration_events_agent_stream_sequence`
-            : sql`INDEXED BY idx_orchestration_events_application_high_water`
-      }
-      WHERE sequence > ${input.afterSequence}
-        AND sequence <= ${input.throughSequence ?? Number.MAX_SAFE_INTEGER}
-        AND (
-          ${
-            input.onlyAgentEvents === true
-              ? sql`application_event_version = 2 AND aggregate_kind = 'thread'`
-              : sql`aggregate_kind = 'project'
-                    OR (application_event_version = 2 AND aggregate_kind = 'thread')`
-          }
-        )
-        AND ${sql.and([
-          ...(input.threadId === undefined ? [] : [sql`stream_id = ${input.threadId}`]),
-          ...(input.commandId === undefined ? [] : [sql`command_id = ${input.commandId}`]),
-          ...(input.eventType === undefined ? [] : [sql`event_type = ${input.eventType}`]),
-        ])}
-      ORDER BY sequence ASC
-      LIMIT ${input.limit}
-    `.pipe(NodeSqliteClient.readOnly);
+    `.pipe(NodeHpqlClient.readOnly);
 
   // Encoding and inserts share the enclosing append span. A repeated prompt needs its
   // preceding insert's sequence before it can refer to that anchor.
@@ -587,62 +589,52 @@ const makeEventStore = Effect.gen(function* () {
     const storedPayload =
       hint !== undefined && subagent !== undefined
         ? sql`CASE WHEN EXISTS (
-                  SELECT 1 FROM orchestration_events
+                  GET orchestration_events
                   WHERE sequence = ${hint}
                     AND aggregate_kind = 'thread'
                     AND stream_id = ${event.threadId}
                     AND json_type(payload_json, '$.promptSequence') IS NULL
                     AND json_extract(payload_json, '$.prompt') = ${subagent.prompt}
-                ) THEN json_set(${payloadJson}, '$.prompt', '', '$.promptSequence', CAST(${hint} AS INTEGER))
+                  SELECT 1
+                ) THEN CAST(json_set(${payloadJson}, '$.prompt', '', '$.promptSequence', CAST(${hint} AS INTEGER)) AS TEXT)
                 ELSE ${payloadJson} END`
         : sql`${payloadJson}`;
+    const metadataJson = yield* encodeJson(metadataForV2Event(event));
+    const actorKind = event.rawEventId === undefined ? "server" : "provider";
+    const nextStreamVersion = sql`COALESCE(
+      (
+        GET orchestration_events
+        WHERE aggregate_kind = 'thread' AND stream_id = ${event.threadId}
+        SELECT MAX(stream_version) + 1
+      ),
+      0
+    )`;
+    const returnClause = sql`RETURN sequence${
+      hint === undefined
+        ? sql``
+        : sql`, CASE WHEN json_type(payload_json, '$.promptSequence') IS NULL THEN 1 ELSE 0 END AS stores_full_prompt`
+    }`;
     const statement = sql<{
       readonly sequence: number;
       readonly stores_full_prompt?: number;
     }>`
-      INSERT INTO orchestration_events (
-        sequence,
-        event_id,
-        aggregate_kind,
-        stream_id,
-        stream_version,
-        event_type,
-        occurred_at,
-        command_id,
-        causation_event_id,
-        correlation_id,
-        actor_kind,
-        payload_json,
-        metadata_json,
-        application_event_version
-      )
-      SELECT
-        ${sequence ?? null},
-        ${event.id},
-        'thread',
-        ${event.threadId},
-        COALESCE(
-          (
-            SELECT MAX(stream_version) + 1
-            FROM orchestration_events
-            WHERE aggregate_kind = 'thread' AND stream_id = ${event.threadId}
-          ),
-          0
-        ),
-        ${event.type},
-        ${encoded.occurredAt},
-        ${commandId ?? null},
-        NULL,
-        ${commandId ?? null},
-        ${event.rawEventId === undefined ? "server" : "provider"},
-        ${storedPayload},
-        ${yield* encodeJson(metadataForV2Event(event))},
-        2
-      RETURNING sequence${
-        hint === undefined
-          ? sql``
-          : sql`, json_type(payload_json, '$.promptSequence') IS NULL AS stores_full_prompt`
+      PUT orchestration_events {
+        ${sequence === undefined ? sql`` : sql`sequence: ${sequence},`}
+        event_id: ${event.id},
+        aggregate_kind: 'thread',
+        stream_id: ${event.threadId},
+        stream_version: ${nextStreamVersion},
+        event_type: ${event.type},
+        occurred_at: ${encoded.occurredAt},
+        command_id: ${commandId ?? null},
+        causation_event_id: NULL,
+        correlation_id: ${commandId ?? null},
+        actor_kind: ${actorKind},
+        payload_json: ${storedPayload},
+        metadata_json: ${metadataJson},
+        application_event_version: 2
       }
+      ${returnClause}
     `;
     return { statement, promptKey, hint, event, payloadJson };
   });
@@ -805,13 +797,8 @@ const makeEventStore = Effect.gen(function* () {
       readonly rawPayloadBytes: number;
       readonly hasCreateEvent: number;
     }>`
-      SELECT
-        COUNT(*) AS "eventCount",
-        COALESCE(SUM(payload_bytes), 0) AS "rawPayloadBytes",
-        COALESCE(MAX(event_type = 'thread.created'), 0) AS "hasCreateEvent"
-      FROM (
-        SELECT ${restoredPayloadBytes} AS payload_bytes, event_type
-        FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+      GET (
+        GET orchestration_events
         WHERE aggregate_kind = 'thread'
           AND stream_id = ${input.threadId}
           AND application_event_version = 2
@@ -819,9 +806,14 @@ const makeEventStore = Effect.gen(function* () {
           AND sequence <= ${input.throughSequence}
         ORDER BY sequence ASC
         LIMIT ${Math.max(0, Math.floor(input.maxEvents)) + 1}
-      )
+        SELECT ${restoredPayloadBytes} AS payload_bytes, event_type
+      ) AS sub
+      SELECT
+        COUNT(*) AS eventCount,
+        COALESCE(SUM(payload_bytes), 0) AS rawPayloadBytes,
+        COALESCE(MAX(CASE WHEN event_type = 'thread.created' THEN 1 ELSE 0 END), 0) AS hasCreateEvent
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.getAgentReplayStats:query")),
       Effect.map((rows) => ({
         eventCount: rows[0]?.eventCount ?? 0,
@@ -832,18 +824,18 @@ const makeEventStore = Effect.gen(function* () {
 
   const getReplayStats: OrchestrationEventStore["Service"]["getReplayStats"] = (input) =>
     sql<{ readonly eventCount: number; readonly rawPayloadBytes: number }>`
-      SELECT
-        COUNT(*) AS "eventCount",
-        COALESCE(SUM(${restoredPayloadBytes}), 0) AS "rawPayloadBytes"
-      FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
+      GET orchestration_events
       WHERE sequence > ${input.afterSequence}
         AND sequence <= ${input.throughSequence}
         AND (
           aggregate_kind = 'project'
           OR (application_event_version = 2 AND aggregate_kind = 'thread')
         )
+      SELECT
+        COUNT(*) AS eventCount,
+        COALESCE(SUM(${restoredPayloadBytes}), 0) AS rawPayloadBytes
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.getReplayStats:query")),
       Effect.map((rows) => ({
         eventCount: rows[0]?.eventCount ?? 0,
@@ -853,31 +845,28 @@ const makeEventStore = Effect.gen(function* () {
 
   const diskAgentSequence: OrchestrationEventStore["Service"]["latestAgentSequence"] = (threadId) =>
     sql<{ readonly sequence: number | null }>`
-      SELECT MAX(sequence) AS sequence
-      FROM orchestration_events
-      ${
-        threadId === undefined
-          ? // The planner can otherwise pick the covering stream index and scan every agent event.
-            sql`INDEXED BY idx_orchestration_events_application_sequence`
-          : sql`INDEXED BY idx_orchestration_events_agent_stream_sequence`
-      }
+      GET orchestration_events
       WHERE application_event_version = 2
         AND aggregate_kind = 'thread'
         ${threadId === undefined ? sql`` : sql`AND stream_id = ${threadId}`}
+      SELECT MAX(sequence) AS sequence
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.map((rows) => rows[0]?.sequence ?? 0),
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.latestAgentSequence:query")),
     );
 
-  // The OR planner otherwise scans every V2 event instead of seeking the final sequence.
+  // Leading sequence > 0 engages the partial index idx_orchestration_events_application_high_water for O(1) STREAM MIN_MAX Desc.
   const diskApplicationSequence = sql<{ readonly sequence: number | null }>`
+    GET orchestration_events
+    WHERE sequence > 0
+      AND (
+        aggregate_kind = 'project'
+        OR (application_event_version = 2 AND aggregate_kind = 'thread')
+      )
     SELECT MAX(sequence) AS sequence
-    FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
-    WHERE aggregate_kind = 'project'
-      OR (application_event_version = 2 AND aggregate_kind = 'thread')
   `.pipe(
-    NodeSqliteClient.readOnly,
+    NodeHpqlClient.readOnly,
     Effect.map((rows) => rows[0]?.sequence ?? 0),
     Effect.mapError(
       toPersistenceSqlError("OrchestrationEventStore.latestApplicationSequence:query"),
@@ -898,18 +887,19 @@ const makeEventStore = Effect.gen(function* () {
       if (head !== undefined) return Effect.succeed(head);
       return sql<{
         last_sequence: number;
-      }>`SELECT last_sequence FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`.pipe(
-        NodeSqliteClient.readOnly,
+      }>`GET orchestration_v2_projection_threads WHERE thread_id = ${threadId} SELECT last_sequence`.pipe(
+        NodeHpqlClient.readOnly,
         Effect.map((rows) => recent.heads.get(threadId) ?? rows[0]?.last_sequence ?? 0),
         Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.latestAgentSequence:query")),
       );
     });
 
   const prunedThroughSequence = sql<{ readonly last_sequence: number }>`
-    SELECT last_sequence FROM orchestration_v2_projection_metadata
+    GET orchestration_v2_projection_metadata
     WHERE projection_name = ${EVENT_LOG_PRUNED_THROUGH}
+    SELECT last_sequence
   `.pipe(
-    NodeSqliteClient.readOnly,
+    NodeHpqlClient.readOnly,
     Effect.map((rows) => rows[0]?.last_sequence ?? 0),
     Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.prunedThroughSequence:query")),
   );

@@ -1,4 +1,5 @@
 import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -30,14 +31,19 @@ it.effect("finds every thread linked to exactly one issue, newest activity first
     for (const fixture of fixtures) {
       const payload = yield* encodePayload({ ...fixture.payload, issues: fixture.issues });
       yield* sql`
-        INSERT INTO orchestration_v2_projection_threads (
-          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-          created_at, updated_at, archived_at, deleted_at, payload_json
-        ) VALUES (
-          ${fixture.id}, 'project-1', ${fixture.id}, 'codex', 'full-access', 'default',
-          ${at(1)}, ${at(fixture.day)}, ${fixture.archived ? at(fixture.day) : null},
-          ${fixture.deleted ? at(fixture.day) : null}, ${payload}
-        )
+        PUT orchestration_v2_projection_threads {
+          thread_id: ${fixture.id},
+          project_id: 'project-1',
+          title: ${fixture.id},
+          default_provider: 'codex',
+          runtime_mode: 'full-access',
+          interaction_mode: 'default',
+          created_at: ${at(1)},
+          updated_at: ${at(fixture.day)},
+          archived_at: ${fixture.archived ? at(fixture.day) : null},
+          deleted_at: ${fixture.deleted ? at(fixture.day) : null},
+          payload_json: ${payload}
+        }
       `;
     }
 
@@ -61,14 +67,12 @@ it.effect("finds every thread linked to exactly one issue, newest activity first
     ]);
     expect(statements).toHaveLength(1);
     const [query, params] = statements[0]!;
-    const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${query}`,
-      params,
-    ))
-      .map((row) => row.detail)
-      .join("\n");
+    const plan = NodeHpqlClient.getHpqlDatabase(sql)!.explain!(
+      query,
+      params as ReadonlyArray<NodeHpqlClient.HpqlValue>,
+    );
     expect(plan).toContain("orchestration_v2_projection_threads_issues_idx");
-    expect(plan).not.toContain("TEMP B-TREE");
+    expect(plan).not.toContain("FULL_SCAN");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
@@ -84,14 +88,19 @@ it.effect("finds threads by a non-ASCII key in any letter case", () =>
     for (const fixture of fixtures) {
       const payload = yield* encodePayload({ issues: [{ ...issue, key: fixture.key }] });
       yield* sql`
-        INSERT INTO orchestration_v2_projection_threads (
-          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-          created_at, updated_at, archived_at, deleted_at, payload_json
-        ) VALUES (
-          ${fixture.id}, 'project-1', ${fixture.id}, 'codex', 'full-access', 'default',
-          '2026-11-01T00:00:00.000Z', ${`2026-11-0${fixture.day}T00:00:00.000Z`}, null, null,
-          ${payload}
-        )
+        PUT orchestration_v2_projection_threads {
+          thread_id: ${fixture.id},
+          project_id: 'project-1',
+          title: ${fixture.id},
+          default_provider: 'codex',
+          runtime_mode: 'full-access',
+          interaction_mode: 'default',
+          created_at: '2026-11-01T00:00:00.000Z',
+          updated_at: ${`2026-11-0${fixture.day}T00:00:00.000Z`},
+          archived_at: null,
+          deleted_at: null,
+          payload_json: ${payload}
+        }
       `;
     }
 

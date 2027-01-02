@@ -628,17 +628,25 @@ describe("orchestrator MCP toolkit", () => {
                 }
                 parent = Option.getOrUndefined(parent.parent);
               }
-              for (const [, table] of query.matchAll(/FROM orchestration_v2_projection_(\w+)/gi)) {
+              for (const [, table] of query.matchAll(
+                /\b(?:GET|JOIN)\s+orchestration_v2_projection_(\w+)/gi,
+              )) {
                 projectionTableReads.push(table!);
               }
-              if (/SELECT[\s\S]*FROM orchestration_v2_projection_context_transfers/i.test(query)) {
+              if (/^\s*GET\s+orchestration_v2_projection_context_transfers\b/i.test(query)) {
                 transferReads.push(query);
               }
-              if (/SELECT\s+payload_json\s+FROM orchestration_v2_projection_runs/i.test(query)) {
+              if (
+                /^\s*GET\s+orchestration_v2_projection_runs\b[\s\S]*\bSELECT\s+payload_json\s*$/i.test(
+                  query,
+                )
+              ) {
                 runReads.push(query);
               }
               if (
-                /SELECT\s+payload_json\s+FROM orchestration_v2_projection_messages/i.test(query)
+                /^\s*GET\s+orchestration_v2_projection_messages\b[\s\S]*\bSELECT\s+payload_json\s*$/i.test(
+                  query,
+                )
               ) {
                 messageReads.push(query);
               }
@@ -745,10 +753,10 @@ describe("orchestrator MCP toolkit", () => {
         expect(
           acknowledgementReads.filter(
             (query) =>
-              /FROM orchestration_v2_projection_(nodes|run_attempts)\b/.test(query) ||
-              (/FROM orchestration_v2_projection_runs\b/.test(query) &&
+              /\b(?:GET|JOIN)\s+orchestration_v2_projection_(nodes|run_attempts)\b/.test(query) ||
+              (/\bGET\s+orchestration_v2_projection_runs\b/.test(query) &&
                 !query.includes("AND run_id IN")) ||
-              (/FROM orchestration_v2_projection_subagents\b/.test(query) &&
+              (/\bGET\s+orchestration_v2_projection_subagents\b/.test(query) &&
                 !query.includes("AND subagent_id IN")),
           ),
         ).toEqual([]);

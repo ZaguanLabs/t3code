@@ -395,7 +395,7 @@ it.effect.each([
         const sql = yield* SqlClient.SqlClient;
         const eventSink = yield* EventSink.EventSinkV2;
         const now = DateTime.makeUnsafe("2026-11-01T08:00:00.000Z");
-        yield* sql`INSERT INTO projection_projects ${sql.insert({
+        yield* sql`PUT projection_projects ${sql.insert({
           project_id: input.projectId,
           title: "Project",
           workspace_root: "/project",

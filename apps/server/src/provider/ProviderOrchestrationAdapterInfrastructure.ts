@@ -25,8 +25,9 @@ export const layerIdAllocator = Layer.unwrap(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const rows = yield* sql<{ readonly threadId: string }>`
-      SELECT thread_id AS "threadId" FROM orchestration_v2_projection_threads
+      GET orchestration_v2_projection_threads
       WHERE thread_id GLOB 'thread:provider:*'
+      SELECT thread_id AS threadId
     `.pipe(
       Effect.catch((cause) =>
         Effect.logWarning("orchestration-v2.legacy-subagent-thread-ids-unavailable", {

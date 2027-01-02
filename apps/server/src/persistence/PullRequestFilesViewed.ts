@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -69,10 +69,7 @@ const make = Effect.gen(function* () {
     Result: PullRequestFileViewedMark,
     execute: ({ provider, host, repository, number, viewer }) =>
       sql`
-        SELECT
-          path AS "path",
-          revision AS "revision"
-        FROM pull_request_files_viewed
+        GET pull_request_files_viewed
         WHERE provider = ${provider}
           AND host = ${host}
           AND repository = ${repository}
@@ -80,13 +77,16 @@ const make = Effect.gen(function* () {
           AND viewer = ${viewer}
         ORDER BY path
         LIMIT ${MAX_FILES_VIEWED_ROWS + 1}
+        SELECT
+          path AS path,
+          revision AS revision
       `,
   });
 
   return PullRequestFilesViewedRepository.of({
     list: Effect.fn("PullRequestFilesViewedRepository.list")(function (input) {
       return listRows(input).pipe(
-        NodeSqliteClient.readOnly,
+        NodeHpqlClient.readOnly,
         Effect.map((rows) => ({
           files: rows.slice(0, MAX_FILES_VIEWED_ROWS),
           truncated: rows.length > MAX_FILES_VIEWED_ROWS,
@@ -103,31 +103,23 @@ const make = Effect.gen(function* () {
             (file) =>
               file.viewed
                 ? sql`
-                INSERT INTO pull_request_files_viewed (
-                  provider,
-                  host,
-                  repository,
-                  number,
-                  viewer,
-                  path,
-                  revision,
-                  viewed_at
-                )
-                VALUES (
-                  ${input.provider},
-                  ${input.host},
-                  ${input.repository},
-                  ${input.number},
-                  ${input.viewer},
-                  ${file.path},
-                  ${file.revision},
-                  ${input.viewedAt}
-                )
-                ON CONFLICT (provider, host, repository, number, viewer, path)
-                DO UPDATE SET revision = excluded.revision, viewed_at = excluded.viewed_at
+                PUT pull_request_files_viewed {
+                  provider: ${input.provider},
+                  host: ${input.host},
+                  repository: ${input.repository},
+                  number: ${input.number},
+                  viewer: ${input.viewer},
+                  path: ${file.path},
+                  revision: ${file.revision},
+                  viewed_at: ${input.viewedAt}
+                }
+                ON CONFLICT (provider, host, repository, number, viewer, path) UPDATE {
+                  revision: VALUES(revision),
+                  viewed_at: VALUES(viewed_at)
+                }
               `
                 : sql`
-                DELETE FROM pull_request_files_viewed
+                DELETE pull_request_files_viewed
                 WHERE provider = ${input.provider}
                   AND host = ${input.host}
                   AND repository = ${input.repository}

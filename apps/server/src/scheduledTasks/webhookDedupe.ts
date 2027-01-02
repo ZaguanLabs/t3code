@@ -17,7 +17,7 @@ function key(template: string | undefined, request: WebhookRequest): string {
 export const releaseWebhookReplay = Effect.fn("ScheduledTaskService.releaseWebhookReplay")(
   function* (deliveryId: string) {
     const sql = yield* SqlClient.SqlClient;
-    yield* sql`DELETE FROM scheduled_task_webhook_replay_keys WHERE delivery_id = ${deliveryId}`;
+    yield* sql`DELETE scheduled_task_webhook_replay_keys WHERE delivery_id = ${deliveryId}`;
   },
 );
 
@@ -25,8 +25,9 @@ const hasReplayKey = Effect.fn(function* (taskId: string, replayKey: string, now
   const sql = yield* SqlClient.SqlClient;
   return (
     replayKey !== "" &&
-    (yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys
-    WHERE task_id = ${taskId} AND replay_key = ${replayKey} AND expires_at > ${now}`).length > 0
+    (yield* sql`GET scheduled_task_webhook_replay_keys
+    WHERE task_id = ${taskId} AND replay_key = ${replayKey} AND expires_at > ${now}
+    SELECT 1`).length > 0
   );
 });
 const claimReplayKey = Effect.fn(function* (
@@ -37,9 +38,13 @@ const claimReplayKey = Effect.fn(function* (
 ) {
   if (replayKey === "") return;
   const sql = yield* SqlClient.SqlClient;
-  yield* sql`DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= ${now}`;
-  yield* sql`INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at)
-    VALUES (${taskId}, ${replayKey}, ${deliveryId}, ${now + 7 * 24 * 60 * 60 * 1000})`;
+  yield* sql`DELETE scheduled_task_webhook_replay_keys WHERE expires_at <= ${now}`;
+  yield* sql`PUT scheduled_task_webhook_replay_keys {
+    task_id: ${taskId},
+    replay_key: ${replayKey},
+    delivery_id: ${deliveryId},
+    expires_at: ${now + 7 * 24 * 60 * 60 * 1000}
+  }`;
 });
 
 export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhookDedupe")(function* (
@@ -61,8 +66,9 @@ export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhook
   if (coalesceKey === "") return "run" as const;
   const pending = yield* sql<{
     delivery_id: string;
-  }>`SELECT delivery_id FROM scheduled_task_webhook_pending
-    WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at > ${now}`;
+  }>`GET scheduled_task_webhook_pending
+    WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at > ${now}
+    SELECT delivery_id`;
   const logCoalesced = pending.length > 0 ? yield* reserveCoalescedLog : true;
   if (pending.length === 0) {
     yield* checkCapacity;
@@ -78,16 +84,26 @@ export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhook
     bodyText: request.bodyText,
   });
   if (pending.length > 0) {
-    yield* sql`UPDATE scheduled_task_webhook_pending SET request_json = ${requestJson},
-      delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ${deliveryId}) WHERE delivery_id = ${pending[0]!.delivery_id}`;
+    yield* sql`UPDATE scheduled_task_webhook_pending
+      WHERE delivery_id = ${pending[0]!.delivery_id}
+      SET request_json = ${requestJson},
+          delivery_ids_json = CAST(json_insert(delivery_ids_json, '$[#]', ${deliveryId}) AS TEXT)`;
     yield* replaceDeliveryRequest(pending[0]!.delivery_id);
     return logCoalesced ? ("coalesced" as const) : ("coalesced_unlogged" as const);
   }
   // Expired windows are immutable, even if the scheduler has not dispatched them yet.
-  yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching'
-    WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at <= ${now}`;
-  yield* sql`INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json)
-    VALUES (${deliveryId}, ${task.id}, ${coalesceKey}, ${now + (dedupe.coalesceWindowSeconds ?? 120) * 1000}, ${yield* encodePendingTask(task)}, ${requestJson}, json_array(${deliveryId}))`;
+  yield* sql`UPDATE scheduled_task_webhook_pending
+    WHERE task_id = ${task.id} AND coalesce_key = ${coalesceKey} AND state = 'pending' AND due_at <= ${now}
+    SET state = 'dispatching'`;
+  yield* sql`PUT scheduled_task_webhook_pending {
+    delivery_id: ${deliveryId},
+    task_id: ${task.id},
+    coalesce_key: ${coalesceKey},
+    due_at: ${now + (dedupe.coalesceWindowSeconds ?? 120) * 1000},
+    task_json: ${yield* encodePendingTask(task)},
+    request_json: ${requestJson},
+    delivery_ids_json: CAST(json_array(${deliveryId}) AS TEXT)
+  }`;
   return "pending" as const;
 });
 

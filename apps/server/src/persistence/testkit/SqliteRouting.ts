@@ -14,7 +14,7 @@ export const layerReaderDatabase = Layer.unwrap(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-routing-" });
-    return Sqlite.layerFromPath(path.join(directory, "state.sqlite"));
+    return Sqlite.layerFromPath(path.join(directory, "state.hpqldb"));
   }),
 ).pipe(Layer.provide(NodeServices.layer));
 

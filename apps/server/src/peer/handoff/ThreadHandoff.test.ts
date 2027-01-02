@@ -1130,9 +1130,17 @@ it.live("a user move checks for unfinished work without reading finished runs", 
         dispatchMode: { type: "defer_start" },
       });
       // Decoding this finished run would report the whole thread as missing.
-      yield* a.sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-        VALUES ('run:finished', ${threadId}, 0, 'codex', 'completed', '2026-01-01T00:00:00Z', '{}')`;
+      yield* a.sql`
+        PUT orchestration_v2_projection_runs {
+          run_id: 'run:finished',
+          thread_id: ${threadId},
+          ordinal: 0,
+          provider: 'codex',
+          status: 'completed',
+          requested_at: '2026-01-01T00:00:00Z',
+          payload_json: '{}'
+        }
+      `;
 
       const refused = yield* a.handoff
         .start({

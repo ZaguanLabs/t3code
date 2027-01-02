@@ -386,11 +386,11 @@ const restartRun = (a: Laptop) =>
  */
 const storedText = (a: Laptop) =>
   Effect.gen(function* () {
-    const tables = yield* a.sql<{ name: string }>`
-      SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+    const tables = yield* a.sql<{ table_name: string }>`
+      GET _hpql_tables SCAN SELECT table_name
     `;
-    const rows = yield* Effect.forEach(tables, ({ name }) =>
-      a.sql.unsafe<Record<string, unknown>>(`SELECT * FROM "${name}"`),
+    const rows = yield* Effect.forEach(tables, ({ table_name }) =>
+      a.sql.unsafe<Record<string, unknown>>(`GET \`${table_name}\` SCAN SELECT *`),
     );
     const text = rows
       .flat()
@@ -440,9 +440,17 @@ it.effect("a link request skips finished runs when finding the active run", () =
     const a = yield* makeLaptop;
     yield* seedThread(a);
     // The request would fail if it tried to decode this finished run.
-    yield* a.sql`INSERT INTO orchestration_v2_projection_runs
-      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-      VALUES ('run:finished', ${threadId}, 0, 'codex', 'completed', '2026-01-01T00:00:00Z', '{}')`;
+    yield* a.sql`
+      PUT orchestration_v2_projection_runs {
+        run_id: 'run:finished',
+        thread_id: ${threadId},
+        ordinal: 0,
+        provider: 'codex',
+        status: 'completed',
+        requested_at: '2026-01-01T00:00:00Z',
+        payload_json: '{}'
+      }
+    `;
 
     const asked = yield* a.call({});
     expect(errorOf(asked)).toBeUndefined();

@@ -65,8 +65,8 @@ const seedEvents = Effect.fn("test.seedSequenceEvents")(function* (
     readonly stream_id: string;
     readonly command_id: string | null;
   }>`
-    INSERT INTO orchestration_events ${sql.insert(rows)}
-    RETURNING sequence, aggregate_kind, application_event_version, stream_id, command_id
+    PUT orchestration_events ${sql.insert(rows)}
+    RETURN sequence, aggregate_kind, application_event_version, stream_id, command_id
   `;
 });
 
@@ -106,7 +106,7 @@ it.effect("keeps application and scoped agent high-water marks separate from leg
     assert.equal(yield* store.latestAgentSequence(target), targetEvent.sequence);
     assert.equal(yield* store.latestAgentSequence(ThreadId.make("missing")), 0);
 
-    yield* sql`DELETE FROM orchestration_events WHERE sequence > ${legacyProject.sequence}`;
+    yield* sql`DELETE orchestration_events WHERE sequence > ${legacyProject.sequence}`;
     assert.equal(yield* store.latestApplicationSequence, legacyProject.sequence);
     assert.equal(yield* store.latestAgentSequence(), 0);
     assert.equal(yield* store.latestAgentSequence(target), 0);
@@ -225,9 +225,9 @@ it.effect("holds a cursor across a restart, but not one a restored backup never 
     assert.isTrue((yield* start).holdsCursor(liveCursor));
 
     // The backup was taken before the live run started; the restored server passes its cursor.
-    yield* sql`DELETE FROM orchestration_events WHERE sequence > ${kept}`;
+    yield* sql`DELETE orchestration_events WHERE sequence > ${kept}`;
     yield* sql`
-      DELETE FROM orchestration_v2_projection_metadata
+      DELETE orchestration_v2_projection_metadata
       WHERE projection_name LIKE 'event-log-run:%'
         AND projection_name <> ${`event-log-run:${backedUp.eventLogId}`}
     `;

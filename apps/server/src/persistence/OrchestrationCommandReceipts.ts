@@ -5,7 +5,7 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import * as SqlSchema from "effect/sql/SqlSchema";
@@ -72,38 +72,28 @@ const makeOrchestrationCommandReceiptRepository = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const insertReceipt = (receipt: typeof OrchestrationCommandReceipt.Encoded) => sql`
-    INSERT INTO orchestration_command_receipts (
-      command_id,
-      aggregate_kind,
-      aggregate_id,
-      command_type,
-      accepted_at,
-      result_sequence,
-      status,
-      error
-    )
-    VALUES (
-      ${receipt.commandId},
-      ${receipt.aggregateKind},
-      ${receipt.aggregateId},
-      ${receipt.commandType},
-      ${receipt.acceptedAt},
-      ${receipt.resultSequence},
-      ${receipt.status},
-      ${receipt.error}
-    )
+    PUT orchestration_command_receipts {
+      command_id: ${receipt.commandId},
+      aggregate_kind: ${receipt.aggregateKind},
+      aggregate_id: ${receipt.aggregateId},
+      command_type: ${receipt.commandType},
+      accepted_at: ${receipt.acceptedAt},
+      result_sequence: ${receipt.resultSequence},
+      status: ${receipt.status},
+      error: ${receipt.error}
+    }
   `;
   const prepareUpsert = (receipt: typeof OrchestrationCommandReceipt.Encoded) => sql`
     ${insertReceipt(receipt)}
-    ON CONFLICT (command_id)
-    DO UPDATE SET
-      aggregate_kind = excluded.aggregate_kind,
-      aggregate_id = excluded.aggregate_id,
-      command_type = excluded.command_type,
-      accepted_at = excluded.accepted_at,
-      result_sequence = excluded.result_sequence,
-      status = excluded.status,
-      error = excluded.error
+    ON CONFLICT (command_id) UPDATE {
+      aggregate_kind: VALUES(aggregate_kind),
+      aggregate_id: VALUES(aggregate_id),
+      command_type: VALUES(command_type),
+      accepted_at: VALUES(accepted_at),
+      result_sequence: VALUES(result_sequence),
+      status: VALUES(status),
+      error: VALUES(error)
+    }
   `;
   const upsertReceiptRow = SqlSchema.void({
     Request: OrchestrationCommandReceipt,
@@ -115,17 +105,17 @@ const makeOrchestrationCommandReceiptRepository = Effect.gen(function* () {
     Result: OrchestrationCommandReceipt,
     execute: ({ commandId }) =>
       sql`
+        GET orchestration_command_receipts
+        WHERE command_id = ${commandId}
         SELECT
-          command_id AS "commandId",
-          aggregate_kind AS "aggregateKind",
-          aggregate_id AS "aggregateId",
-          command_type AS "commandType",
-          accepted_at AS "acceptedAt",
-          result_sequence AS "resultSequence",
+          command_id AS commandId,
+          aggregate_kind AS aggregateKind,
+          aggregate_id AS aggregateId,
+          command_type AS commandType,
+          accepted_at AS acceptedAt,
+          result_sequence AS resultSequence,
           status,
           error
-        FROM orchestration_command_receipts
-        WHERE command_id = ${commandId}
       `,
   });
 
@@ -139,8 +129,8 @@ const makeOrchestrationCommandReceiptRepository = Effect.gen(function* () {
   ) =>
     sql<{ readonly command_id: string }>`
       ${insertReceipt(receipt)}
-      ON CONFLICT(command_id) DO NOTHING
-      RETURNING command_id
+      ON CONFLICT (command_id) NOTHING
+      RETURN command_id
     `.pipe(
       Effect.map((rows) => rows.length === 1),
       Effect.mapError(
@@ -152,7 +142,7 @@ const makeOrchestrationCommandReceiptRepository = Effect.gen(function* () {
     input,
   ) =>
     findReceiptByCommandId(input).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlError("OrchestrationCommandReceiptRepository.getByCommandId:query"),
       ),
@@ -164,8 +154,8 @@ const makeOrchestrationCommandReceiptRepository = Effect.gen(function* () {
     reserve: insertReceipt(receipt),
     settle: sql`
       UPDATE orchestration_command_receipts
-      SET result_sequence = (SELECT MAX(sequence) FROM orchestration_events)
       WHERE command_id = ${receipt.commandId}
+      SET result_sequence = (GET orchestration_events SCAN SELECT MAX(sequence))
     `,
   });
 

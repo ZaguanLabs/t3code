@@ -13,7 +13,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
 import { PULL_REQUEST_WATCH_CANDIDATE_CONDITION } from "../orchestration-v2/pullRequestWatch.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -164,33 +164,34 @@ class KeepAwakeInhibitorExited extends Schema.TaggedError<KeepAwakeInhibitorExit
 // Background work `backgroundWorkHoldsCompletion` holds a thread for, or a running native subagent.
 const backgroundWork = (sql: SqlClient.SqlClient) => sql`
       EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_provider_threads AS provider_thread
-          INDEXED BY orchestration_v2_projection_provider_threads_pending_tasks_idx
-        WHERE (CASE WHEN json_valid(provider_thread.payload_json)
-               THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
-               ELSE 0 END)
+        GET orchestration_v2_projection_provider_threads AS provider_thread
+        WHERE json_valid(provider_thread.payload_json) = 1
+          AND json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
           -- Recovery skips deleted threads, so their pending tasks are never cleared.
           AND NOT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_threads AS owner
+            GET orchestration_v2_projection_threads AS owner
             WHERE owner.thread_id = provider_thread.thread_id AND owner.deleted_at IS NOT NULL
+            SELECT 1
           )
           AND EXISTS (
-            SELECT 1 FROM json_each(
-              CASE WHEN json_valid(provider_thread.payload_json)
+            GET json_each(
+              CASE WHEN json_valid(provider_thread.payload_json) = 1
               THEN provider_thread.payload_json ELSE '{}' END,
               '$.pendingBackgroundTasks'
             ) AS task
             WHERE json_extract(task.value, '$.awaited') = 1
               OR json_extract(task.value, '$.kind') IN ('subagent', 'background_task')
+            SELECT 1
           )
+        SELECT 1
       )
       -- Claude's background agents outlive their run without appearing in pendingBackgroundTasks.
       OR EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_subagents AS agent
-          INDEXED BY orchestration_v2_projection_subagents_running_native_idx
+        GET orchestration_v2_projection_subagents AS agent
         JOIN orchestration_v2_projection_threads AS owner ON owner.thread_id = agent.thread_id
         WHERE agent.origin = 'provider_native' AND agent.status = 'running'
           AND owner.deleted_at IS NULL AND owner.archived_at IS NULL
+        SELECT 1
       )
 `;
 
@@ -200,36 +201,37 @@ const backgroundWork = (sql: SqlClient.SqlClient) => sql`
 // detection too.
 export const hasActiveWork = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<{ readonly active: number }>`
+  const rows = yield* sql<{ readonly active: boolean | number }>`
+    GET json_each('[null]')
     SELECT (
       EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs
-          INDEXED BY orchestration_v2_projection_runs_recovery_idx
-        -- SQLite needs the index's own WHERE term to pick a partial index; the narrower IN does not count.
+        GET orchestration_v2_projection_runs
         WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
           AND status IN ('preparing', 'starting', 'running')
+        SELECT 1
       )
       OR ${backgroundWork(sql)}
       OR EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_threads AS thread
-          INDEXED BY orchestration_v2_projection_threads_pull_request_watch_idx
+        GET orchestration_v2_projection_threads AS thread
         WHERE ${sql.literal(PULL_REQUEST_WATCH_CANDIDATE_CONDITION)}
-          AND (CASE WHEN json_valid(thread.payload_json)
+          AND (CASE WHEN json_valid(thread.payload_json) = 1
                THEN json_type(thread.payload_json, '$.pullRequests[0]')
                END) IS NOT NULL
           AND EXISTS (
-            SELECT 1 FROM json_each(
-              CASE WHEN json_valid(thread.payload_json) THEN thread.payload_json ELSE '{}' END,
+            GET json_each(
+              CASE WHEN json_valid(thread.payload_json) = 1 THEN thread.payload_json ELSE '{}' END,
               '$.pullRequests'
             ) AS link
             WHERE json_type(link.value, '$.watch') = 'object'
               AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
               AND IFNULL(json_extract(link.value, '$.watch.checksPending'), 1) = 1
+            SELECT 1
           )
+        SELECT 1
       )
     ) AS active
-  `.pipe(NodeSqliteClient.readOnly);
-  return rows[0]?.active === 1;
+  `.pipe(NodeHpqlClient.readOnly);
+  return Boolean(rows[0]?.active);
 });
 
 /**
@@ -238,19 +240,21 @@ export const hasActiveWork = Effect.gen(function* () {
  */
 export const hasProviderWork = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<{ readonly active: number }>`
+  const rows = yield* sql<{ readonly active: boolean | number }>`
+    GET json_each('[null]')
     SELECT (
       EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs
+        GET orchestration_v2_projection_runs
         WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
           -- A held message waits until the queue resumes.
-          AND NOT (status = 'queued' AND json_valid(payload_json)
+          AND NOT (status = 'queued' AND json_valid(payload_json) = 1
             AND json_extract(payload_json, '$.queueHeld') IS 1)
+        SELECT 1
       )
       OR ${backgroundWork(sql)}
     ) AS active
-  `.pipe(NodeSqliteClient.readOnly);
-  return rows[0]?.active === 1;
+  `.pipe(NodeHpqlClient.readOnly);
+  return Boolean(rows[0]?.active);
 });
 
 /** Whether this server has active work, read again on every event that can change it. */

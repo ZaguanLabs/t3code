@@ -3,6 +3,7 @@
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeOS from "node:os";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { fromJsonStringPretty } from "@t3tools/shared/schemaJson";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
@@ -15,8 +16,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
-
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 export const SqliteStateOperation = Schema.Literals(["query", "exec"]);
 export type SqliteStateOperation = typeof SqliteStateOperation.Type;
@@ -44,7 +43,7 @@ export class SqliteStateEmptySqlError extends Schema.TaggedError<SqliteStateEmpt
   {},
 ) {
   override get message(): string {
-    return "SQL input is empty.";
+    return "HPQL input is empty.";
   }
 }
 
@@ -76,7 +75,7 @@ export class SqliteStateSqlFileError extends Schema.TaggedError<SqliteStateSqlFi
   },
 ) {
   override get message(): string {
-    return `Failed to read SQL from '${this.filePath}'.`;
+    return `Failed to read HPQL from '${this.filePath}'.`;
   }
 }
 
@@ -89,12 +88,13 @@ export class SqliteStateDatabaseError extends Schema.TaggedError<SqliteStateData
   },
 ) {
   override get message(): string {
-    return `Failed to ${this.operation} SQLite database at '${this.databasePath}'.`;
+    return `Failed to ${this.operation} HPQL database at '${this.databasePath}'.`;
   }
 }
 
 const SqliteStateValue = Schema.Union([
   Schema.Null,
+  Schema.Boolean,
   Schema.String,
   Schema.Number,
   Schema.Array(Schema.Number),
@@ -115,8 +115,17 @@ const encodeSqliteStateResult = Schema.encodeEffect(fromJsonStringPretty(SqliteS
 
 export type SqliteStateResult = typeof SqliteStateResult.Type;
 
-type RawSqliteValue = null | string | number | bigint | Uint8Array;
-type RawSqliteRow = Readonly<Record<string, RawSqliteValue>>;
+type RawStateValue =
+  | null
+  | boolean
+  | string
+  | number
+  | bigint
+  | Uint8Array
+  | Float32Array
+  | Record<string, unknown>
+  | ReadonlyArray<unknown>;
+type RawStateRow = Readonly<Record<string, RawStateValue>>;
 
 export interface RunSqliteStateInput {
   readonly operation: SqliteStateOperation;
@@ -159,23 +168,26 @@ const resolveSqlSource = Effect.fn("resolveSqliteStateSqlSource")(function* (
   return trimmed;
 });
 
-function normalizeSqliteValue(value: RawSqliteValue): typeof SqliteStateValue.Type {
+function normalizeStateValue(value: RawStateValue): typeof SqliteStateValue.Type {
   if (typeof value === "bigint") {
     const numericValue = Number(value);
     return Number.isSafeInteger(numericValue) ? numericValue : value.toString();
   }
-  if (value instanceof Uint8Array) {
+  if (value instanceof Uint8Array || value instanceof Float32Array) {
     return Array.from(value);
   }
   if (typeof value === "number" && !Number.isFinite(value)) {
     return String(value);
   }
+  if (typeof value === "object" && value !== null) {
+    return JSON.stringify(value);
+  }
   return value;
 }
 
-function normalizeSqliteRow(row: RawSqliteRow): typeof SqliteStateRow.Type {
+function normalizeStateRow(row: RawStateRow): typeof SqliteStateRow.Type {
   return Object.fromEntries(
-    Object.entries(row).map(([key, value]) => [key, normalizeSqliteValue(value)]),
+    Object.entries(row).map(([key, value]) => [key, normalizeStateValue(value)]),
   );
 }
 
@@ -187,12 +199,15 @@ export const runSqliteState = Effect.fn("runSqliteState")(function* (
   const path = yield* Path.Path;
   const baseDir = path.resolve(input.baseDir);
   const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".t3"));
-  const databasePath = path.join(baseDir, "userdata", "statev2.sqlite");
+  const databasePath = path.join(baseDir, "userdata", "statev2.hpqldb");
   const source = yield* resolveSqlSource(input.sql, input.file);
 
   if (!(yield* fs.exists(databasePath))) {
     return yield* new SqliteStateDatabaseMissingError({ databasePath });
   }
+  const resolvedDatabasePath = yield* fs
+    .realPath(databasePath)
+    .pipe(Effect.orElseSucceed(() => databasePath));
   if (input.operation === "exec") {
     const [canonicalBaseDir, canonicalSharedHome] = yield* Effect.all([
       fs.realPath(baseDir),
@@ -205,14 +220,11 @@ export const runSqliteState = Effect.fn("runSqliteState")(function* (
 
   const program = Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    yield* sql.unsafe("PRAGMA busy_timeout = 5000").unprepared;
-    // This connection can checkpoint statev2.sqlite, so it needs Sqlite.ts's F_FULLFSYNC barrier.
-    yield* sql.unsafe("PRAGMA checkpoint_fullfsync = ON").unprepared;
 
     if (input.operation === "query") {
-      const rows = yield* sql.unsafe<RawSqliteRow>(source).unprepared.pipe(
+      const rows = yield* sql.unsafe<RawStateRow>(source).unprepared.pipe(
         Effect.provideService(SqlClient.SafeIntegers, true),
-        Effect.map((rows) => rows.map(normalizeSqliteRow)),
+        Effect.map((rows) => rows.map(normalizeStateRow)),
       );
       return {
         operation: "query",
@@ -221,11 +233,30 @@ export const runSqliteState = Effect.fn("runSqliteState")(function* (
       } as const;
     }
 
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
+    const mapDatabaseError = (cause: unknown) =>
+      new SqliteStateDatabaseError({
+        operation: input.operation,
+        databasePath,
+        cause,
+      });
+    if (hpqlDb !== undefined) {
+      yield* Effect.tryPromise({
+        try: () => hpqlDb.checkpointAsync(),
+        catch: mapDatabaseError,
+      });
+    }
     const timestamp = DateTime.formatIso(yield* DateTime.now).replaceAll(":", "-");
     const backupPath = `${databasePath}.backup-${timestamp}`;
-    yield* sql`VACUUM INTO ${backupPath}`;
+    yield* fs.copyFile(resolvedDatabasePath, backupPath);
     yield* fs.chmod(backupPath, 0o600);
     yield* sql.withTransaction(sql.unsafe(source).unprepared);
+    if (hpqlDb !== undefined) {
+      yield* Effect.tryPromise({
+        try: () => hpqlDb.checkpointAsync(),
+        catch: mapDatabaseError,
+      });
+    }
 
     return {
       operation: "exec",
@@ -236,18 +267,21 @@ export const runSqliteState = Effect.fn("runSqliteState")(function* (
 
   return yield* program.pipe(
     Effect.provide(
-      NodeSqliteClient.layer({
-        filename: databasePath,
+      NodeHpqlClient.layer({
+        filename: resolvedDatabasePath,
+        dialect: "native",
+        strictIndexes: true,
         readonly: input.operation === "query",
       }),
     ),
-    Effect.mapError(
-      (cause) =>
-        new SqliteStateDatabaseError({
-          operation: input.operation,
-          databasePath,
-          cause,
-        }),
+    Effect.mapError((cause) =>
+      cause._tag === "SqliteStateDatabaseError"
+        ? cause
+        : new SqliteStateDatabaseError({
+            operation: input.operation,
+            databasePath,
+            cause,
+          }),
     ),
   );
 });
@@ -259,15 +293,15 @@ const t3SqliteStateCommand = Command.make(
       Argument.withDescription("Run a read-only query or a backed-up fixture mutation."),
     ),
     baseDir: Flag.String("base-dir").pipe(
-      Flag.withDescription("Explicit T3 base directory containing userdata/statev2.sqlite."),
+      Flag.withDescription("Explicit T3 base directory containing userdata/statev2.hpqldb."),
     ),
     sql: Flag.String("sql").pipe(
       Flag.optional,
-      Flag.withDescription("SQL source supplied directly on the command line."),
+      Flag.withDescription("Native HPQL statement supplied directly on the command line."),
     ),
     file: Flag.String("file").pipe(
       Flag.optional,
-      Flag.withDescription("Path to a SQL source file."),
+      Flag.withDescription("Path to a native HPQL source file."),
     ),
   },
   ({ operation, baseDir, sql, file }) =>
@@ -279,7 +313,7 @@ const t3SqliteStateCommand = Command.make(
     }).pipe(Effect.flatMap(encodeSqliteStateResult), Effect.flatMap(Console.log)),
 ).pipe(
   Command.withDescription(
-    "Inspect or seed an isolated T3 SQLite database with automatic backups for writes.",
+    "Inspect or seed an isolated T3 HPQL database with automatic backups for writes.",
   ),
 );
 

@@ -2,7 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -16,11 +16,11 @@ import * as ServerOwnership from "../serverOwnership.ts";
 import { BUILD_MIGRATION_HEAD, migrationManifest, runMigrations } from "./Migrations.ts";
 import * as SqlitePersistence from "./Sqlite.ts";
 
-const makeRecordingSqliteClientLayer = () => {
-  const opened: Array<NodeSqliteClient.SqliteClientConfig> = [];
+const makeRecordingHpqlClientLayer = () => {
+  const opened: Array<NodeHpqlClient.HpqlClientConfig> = [];
   const layer = Layer.succeed(SqlitePersistence.SqliteClientLayer, (config) => {
     opened.push(config);
-    return NodeSqliteClient.layer(config);
+    return NodeHpqlClient.layer(config);
   });
   return { opened, layer };
 };
@@ -31,16 +31,14 @@ it.effect(
     Effect.gen(function* () {
       const inFreshDatabase = Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const head = yield* sql<{
-          readonly id: number;
-        }>`SELECT MAX(migration_id) AS id FROM effect_sql_migrations`;
+        const head = yield* sql<{ readonly id: number }>`
+          GET t3_schema_migrations SCAN SELECT MAX(migration_id) AS id
+        `;
         assert.equal(head[0]?.id, BUILD_MIGRATION_HEAD);
-        const settings = yield* sql<{ readonly foreign_keys: number }>`PRAGMA foreign_keys`;
-        assert.equal(settings[0]?.foreign_keys, 1);
 
-        // A reused connection or an image captured at teardown would fail the next CREATE.
-        yield* sql`CREATE TABLE private_to_this_scope (id INTEGER PRIMARY KEY)`;
-        yield* sql`PRAGMA foreign_keys = OFF`;
+        // A reused connection or an image captured at teardown would fail the next TABLE.
+        yield* sql`TABLE private_to_this_scope { id i64 PRIMARY KEY }`;
+        yield* sql`PUT private_to_this_scope { id: 1 }`;
       }).pipe(Effect.provide(SqlitePersistence.layerMemory));
 
       yield* inFreshDatabase;
@@ -48,24 +46,24 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("upgrades an existing database on a read-write worker connection", () =>
+it.effect("upgrades an existing unmigrated database on a read-write worker connection", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-upgrade-" });
-    const dbPath = path.join(tempDir, "state.sqlite");
-    const recorded = makeRecordingSqliteClientLayer();
+    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hpql-upgrade-" });
+    const dbPath = path.join(tempDir, "statev2.hpqldb");
+    const recorded = makeRecordingHpqlClientLayer();
 
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`PRAGMA journal_mode = WAL;`;
-      yield* runMigrations({ toMigrationInclusive: 81 });
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+    yield* runMigrations({ toMigrationInclusive: 0 }).pipe(
+      Effect.provide(
+        NodeHpqlClient.layer({ filename: dbPath, dialect: "native", strictIndexes: true }),
+      ),
+    );
 
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const rows = yield* sql<{ readonly migration_id: number; readonly name: string }>`
-        SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
+        GET t3_schema_migrations SCAN ORDER BY migration_id SELECT migration_id, name
       `;
       assert.deepStrictEqual(
         rows.map((row) => [row.migration_id, row.name] as const),
@@ -73,11 +71,13 @@ it.effect("upgrades an existing database on a read-write worker connection", () 
       );
       assert.deepStrictEqual(
         yield* sql`
-          SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN (
+          GET _hpql_indexes SCAN
+          WHERE index_name IN (
             'orchestration_v2_projection_nodes_parent_idx',
             'orchestration_v2_projection_nodes_provider_turn_idx',
             'orchestration_v2_projection_turn_items_provider_turn_idx'
           )
+          SELECT index_name
         `,
         [],
       );
@@ -91,6 +91,8 @@ it.effect("upgrades an existing database on a read-write worker connection", () 
     expect(recorded.opened).toContainEqual(
       expect.objectContaining({
         filename: dbPath,
+        dialect: "native",
+        strictIndexes: true,
         readerWorker: true,
         writerWorker: true,
       }),
@@ -118,22 +120,37 @@ const migrateTo = (toMigrationInclusive?: number) =>
   Effect.gen(function* () {
     const { dbPath } = yield* ServerConfig.ServerConfig;
     yield* runMigrations({ toMigrationInclusive }).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
+      Effect.provide(
+        NodeHpqlClient.layer({ filename: dbPath, dialect: "native", strictIndexes: true }),
+      ),
     );
   });
 
 const latestRecordedMigrationId = Effect.gen(function* () {
   const { dbPath } = yield* ServerConfig.ServerConfig;
-  const rows = yield* Effect.gen(function* () {
+  return yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    return yield* sql<{ readonly id: number }>`
-      SELECT MAX(migration_id) AS id FROM effect_sql_migrations
+    const tables = yield* sql<{ readonly table_name: string }>`
+      GET _hpql_tables SCAN WHERE table_name = 't3_schema_migrations' SELECT table_name
     `;
-  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
-  return rows[0]?.id;
+    if (tables.length === 0) return 0;
+    const rows = yield* sql<{ readonly id: number | null }>`
+      GET t3_schema_migrations SCAN SELECT MAX(migration_id) AS id
+    `;
+    return rows[0]?.id ?? 0;
+  }).pipe(
+    Effect.provide(
+      NodeHpqlClient.layer({
+        filename: dbPath,
+        dialect: "native",
+        strictIndexes: true,
+        readonly: true,
+      }),
+    ),
+  );
 });
 
-const layerT3Home = ServerConfig.layerTest(process.cwd(), { prefix: "t3-sqlite-cli-" });
+const layerT3Home = ServerConfig.layerTest(process.cwd(), { prefix: "t3-hpql-cli-" });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig", (it) => {
   it.effect("does not migrate a T3 home a running server owns", () =>
@@ -156,17 +173,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 
-  it.effect("rejects a newer schema before changing the journal mode or clearing statistics", () =>
+  it.effect("rejects a newer schema without mutating the HPQL database file", () =>
     Effect.gen(function* () {
       const { dbPath } = yield* ServerConfig.ServerConfig;
       const fs = yield* FileSystem.FileSystem;
       yield* migrateTo();
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`INSERT INTO effect_sql_migrations (migration_id, name)
-          VALUES (${BUILD_MIGRATION_HEAD + 1}, 'FutureLayout')`;
-        yield* sql`ANALYZE`;
-      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+        yield* sql`
+          PUT t3_schema_migrations { migration_id: ${BUILD_MIGRATION_HEAD + 1}, name: 'FutureLayout' }
+        `;
+      }).pipe(
+        Effect.provide(
+          NodeHpqlClient.layer({ filename: dbPath, dialect: "native", strictIndexes: true }),
+        ),
+      );
 
       const before = yield* fs.readFile(dbPath);
       const failure = yield* Effect.void.pipe(
@@ -175,38 +196,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
       );
       assert.include(failure.message, "FutureLayout");
       assert.deepEqual(yield* fs.readFile(dbPath), before);
-    }).pipe(Effect.provide(layerT3Home)),
-  );
-
-  it.effect("refuses a migration committed only in the WAL without checkpointing it", () =>
-    Effect.gen(function* () {
-      const { dbPath } = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      yield* migrateTo();
-      // Save a crash snapshot before closing the last connection checkpoints the WAL.
-      const { main, wal } = yield* Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`PRAGMA journal_mode = WAL`;
-        const main = yield* fs.readFile(dbPath);
-        yield* sql`INSERT INTO effect_sql_migrations (migration_id, name)
-          VALUES (${BUILD_MIGRATION_HEAD + 1}, 'FutureInWal')`;
-        return { main, wal: yield* fs.readFile(`${dbPath}-wal`) };
-      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
-      yield* fs.writeFile(dbPath, main);
-      yield* fs.writeFile(`${dbPath}-wal`, wal);
-
-      const recorded = makeRecordingSqliteClientLayer();
-      const failure = yield* Effect.void.pipe(
-        Effect.provide(SqlitePersistence.layerCliConfig.pipe(Layer.provide(recorded.layer))),
-        Effect.flip,
-      );
-      assert.include(failure.message, "FutureInWal");
-      expect(recorded.opened).toContainEqual(
-        expect.objectContaining({ filename: dbPath, readonly: true }),
-      );
-      expect(recorded.opened.some((config) => !config.readonly)).toBe(false);
-      assert.deepEqual(yield* fs.readFile(dbPath), main);
-      assert.deepEqual(yield* fs.readFile(`${dbPath}-wal`), wal);
     }).pipe(Effect.provide(layerT3Home)),
   );
 

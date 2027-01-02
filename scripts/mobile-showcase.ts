@@ -684,9 +684,10 @@ export async function startShowcaseEnvironments(
     );
     track(server);
     await waitForPort(port, `${environment.label} server`);
-    await seedShowcaseEnvironment({ baseDir, projectIds: environment.projectIds });
-    // Legacy fixture threads are imported into V2 during server startup.
+    // Stop the initial server to release HPQL's exclusive writer handle before seeding, then reboot
+    // so legacy fixture threads are imported into V2 during server startup.
     await stopProcess(server);
+    await seedShowcaseEnvironment({ baseDir, projectIds: environment.projectIds });
     const seededServer = startShowcaseServer(
       baseDir,
       workspaceRoot,

@@ -1,6 +1,6 @@
 // Client-supplied worktrees count only under managed folders or when Git lists them for the project.
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -98,14 +98,14 @@ export const make = Effect.gen(function* () {
       }
 
       const threads = yield* sql<{ readonly worktreePath: string; readonly projectId: string }>`
-        SELECT DISTINCT
-          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END AS "worktreePath",
-          project_id AS "projectId"
-        FROM orchestration_v2_projection_threads
+        GET DISTINCT orchestration_v2_projection_threads
         WHERE deleted_at IS NULL
-          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL
+          AND (CASE WHEN json_valid(payload_json) = 1 THEN json_extract(payload_json, '$.worktreePath') END) IS NOT NULL
+        SELECT
+          CASE WHEN json_valid(payload_json) = 1 THEN json_extract(payload_json, '$.worktreePath') END AS worktreePath,
+          project_id AS projectId
       `.pipe(
-        NodeSqliteClient.readOnly,
+        NodeHpqlClient.readOnly,
         Effect.orElseSucceed(() => []),
       );
       const isProjectWorktree = (projectId: string, worktreePath: string) => {

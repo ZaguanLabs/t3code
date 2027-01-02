@@ -1,6 +1,21 @@
-import { backgroundCompactionDescription } from "@t3tools/client-runtime/contract-labels";
+import {
+  backgroundCompactionDescription,
+  hpqlStorageActiveNote,
+  hpqlStorageConfirmAction,
+  hpqlStorageConfirmMessage,
+  hpqlStorageConfirmTitle,
+  hpqlStorageDescription,
+  hpqlStorageDisableConfirmAction,
+  hpqlStorageDisableConfirmMessage,
+  hpqlStorageDisableConfirmTitle,
+  hpqlStoragePendingDisableNote,
+  hpqlStoragePendingEnableNote,
+  hpqlStorageTitle,
+  resolveHpqlStorageState,
+} from "@t3tools/client-runtime/contract-labels";
 import { T, useGT, useMessages } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { Notice } from "../../components/ui/Notice";
 import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
@@ -79,6 +94,7 @@ export function SettingsLabsRouteScreen() {
           setting="deleteOldToolCalls"
           description={gt`Permanently delete outdated tool calls from old threads.`}
         />
+        <HpqlStorageSection />
         <MachineBetaSection
           title={gt`Background compaction`}
           icon="arrow.down.right.and.arrow.up.left"
@@ -416,6 +432,84 @@ function MachineBetaSection({
         })}
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">{description}</Text>
+    </View>
+  );
+}
+
+/** Per-machine HPQL storage toggle (SQLite migrates to HPQL, but there is no HPQL -> SQLite migration). */
+function HpqlStorageSection() {
+  const gt = useGT();
+  const m = useMessages();
+  const { environments } = useEnvironments();
+  const supported = environments.filter(
+    (environment): environment is SettingsTarget =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig != null &&
+      environment.serverConfig.environment.capabilities.hpqlStorage === true,
+  );
+  const writable = useEnvironmentsWithScope(supported, AuthSettingsWriteScope);
+  const saveSetting = useEnvironmentSettingSave("useHpqlStorage beta update");
+  if (supported.length === 0) return null;
+  return (
+    <View className="gap-3">
+      <SettingsSection title={gt`Beta: ${{ feature: m(hpqlStorageTitle) }}`}>
+        {supported.map((environment) => {
+          const policy = environment.serverConfig.managedPolicy;
+          const managed = isManagedSettingPath(policy, "useHpqlStorage");
+          const state = resolveHpqlStorageState({
+            capabilities: environment.serverConfig.environment.capabilities,
+            settings: environment.serverConfig.settings,
+          });
+          const subtitle = managed
+            ? gt`Managed by ${{ organization: policy?.organization }}.`
+            : state.pendingDisable
+              ? m(hpqlStoragePendingDisableNote)
+              : state.pendingEnable
+                ? m(hpqlStoragePendingEnableNote)
+                : state.active
+                  ? m(hpqlStorageActiveNote)
+                  : undefined;
+          const save = (useHpqlStorage: boolean) =>
+            void saveSetting(environment, { useHpqlStorage });
+          return (
+            <SettingsSwitchRow
+              key={environment.environmentId}
+              icon="internaldrive"
+              label={environment.label}
+              {...(subtitle === undefined ? {} : { subtitle })}
+              value={state.enabled}
+              disabled={managed || !writable.has(environment.environmentId)}
+              onValueChange={(value) => {
+                if (value) {
+                  if (state.active) {
+                    save(true);
+                    return;
+                  }
+                  void Dialog.confirm({
+                    title: m(hpqlStorageConfirmTitle),
+                    message: m(hpqlStorageConfirmMessage),
+                    confirmText: m(hpqlStorageConfirmAction),
+                    onConfirm: () => save(true),
+                  });
+                  return;
+                }
+                if (!state.active) {
+                  save(false);
+                  return;
+                }
+                void Dialog.confirm({
+                  title: m(hpqlStorageDisableConfirmTitle),
+                  message: m(hpqlStorageDisableConfirmMessage),
+                  confirmText: m(hpqlStorageDisableConfirmAction),
+                  destructive: true,
+                  onConfirm: () => save(false),
+                });
+              }}
+            />
+          );
+        })}
+      </SettingsSection>
+      <Text className="px-2 text-sm text-foreground-muted">{m(hpqlStorageDescription)}</Text>
     </View>
   );
 }

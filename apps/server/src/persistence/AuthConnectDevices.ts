@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -73,10 +73,14 @@ export const make = Effect.gen(function* () {
     Request: TrustInput,
     execute: ({ proofKeyThumbprint, client, approvedAt }) =>
       sql`
-        INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
-        VALUES (${proofKeyThumbprint}, ${client}, ${approvedAt})
-        ON CONFLICT (proof_key_thumbprint) DO UPDATE
-          SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)
+        PUT auth_connect_devices {
+          proof_key_thumbprint: ${proofKeyThumbprint},
+          client_json: ${client},
+          approved_at: ${approvedAt}
+        }
+        ON CONFLICT (proof_key_thumbprint) UPDATE {
+          client_json: COALESCE(VALUES(client_json), auth_connect_devices.client_json)
+        }
       `,
   });
 
@@ -85,18 +89,19 @@ export const make = Effect.gen(function* () {
     Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
     execute: ({ pairingLinkId, approvedAt }) =>
       sql`
-        INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
-        SELECT proof_key_thumbprint, requested_client_json, ${approvedAt}
-        FROM auth_pairing_links
+        PUT auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
+        FROM GET auth_pairing_links
         WHERE id = ${pairingLinkId}
           AND requires_connect_approval = 1
           AND proof_key_thumbprint IS NOT NULL
           AND revoked_at IS NULL
           AND consumed_at IS NULL
           AND expires_at > ${approvedAt}
-        ON CONFLICT (proof_key_thumbprint) DO UPDATE
-          SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)
-        RETURNING proof_key_thumbprint AS "proofKeyThumbprint"
+        SELECT proof_key_thumbprint, requested_client_json, ${approvedAt}
+        ON CONFLICT (proof_key_thumbprint) UPDATE {
+          client_json: COALESCE(VALUES(client_json), auth_connect_devices.client_json)
+        }
+        RETURN proof_key_thumbprint AS proofKeyThumbprint
       `,
   });
 
@@ -105,9 +110,9 @@ export const make = Effect.gen(function* () {
     Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
     execute: ({ proofKeyThumbprint }) =>
       sql`
-        SELECT proof_key_thumbprint AS "proofKeyThumbprint"
-        FROM auth_connect_devices
+        GET auth_connect_devices
         WHERE proof_key_thumbprint = ${proofKeyThumbprint}
+        SELECT proof_key_thumbprint AS proofKeyThumbprint
       `,
   });
 
@@ -116,12 +121,12 @@ export const make = Effect.gen(function* () {
     Result: AuthConnectDeviceRecord,
     execute: () =>
       sql`
-        SELECT
-          proof_key_thumbprint AS "proofKeyThumbprint",
-          client_json AS "client",
-          approved_at AS "approvedAt"
-        FROM auth_connect_devices
+        GET auth_connect_devices SCAN
         ORDER BY approved_at DESC, proof_key_thumbprint
+        SELECT
+          proof_key_thumbprint AS proofKeyThumbprint,
+          client_json AS client,
+          approved_at AS approvedAt
       `,
   });
 
@@ -130,9 +135,9 @@ export const make = Effect.gen(function* () {
     Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
     execute: ({ proofKeyThumbprint }) =>
       sql`
-        DELETE FROM auth_connect_devices
+        DELETE auth_connect_devices
         WHERE proof_key_thumbprint = ${proofKeyThumbprint}
-        RETURNING proof_key_thumbprint AS "proofKeyThumbprint"
+        RETURN proof_key_thumbprint AS proofKeyThumbprint
       `,
   });
 
@@ -141,9 +146,9 @@ export const make = Effect.gen(function* () {
     Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
     execute: ({ keepProofKeyThumbprint }) =>
       sql`
-        DELETE FROM auth_connect_devices
+        DELETE auth_connect_devices SCAN
         WHERE proof_key_thumbprint IS NOT ${keepProofKeyThumbprint}
-        RETURNING proof_key_thumbprint AS "proofKeyThumbprint"
+        RETURN proof_key_thumbprint AS proofKeyThumbprint
       `,
   });
 
@@ -159,14 +164,14 @@ export const make = Effect.gen(function* () {
 
   const isTrusted: AuthConnectDeviceRepository["Service"]["isTrusted"] = (proofKeyThumbprint) =>
     isTrustedRow({ proofKeyThumbprint }).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.map((rows) => rows.length > 0),
       Effect.mapError(sqlError("AuthConnectDeviceRepository.isTrusted")),
     );
 
   const list: AuthConnectDeviceRepository["Service"]["list"] = () =>
     listRows(undefined).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(sqlError("AuthConnectDeviceRepository.list")),
     );
 

@@ -1,5 +1,5 @@
 import * as Context from "effect/Context";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -44,9 +44,9 @@ const make = Effect.gen(function* () {
     Result: GuideRow,
     execute: ({ host, repository, number }) =>
       sql`
-        SELECT guide_json AS "guide"
-        FROM pull_request_review_guides
+        GET pull_request_review_guides
         WHERE host = ${host} AND repository = ${repository} AND number = ${number}
+        SELECT guide_json AS guide
       `,
   });
   const encodeGuide = Schema.encodeEffect(Schema.fromJsonString(PullRequestReviewGuide));
@@ -54,7 +54,7 @@ const make = Effect.gen(function* () {
   return PullRequestReviewGuideRepository.of({
     get: Effect.fn("PullRequestReviewGuideRepository.get")(function (key) {
       return findGuide(key).pipe(
-        NodeSqliteClient.readOnly,
+        NodeHpqlClient.readOnly,
         Effect.map(Option.map((row) => row.guide)),
         Effect.mapError((cause) =>
           Schema.isSchemaError(cause)
@@ -70,9 +70,15 @@ const make = Effect.gen(function* () {
         ),
         Effect.flatMap((guideJson) =>
           sql`
-            INSERT INTO pull_request_review_guides (host, repository, number, guide_json)
-            VALUES (${key.host}, ${key.repository}, ${key.number}, ${guideJson})
-            ON CONFLICT (host, repository, number) DO UPDATE SET guide_json = excluded.guide_json
+            PUT pull_request_review_guides {
+              host: ${key.host},
+              repository: ${key.repository},
+              number: ${key.number},
+              guide_json: ${guideJson}
+            }
+            ON CONFLICT (host, repository, number) UPDATE {
+              guide_json: VALUES(guide_json)
+            }
           `.pipe(
             Effect.mapError(
               (cause) => new PersistenceSqlError({ operation: "putPullRequestReviewGuide", cause }),

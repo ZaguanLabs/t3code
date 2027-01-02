@@ -7,6 +7,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Quiescence from "@t3tools/shared/Quiescence";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -152,6 +153,89 @@ const run = Effect.fn("Story.run")(function* (
   const sessions = Context.get(runtime, ProviderSessionManager.ProviderSessionManagerV2);
   const sql = Context.get(runtime, SqlClient.SqlClient);
   const previewActivity = Context.get(runtime, PreviewAgentActivity.PreviewAgentActivity);
+  let failStorageWrites = false;
+  const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
+  if (hpqlDb !== undefined) {
+    const origBegin = hpqlDb.beginTransaction.bind(hpqlDb);
+    const origPrepare = hpqlDb.prepare.bind(hpqlDb);
+    const origExecute = hpqlDb.execute.bind(hpqlDb);
+    const origQuery = hpqlDb.query.bind(hpqlDb);
+    const origExecuteMany = hpqlDb.executeMany?.bind(hpqlDb);
+    const eventInsertStmts = new WeakSet<object>();
+    const diskFullError = () =>
+      Object.assign(new Error("database or disk is full"), { code: "STORAGE" });
+    const isEventInsert = (stmt: unknown) =>
+      (typeof stmt === "string" && /\bPUT\s+orchestration_events\b/i.test(stmt)) ||
+      (typeof stmt === "object" && stmt !== null && eventInsertStmts.has(stmt));
+    hpqlDb.prepare = ((statement) => {
+      const prepared = origPrepare(statement);
+      if (/\bPUT\s+orchestration_events\b/i.test(statement)) {
+        eventInsertStmts.add(prepared);
+        const origPrepExec = prepared.execute.bind(prepared);
+        const origPrepQuery = prepared.query.bind(prepared);
+        prepared.execute = ((params, qOpts) => {
+          if (failStorageWrites) throw diskFullError();
+          return origPrepExec(params, qOpts);
+        }) as typeof prepared.execute;
+        prepared.query = ((params, qOpts) => {
+          if (failStorageWrites) throw diskFullError();
+          return origPrepQuery(params, qOpts);
+        }) as typeof prepared.query;
+      }
+      return prepared;
+    }) as typeof hpqlDb.prepare;
+    hpqlDb.execute = ((statement, params, opts) => {
+      if (failStorageWrites && isEventInsert(statement)) throw diskFullError();
+      return origExecute(statement, params, opts);
+    }) as typeof hpqlDb.execute;
+    hpqlDb.query = ((statement, params, opts) => {
+      if (failStorageWrites && isEventInsert(statement)) throw diskFullError();
+      return origQuery(statement, params, opts);
+    }) as typeof hpqlDb.query;
+    if (origExecuteMany !== undefined) {
+      hpqlDb.executeMany = ((items, opts) => {
+        if (failStorageWrites && items.some((item) => isEventInsert(item.stmt))) {
+          throw diskFullError();
+        }
+        return origExecuteMany(items, opts);
+      }) as NonNullable<typeof hpqlDb.executeMany>;
+    }
+    hpqlDb.beginTransaction = ((opts) => {
+      const tx = origBegin(opts);
+      const origTxExecute = tx.execute.bind(tx);
+      const origTxQuery = tx.query.bind(tx);
+      const origTxExecutePrepared = tx.executePrepared.bind(tx);
+      const origTxQueryPrepared = tx.queryPrepared?.bind(tx);
+      const origTxExecuteMany = tx.executeMany?.bind(tx);
+      tx.execute = ((statement, params, qOpts) => {
+        if (failStorageWrites && isEventInsert(statement)) throw diskFullError();
+        return origTxExecute(statement, params, qOpts);
+      }) as typeof tx.execute;
+      tx.query = ((statement, params, qOpts) => {
+        if (failStorageWrites && isEventInsert(statement)) throw diskFullError();
+        return origTxQuery(statement, params, qOpts);
+      }) as typeof tx.query;
+      tx.executePrepared = ((stmt, params, qOpts) => {
+        if (failStorageWrites && isEventInsert(stmt)) throw diskFullError();
+        return origTxExecutePrepared(stmt, params, qOpts);
+      }) as typeof tx.executePrepared;
+      if (origTxQueryPrepared !== undefined) {
+        tx.queryPrepared = ((stmt, params, qOpts) => {
+          if (failStorageWrites && isEventInsert(stmt)) throw diskFullError();
+          return origTxQueryPrepared(stmt, params, qOpts);
+        }) as NonNullable<typeof tx.queryPrepared>;
+      }
+      if (origTxExecuteMany !== undefined) {
+        tx.executeMany = ((items, qOpts) => {
+          if (failStorageWrites && items.some((item) => isEventInsert(item.stmt))) {
+            throw diskFullError();
+          }
+          return origTxExecuteMany(items, qOpts);
+        }) as NonNullable<typeof tx.executeMany>;
+      }
+      return tx;
+    }) as typeof hpqlDb.beginTransaction;
+  }
 
   if (captainReactor) {
     const reactor = yield* Layer.build(
@@ -469,22 +553,21 @@ const run = Effect.fn("Story.run")(function* (
       }
       case "FailWrites": {
         if (step.failing === "completion") {
+          failStorageWrites = false;
           yield* sql`CREATE TRIGGER story_fail_writes BEFORE INSERT ON orchestration_v2_projection_turn_items
             WHEN NEW.type='command_execution' AND NEW.status='completed'
-            BEGIN SELECT RAISE(ABORT, 'refused completion'); END`.pipe(Effect.orDie);
+            BEGIN GET json_each('[null]') SELECT RAISE(ABORT, 'refused completion'); END`.pipe(
+            Effect.orDie,
+          );
         } else if (step.failing === "refused") {
+          failStorageWrites = false;
           yield* sql`CREATE TRIGGER story_fail_writes BEFORE INSERT ON orchestration_events
-            BEGIN SELECT RAISE(ABORT, 'refused'); END`.pipe(Effect.orDie);
+            BEGIN GET json_each('[null]') SELECT RAISE(ABORT, 'refused'); END`.pipe(Effect.orDie);
         } else if (step.failing) {
-          // The page cap is clamped to the current size, so the trigger's blob cannot fit.
-          yield* sql`CREATE TABLE story_disk (bytes BLOB)`.pipe(Effect.orDie);
-          yield* sql`CREATE TRIGGER story_fail_writes BEFORE INSERT ON orchestration_events
-            BEGIN INSERT INTO story_disk VALUES (zeroblob(16777216)); END`.pipe(Effect.orDie);
-          yield* sql`PRAGMA max_page_count = 1`.pipe(Effect.orDie);
+          failStorageWrites = true;
         } else {
-          yield* sql`PRAGMA max_page_count = 1073741823`.pipe(Effect.orDie);
-          yield* sql`DROP TRIGGER story_fail_writes`.pipe(Effect.orDie);
-          yield* sql`DROP TABLE IF EXISTS story_disk`.pipe(Effect.orDie);
+          failStorageWrites = false;
+          yield* sql`DROP TRIGGER IF EXISTS story_fail_writes`.pipe(Effect.orDie);
         }
         return;
       }
@@ -572,10 +655,10 @@ const run = Effect.fn("Story.run")(function* (
       readonly attempt_count: number;
       readonly last_error: string | null;
     }>`
-      SELECT effect_type, status, attempt_count, last_error
-      FROM orchestration_v2_effect_outbox
+      GET orchestration_v2_effect_outbox SCAN
       WHERE status = 'failed'
          OR (status != 'cancelled' AND attempt_count > 0 AND last_error IS NOT NULL)
+      SELECT effect_type, status, attempt_count, last_error
     `.pipe(Effect.orDie);
     const failed = failedEffects.filter((row) => !expectedFailedEffects.includes(row.effect_type));
     if (failed.length > 0) {

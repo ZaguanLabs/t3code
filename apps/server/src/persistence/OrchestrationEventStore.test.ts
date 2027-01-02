@@ -216,8 +216,10 @@ layer("OrchestrationEventStore", (it) => {
       yield* store.appendAgentEvents({ events });
 
       const stored = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_events
-        WHERE stream_id = ${threadId} ORDER BY sequence ASC
+        GET orchestration_events SCAN
+        WHERE stream_id = ${threadId}
+        ORDER BY sequence ASC
+        SELECT payload_json
       `;
       assert.deepEqual(
         stored.map((row) => row.payload_json.includes(prompt)),
@@ -289,7 +291,7 @@ layer("OrchestrationEventStore", (it) => {
         .pipe(Effect.flip);
       assert.equal(rolledBack, "rollback");
       const rowsAfterRollback = yield* sql`
-        SELECT sequence FROM orchestration_events WHERE stream_id = ${threadId}
+        GET orchestration_events SCAN WHERE stream_id = ${threadId} SELECT sequence
       `;
       assert.deepEqual(rowsAfterRollback, []);
 
@@ -303,9 +305,12 @@ layer("OrchestrationEventStore", (it) => {
         readonly prompt: string | null;
         readonly prompt_sequence: number | null;
       }>`
-        SELECT json_extract(payload_json, '$.prompt') AS prompt,
+        GET orchestration_events SCAN
+        WHERE stream_id = ${threadId}
+        ORDER BY sequence
+        SELECT
+          json_extract(payload_json, '$.prompt') AS prompt,
           json_extract(payload_json, '$.promptSequence') AS prompt_sequence
-        FROM orchestration_events WHERE stream_id = ${threadId} ORDER BY sequence
       `;
       assert.deepEqual(stored, [
         { prompt: event.payload.prompt, prompt_sequence: null },
@@ -339,14 +344,19 @@ layer("OrchestrationEventStore", (it) => {
         readonly version?: number;
       }) {
         const rows = yield* sql<{ readonly sequence: number }>`
-          INSERT INTO orchestration_events (
-            event_id, aggregate_kind, stream_id, stream_version, event_type,
-            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-          ) VALUES (
-            ${input.id}, 'thread', ${input.threadId ?? threadId},
-            ${streamVersion++}, ${input.type ?? "thread.metadata-updated"},
-            '2026-09-04T00:00:00.000Z', 'server', ${input.payload}, '{}', ${input.version ?? 2}
-          ) RETURNING sequence
+          PUT orchestration_events {
+            event_id: ${input.id},
+            aggregate_kind: 'thread',
+            stream_id: ${input.threadId ?? threadId},
+            stream_version: ${streamVersion++},
+            event_type: ${input.type ?? "thread.metadata-updated"},
+            occurred_at: '2026-09-04T00:00:00.000Z',
+            actor_kind: 'server',
+            payload_json: ${input.payload},
+            metadata_json: '{}',
+            application_event_version: ${input.version ?? 2}
+          }
+          RETURN sequence
         `;
         return rows[0]!.sequence;
       });
@@ -412,13 +422,19 @@ layer("OrchestrationEventStore", (it) => {
           payload: string,
         ) {
           const [row] = yield* sql<{ sequence: number }>`
-          INSERT INTO orchestration_events (
-            event_id, aggregate_kind, stream_id, stream_version, event_type,
-            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-          ) VALUES (
-            ${`${streamId}:${version}`}, ${aggregateKind}, ${streamId}, ${version}, ${eventType},
-            ${now}, 'server', ${payload}, '{}', 2
-          ) RETURNING sequence
+          PUT orchestration_events {
+            event_id: ${`${streamId}:${version}`},
+            aggregate_kind: ${aggregateKind},
+            stream_id: ${streamId},
+            stream_version: ${version},
+            event_type: ${eventType},
+            occurred_at: ${now},
+            actor_kind: 'server',
+            payload_json: ${payload},
+            metadata_json: '{}',
+            application_event_version: 2
+          }
+          RETURN sequence
         `;
           return row!.sequence;
         });

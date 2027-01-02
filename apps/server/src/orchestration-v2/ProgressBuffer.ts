@@ -1,4 +1,4 @@
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Cause from "effect/Cause";
 import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2StoredEvent } from "@t3tools/contracts/orchestrationV2";
@@ -39,17 +39,22 @@ export const view = Context.Reference<ReadonlyArray<Stored> | undefined>("t3/pro
 const rejected = (error: unknown): boolean => {
   if (
     SqlError.isSqlError(error) &&
-    (error.reason._tag === "UniqueViolation" || error.reason._tag === "ConstraintError")
+    (error.reason._tag === "UniqueViolation" ||
+      error.reason._tag === "ConstraintError" ||
+      error.reason.message.includes("malformed JSON"))
   )
     return true;
   // Also isolate bad JSON, oversized values and an FTS trigger refusing a row.
   // Unknown failures (including a lost database worker) must keep progress pending.
-  if (error instanceof Error && "errcode" in error && typeof error.errcode === "number") {
-    return (
-      error.errcode === 267 ||
-      (error.errcode & 0xff) === 18 ||
-      (error.errcode === 1 && error.message.includes("malformed JSON"))
-    );
+  if (error instanceof Error) {
+    if (error.message.includes("malformed JSON")) return true;
+    if ("errcode" in error && typeof error.errcode === "number") {
+      return (
+        error.errcode === 267 ||
+        (error.errcode & 0xff) === 18 ||
+        (error.errcode === 1 && error.message.includes("malformed JSON"))
+      );
+    }
   }
   return error instanceof Error && error.cause !== undefined && rejected(error.cause);
 };
@@ -100,10 +105,9 @@ export const make = Effect.fn("ProgressBuffer.make")(function* (
     // Never replay those records over a later durable change (in particular, Stop).
     const heads = new Map(
       (yield* sql<{ thread_id: ThreadId; last_sequence: number }>`
-      SELECT thread_id,last_sequence FROM orchestration_v2_projection_threads
-      WHERE thread_id IN ${sql.in([...new Set(captured.map((entry) => entry.stored.event.threadId))])}`).map(
-        (row) => [row.thread_id, row.last_sequence],
-      ),
+      GET orchestration_v2_projection_threads
+      WHERE thread_id IN ${sql.in([...new Set(captured.map((entry) => entry.stored.event.threadId))])}
+      SELECT thread_id, last_sequence`).map((row) => [row.thread_id, row.last_sequence]),
     );
     const entries = captured.filter(
       ({ stored }) => stored.sequence > (heads.get(stored.event.threadId) ?? 0),
@@ -128,8 +132,9 @@ export const make = Effect.fn("ProgressBuffer.make")(function* (
                       Effect.catchIf(rejected, (cause) =>
                         Effect.gen(function* () {
                           failed.push({ entry, cause });
-                          yield* sql`UPDATE orchestration_v2_projection_threads SET last_sequence = ${entry.stored.sequence}
-                     WHERE thread_id = ${entry.stored.event.threadId}`;
+                          yield* sql`UPDATE orchestration_v2_projection_threads
+                     WHERE thread_id = ${entry.stored.event.threadId}
+                     SET last_sequence = ${entry.stored.sequence}`;
                         }),
                       ),
                     ),
@@ -181,15 +186,29 @@ export const make = Effect.fn("ProgressBuffer.make")(function* (
       if (!size || (yield* writing)) return;
       if (id === undefined) return yield* commit(save());
       // Fork ancestry is immutable. Reads of unrelated threads need no writer lock.
-      const sources = yield* sql<{ thread_id: ThreadId }>`
-        WITH RECURSIVE history(thread_id) AS (
-          SELECT ${id}
-          UNION
-          SELECT json_extract(t.payload_json, '$.forkedFrom.threadId')
-          FROM orchestration_v2_projection_threads t JOIN history h ON t.thread_id = h.thread_id
-          WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
-        ) SELECT thread_id FROM history`.pipe(NodeSqliteClient.readOnly);
-      const ids = sources.map((row) => row.thread_id);
+      const ids: Array<ThreadId> = [];
+      const seen = new Set<ThreadId>();
+      let current: ThreadId | null = id;
+      while (current !== null && !seen.has(current)) {
+        seen.add(current);
+        ids.push(current);
+        const rows: ReadonlyArray<{
+          readonly fork_type: string | null;
+          readonly fork_thread_id: ThreadId | null;
+        }> = yield* sql<{
+          readonly fork_type: string | null;
+          readonly fork_thread_id: ThreadId | null;
+        }>`
+          GET orchestration_v2_projection_threads
+          WHERE thread_id = ${current}
+          LIMIT 1
+          SELECT
+            json_extract(payload_json, '$.forkedFrom.type') AS fork_type,
+            json_extract(payload_json, '$.forkedFrom.threadId') AS fork_thread_id
+        `.pipe(NodeHpqlClient.readOnly);
+        const parent = rows[0];
+        current = parent?.fork_type === "run" ? parent.fork_thread_id : null;
+      }
       if (ids.some((source) => pending.has(source))) yield* commit(save(ids));
     },
     (effect, _id?: ThreadId) =>

@@ -67,9 +67,18 @@ export class PersistenceDecodeError extends Schema.TaggedError<PersistenceDecode
   }
 }
 
-function sqliteCondition(cause: unknown): string | undefined {
+function driverCondition(cause: unknown): string | undefined {
   let value = cause;
   for (let depth = 0; depth < 4 && Predicate.isObject(value); depth += 1) {
+    if (
+      "code" in value &&
+      typeof value.code === "string" &&
+      /^(?:SYNTAX|UNINDEXED|TYPE_MISMATCH|CONSTRAINT|CONFLICT|CRYPTO|AUTH|STORAGE|CORRUPT|RESOURCE_LIMIT|TX_STATE)$/.test(
+        value.code,
+      )
+    ) {
+      return `HPQL(${value.code})`;
+    }
     if (
       "errcode" in value &&
       typeof value.errcode === "number" &&
@@ -86,7 +95,7 @@ function sqliteCondition(cause: unknown): string | undefined {
 // Keep rejected payloads out of diagnostics; report only schema issue tags or normalized driver conditions.
 function describeSqlCause(cause: unknown): string | undefined {
   if (Schema.isSchemaError(cause)) return summarizeSchemaIssue(cause.issue);
-  return sqliteCondition(cause);
+  return driverCondition(cause);
 }
 
 export function toPersistenceSqlError(operation: string) {

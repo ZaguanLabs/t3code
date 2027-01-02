@@ -33,32 +33,19 @@ describe("persistence error correlation", () => {
       const scopesPayload = "pairing-scopes-secret-sentinel";
 
       yield* sql`
-        INSERT INTO auth_pairing_links (
-          id,
-          credential,
-          method,
-          scopes,
-          subject,
-          label,
-          proof_key_thumbprint,
-          created_at,
-          expires_at,
-          consumed_at,
-          revoked_at
-        )
-        VALUES (
-          ${id},
-          ${credential},
-          ${"one-time-token"},
-          ${scopesPayload},
-          ${subject},
-          NULL,
-          NULL,
-          ${DateTime.formatIso(issuedAt)},
-          ${DateTime.formatIso(expiresAt)},
-          NULL,
-          NULL
-        )
+        PUT auth_pairing_links {
+          id: ${id},
+          credential: ${credential},
+          method: ${"one-time-token"},
+          scopes: ${scopesPayload},
+          subject: ${subject},
+          label: NULL,
+          proof_key_thumbprint: NULL,
+          created_at: ${DateTime.formatIso(issuedAt)},
+          expires_at: ${DateTime.formatIso(expiresAt)},
+          consumed_at: NULL,
+          revoked_at: NULL
+        }
       `;
 
       const decodeError = yield* Effect.flip(pairingLinks.getByCredential({ credential }));
@@ -110,28 +97,17 @@ describe("persistence error correlation", () => {
       const lastSeenAt = "2026-06-20T00:00:00.000Z";
 
       yield* sql`
-        INSERT INTO provider_session_runtime (
-          thread_id,
-          provider_name,
-          provider_instance_id,
-          adapter_key,
-          runtime_mode,
-          status,
-          last_seen_at,
-          resume_cursor_json,
-          runtime_payload_json
-        )
-        VALUES (
-          ${threadId},
-          ${"codex"},
-          NULL,
-          ${"codex"},
-          ${"invalid-runtime-mode"},
-          ${"running"},
-          ${lastSeenAt},
-          NULL,
-          ${`{"secret":"${runtimePayload}"}`}
-        )
+        PUT provider_session_runtime {
+          thread_id: ${threadId},
+          provider_name: ${"codex"},
+          provider_instance_id: NULL,
+          adapter_key: ${"codex"},
+          runtime_mode: ${"invalid-runtime-mode"},
+          status: ${"running"},
+          last_seen_at: ${lastSeenAt},
+          resume_cursor_json: NULL,
+          runtime_payload_json: ${`{"secret":"${runtimePayload}"}`}
+        }
       `;
 
       const validThreadId = ThreadId.make("thread-valid");

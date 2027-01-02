@@ -14,6 +14,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -476,7 +477,7 @@ const seedCodexHistory = (input: {
       status: "running",
       modelSelection: selection,
     };
-    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts ${sql.insert({
+    yield* sql`PUT orchestration_v2_projection_run_attempts ${sql.insert({
       attempt_id: run.activeAttemptId,
       thread_id: `thread-${id}`,
       run_id: run.id,
@@ -488,7 +489,7 @@ const seedCodexHistory = (input: {
       status: "completed",
       payload_json: encodeUnknownJsonString({ nativeThreadId: input.sessionId ?? "session" }),
     })}`;
-    yield* sql`INSERT INTO orchestration_v2_projection_provider_turns ${sql.insert({
+    yield* sql`PUT orchestration_v2_projection_provider_turns ${sql.insert({
       provider_turn_id: `turn-${id}`,
       thread_id: `thread-${id}`,
       provider_thread_id: `provider-thread-${id}`,
@@ -505,7 +506,7 @@ const seedCodexHistory = (input: {
       options: [{ id: "serviceTier", value: "ultrafast" }],
     };
     // These selections disagree so reading the current projection or the wrong event is visible.
-    yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+    yield* sql`PUT orchestration_v2_projection_runs ${sql.insert({
       run_id: run.id,
       thread_id: `thread-${id}`,
       ordinal: 1,
@@ -525,7 +526,7 @@ const seedCodexHistory = (input: {
       run,
       { ...run, modelSelection: changedSelection },
     ].entries()) {
-      yield* sql`INSERT INTO orchestration_events ${sql.insert({
+      yield* sql`PUT orchestration_events ${sql.insert({
         event_id: `event-${id}-${index}`,
         aggregate_kind: "thread",
         stream_id: `thread-${id}`,
@@ -565,7 +566,7 @@ const seedCursorTurn = (input: {
       status: "running",
       modelSelection: { instanceId, model: "grok-4.7" },
     };
-    yield* sql`INSERT INTO orchestration_v2_projection_provider_threads ${sql.insert({
+    yield* sql`PUT orchestration_v2_projection_provider_threads ${sql.insert({
       ...owner,
       provider_thread_id: providerThreadId,
       driver: "cursor",
@@ -573,7 +574,7 @@ const seedCursorTurn = (input: {
       updated_at: at(input.startedAtMs),
       payload_json: encodeUnknownJsonString({ nativeThreadRef: { nativeId: input.sessionId } }),
     })}`;
-    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts ${sql.insert({
+    yield* sql`PUT orchestration_v2_projection_run_attempts ${sql.insert({
       ...owner,
       attempt_id: run.activeAttemptId,
       run_id: run.id,
@@ -583,7 +584,7 @@ const seedCursorTurn = (input: {
       status: "completed",
       payload_json: encodeUnknownJsonString({ nativeThreadId: input.sessionId }),
     })}`;
-    yield* sql`INSERT INTO orchestration_v2_projection_provider_turns ${sql.insert({
+    yield* sql`PUT orchestration_v2_projection_provider_turns ${sql.insert({
       provider_turn_id: `turn-${id}`,
       thread_id: owner.thread_id,
       provider_thread_id: providerThreadId,
@@ -606,7 +607,7 @@ const seedCursorTurn = (input: {
       }),
     })}`;
     if (input.deleted) {
-      yield* sql`INSERT INTO orchestration_events ${sql.insert({
+      yield* sql`PUT orchestration_events ${sql.insert({
         event_id: `event-${id}`,
         aggregate_kind: "thread",
         stream_id: owner.thread_id,
@@ -619,7 +620,7 @@ const seedCursorTurn = (input: {
         payload_json: encodeUnknownJsonString(run),
       })}`;
     } else {
-      yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+      yield* sql`PUT orchestration_v2_projection_runs ${sql.insert({
         ...owner,
         run_id: run.id,
         ordinal: 1,
@@ -652,8 +653,8 @@ describe("Codex usage history", () => {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`
         UPDATE orchestration_events
-        SET payload_json = json_remove(payload_json, '$.modelSelection')
         WHERE event_id = 'event-missing-first-2'
+        SET payload_json = json_remove(payload_json, '$.modelSelection')
       `;
       const requests = [
         "fast",
@@ -678,17 +679,12 @@ describe("Codex usage history", () => {
       );
       assert.strictEqual(statements.length, 1);
       const [query, params] = statements[0]!;
-      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${query}`,
-        params,
-      ))
-        .map((row) => row.detail)
-        .join("\n");
-      assert.notInclude(plan, "CORRELATED SCALAR SUBQUERY");
-      assert.match(
-        plan,
-        /SEARCH event USING INDEX orchestration_events_v2_run_updated_idx \(stream_id=\?\)/,
+      const plan = NodeHpqlClient.getHpqlDatabase(sql)!.explain!(
+        query,
+        params as ReadonlyArray<NodeHpqlClient.HpqlValue>,
       );
+      assert.notInclude(plan, "FULL_SCAN");
+      assert.include(plan, "CTE first_running_selections");
     }).pipe(Effect.provide(historyLayer)),
   );
 });
@@ -1064,7 +1060,7 @@ describe("UsageService", () => {
             await NodeFSP.rm(fastPath);
             await NodeFSP.rm(ultraPath);
           });
-          yield* sql`DELETE FROM orchestration_events`;
+          yield* sql`DELETE orchestration_events SCAN WHERE true`;
           const deleted = yield* UsageService.make;
           verify(yield* deleted.readSummary(WINDOW), 49, 132);
         }).pipe(
@@ -4811,13 +4807,27 @@ describe("UsageService", () => {
         const thread = (id: string) =>
           encodeUnknownJsonString({ nativeThreadRef: { nativeId: file(id) } });
         yield* sql`
-          INSERT INTO orchestration_v2_projection_provider_threads
-            (provider_thread_id, thread_id, provider, driver, status, updated_at, payload_json)
-          VALUES
-            ('pi-thread', 'thread', 'my-pi', 'pi', 'idle', '2026-08-01T10:00:00Z', ${thread("ran-by-t3")}),
-            ('claude-thread', 'thread', 'claudeAgent', 'claudeAgent', 'idle', '2026-08-01T10:00:00Z', ${thread("ran-in-terminal")})
+          PUT orchestration_v2_projection_provider_threads
+            {
+              provider_thread_id: 'pi-thread',
+              thread_id: 'thread',
+              provider: 'my-pi',
+              driver: 'pi',
+              status: 'idle',
+              updated_at: '2026-08-01T10:00:00Z',
+              payload_json: ${thread("ran-by-t3")}
+            },
+            {
+              provider_thread_id: 'claude-thread',
+              thread_id: 'thread',
+              provider: 'claudeAgent',
+              driver: 'claudeAgent',
+              status: 'idle',
+              updated_at: '2026-08-01T10:00:00Z',
+              payload_json: ${thread("ran-in-terminal")}
+            }
         `;
-        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts ${sql.insert({
+        yield* sql`PUT orchestration_v2_projection_run_attempts ${sql.insert({
           attempt_id: "attempt",
           thread_id: "thread",
           run_id: "run",

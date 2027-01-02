@@ -54,7 +54,7 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
         yield* registry.getProviderMaintenanceCapabilitiesForInstance(instanceId, next.driver),
       ) ?? instanceId;
     if (compatibility === "broken" || compatibility === "unsupported") {
-      yield* sql`DELETE FROM provider_auto_update_releases WHERE installation = ${installation}`;
+      yield* sql`DELETE provider_auto_update_releases WHERE installation = ${installation}`;
       continue;
     }
     if (skippedInstallations.has(installation)) continue;
@@ -63,14 +63,23 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
     // changes, or comes back, its day starts again. A failed install is retried once, a day later.
     // Stored, because a server that is closed every day never runs for a whole day.
     let [release] = yield* sql<{ version: string; installAt: number; attempts: number }>`
-      SELECT version, install_at AS "installAt", attempts
-      FROM provider_auto_update_releases WHERE installation = ${installation}`;
+      GET provider_auto_update_releases
+      WHERE installation = ${installation}
+      SELECT version, install_at AS installAt, attempts`;
     if (release?.version !== latest) {
       release = { version: latest, installAt: now + DAY_MS, attempts: 0 };
       yield* sql`
-        INSERT OR REPLACE INTO provider_auto_update_releases
-          (installation, version, install_at, attempts)
-        VALUES (${installation}, ${latest}, ${release.installAt}, 0)`;
+        PUT provider_auto_update_releases {
+          installation: ${installation},
+          version: ${latest},
+          install_at: ${release.installAt},
+          attempts: 0
+        }
+        ON CONFLICT (installation) UPDATE {
+          version: VALUES(version),
+          install_at: VALUES(install_at),
+          attempts: VALUES(attempts)
+        }`;
     }
     if (now < release.installAt || release.attempts >= 2) continue;
     if (!(yield* isEligible)) return;
@@ -93,8 +102,8 @@ export const sweep = Effect.fn("ProviderAutoUpdate.sweep")(function* (
     if (after?.updateState?.finishedAt !== finishedAt) {
       yield* sql`
         UPDATE provider_auto_update_releases
-        SET attempts = attempts + 1, install_at = ${now + DAY_MS}
-        WHERE installation = ${installation}`;
+        WHERE installation = ${installation}
+        SET attempts = attempts + 1, install_at = ${now + DAY_MS}`;
     } else {
       skippedInstallations.add(installation);
     }

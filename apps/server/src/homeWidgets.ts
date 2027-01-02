@@ -8,7 +8,7 @@ import {
   type HomeWidgetElement,
   type HomeWidgetListResult,
 } from "@t3tools/contracts/homeWidget";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -130,16 +130,16 @@ const make = Effect.gen(function* () {
   // Every change re-emits the whole list, so slow subscribers need only the newest signal.
   const changes = yield* PubSub.sliding<void>(1);
   const notifyChanged = PubSub.publish(changes, undefined).pipe(Effect.asVoid);
-  const columns = sql`widget_id AS "id", title, elements_json AS "elements", thread_id AS "threadId",
-    created_at AS "createdAt", updated_at AS "updatedAt"`;
+  const columns = sql`widget_id AS id, title, elements_json AS elements, thread_id AS threadId,
+    created_at AS createdAt, updated_at AS updatedAt`;
 
   const list = Effect.fn("HomeWidgetService.list")(function* () {
     const rows = yield* sql`
-      SELECT ${columns}
-      FROM home_widgets
+      GET home_widgets SCAN
       ORDER BY updated_at DESC
+      SELECT ${columns}
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError((cause) => fail("Could not read Home Screen widgets.", { cause })),
     );
     const widgets = yield* decodeListRows(rows).pipe(
@@ -176,7 +176,7 @@ const make = Effect.gen(function* () {
           id === undefined
             ? []
             : yield* sql<{ threadId: string | null }>`
-                SELECT thread_id AS "threadId" FROM home_widgets WHERE widget_id = ${id}
+                GET home_widgets WHERE widget_id = ${id} SELECT thread_id AS threadId
               `;
         if ((existing[0]?.threadId ?? null) === null) {
           return yield* fail(
@@ -186,15 +186,15 @@ const make = Effect.gen(function* () {
       }
       if (id !== undefined) {
         const previous = yield* sql<{ updatedAt: string }>`
-          SELECT updated_at AS "updatedAt" FROM home_widgets WHERE widget_id = ${id}
+          GET home_widgets WHERE widget_id = ${id} SELECT updated_at AS updatedAt
         `;
         const updatedAt = nextUpdatedAt(previous[0]?.updatedAt, now);
         const updated = yield* sql`
             UPDATE home_widgets
+            WHERE widget_id = ${id}
             SET title = ${content.title}, elements_json = ${elementsJson},
               thread_id = COALESCE(${threadId ?? null}, thread_id), updated_at = ${updatedAt}
-            WHERE widget_id = ${id}
-            RETURNING ${columns}
+            RETURN ${columns}
           `;
         if (updated.length === 0) {
           return yield* fail(`No Home Screen widget has id ${id}. Call t3_widget_list.`, {
@@ -205,7 +205,7 @@ const make = Effect.gen(function* () {
       }
       const counted = yield* sql<{
         count: number;
-      }>`SELECT COUNT(*) AS "count" FROM home_widgets`;
+      }>`GET home_widgets SCAN SELECT COUNT(*) AS count`;
       const count = counted[0]?.count ?? 0;
       if (count >= MAX_HOME_WIDGETS) {
         return yield* fail(
@@ -214,9 +214,15 @@ const make = Effect.gen(function* () {
       }
       const created = HomeWidgetId.make(`home-widget:${yield* random.uuidV4()}`);
       return yield* sql`
-          INSERT INTO home_widgets (widget_id, title, elements_json, thread_id, created_at, updated_at)
-          VALUES (${created}, ${content.title}, ${elementsJson}, ${threadId ?? null}, ${now}, ${now})
-          RETURNING ${columns}
+          PUT home_widgets {
+            widget_id: ${created},
+            title: ${content.title},
+            elements_json: ${elementsJson},
+            thread_id: ${threadId ?? null},
+            created_at: ${now},
+            updated_at: ${now}
+          }
+          RETURN ${columns}
         `;
     });
     // Decoding only the saved row keeps an unreadable neighbour from failing this save.
@@ -235,7 +241,7 @@ const make = Effect.gen(function* () {
   const remove: HomeWidgetService["Service"]["delete"] = Effect.fn("HomeWidgetService.delete")(
     function* (id) {
       const deleted = yield* sql<{ id: string }>`
-        DELETE FROM home_widgets WHERE widget_id = ${id} RETURNING widget_id AS "id"
+        DELETE home_widgets WHERE widget_id = ${id} RETURN widget_id AS id
       `.pipe(
         Effect.mapError((cause) =>
           fail("Could not delete the Home Screen widget.", { widgetId: id, cause }),
@@ -256,10 +262,10 @@ const make = Effect.gen(function* () {
     const now = DateTime.formatIso(yield* DateTime.now);
     const write = Effect.gen(function* () {
       const rows = yield* sql`
-        SELECT widget_id AS "id", title, elements_json AS "elements", thread_id AS "threadId",
-          created_at AS "createdAt", updated_at AS "updatedAt"
-        FROM home_widgets
+        GET home_widgets
         WHERE widget_id = ${id}
+        SELECT widget_id AS id, title, elements_json AS elements, thread_id AS threadId,
+          created_at AS createdAt, updated_at AS updatedAt
       `;
       const [row] = yield* decodeRows(rows);
       if (row === undefined) return { applied: 0 };
@@ -269,8 +275,8 @@ const make = Effect.gen(function* () {
       const updatedAt = nextUpdatedAt(row.updatedAt, now);
       yield* sql`
         UPDATE home_widgets
-        SET elements_json = ${elementsJson}, updated_at = ${updatedAt}
         WHERE widget_id = ${id}
+        SET elements_json = ${elementsJson}, updated_at = ${updatedAt}
       `;
       return { applied, updatedAt };
     });

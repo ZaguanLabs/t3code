@@ -12,6 +12,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -266,18 +267,23 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
       const sql = yield* SqlClient.SqlClient;
       const now = DateTime.formatIso(yield* DateTime.now);
       yield* sql`
-        INSERT INTO orchestration_v2_effect_outbox (
-          effect_id, command_id, thread_id, effect_type, payload_json, status,
-          available_at, created_at, updated_at
-        )
-        VALUES ('effect:unknown-type', 'command:unknown-type', 'thread:unknown-type',
-          'future.effect', '{"type":"future.effect"}', 'pending', ${now}, ${now}, ${now})
+        PUT orchestration_v2_effect_outbox {
+          effect_id: 'effect:unknown-type',
+          command_id: 'command:unknown-type',
+          thread_id: 'thread:unknown-type',
+          effect_type: 'future.effect',
+          payload_json: '{"type":"future.effect"}',
+          status: 'pending',
+          available_at: ${now},
+          created_at: ${now},
+          updated_at: ${now}
+        }
       `;
       assert.isTrue(
         Option.isNone(yield* outbox.claimNext({ workerId: "unknown-type", lane: "housekeeping" })),
       );
       const [row] = yield* sql<{ readonly status: string }>`
-        SELECT status FROM orchestration_v2_effect_outbox WHERE effect_id = 'effect:unknown-type'
+        GET orchestration_v2_effect_outbox WHERE effect_id = 'effect:unknown-type' SELECT status
       `;
       assert.equal(row?.status, "failed");
     }).pipe(Effect.provide(layerIsolatedOutbox)),
@@ -300,15 +306,19 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
             : DateTime.formatIso(DateTime.subtractDuration(now, completedAgo));
         const createdAt = DateTime.formatIso(now);
         return sql`
-          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
-          INSERT INTO orchestration_v2_effect_outbox (
+          WITH RECURSIVE n(i) AS (
+            GET json_each('[null]') SELECT 1
+            UNION ALL
+            GET n WHERE i < ${count} SELECT i + 1
+          )
+          PUT orchestration_v2_effect_outbox (
             effect_id, command_id, thread_id, effect_type, payload_json, status,
             available_at, created_at, updated_at, completed_at
           )
+          FROM GET n
           SELECT ${prefix} || i, 'command:prune', 'thread:prune', 'terminal.cleanup',
             '{"type":"terminal.cleanup"}', ${status}, ${createdAt}, ${createdAt}, ${createdAt},
             ${completedAt}
-          FROM n
         `;
       };
       const old = Duration.sum(EffectOutbox.SETTLED_EFFECT_RETENTION, Duration.minutes(1));
@@ -331,19 +341,14 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         1_203,
       );
       const [pruneQuery, pruneParams] = statements[0]!;
-      const plan = yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${pruneQuery}`,
-        pruneParams,
-      );
-      assert.isTrue(
-        plan.some((row) =>
-          row.detail.includes(
-            "orchestration_v2_effect_outbox_prune_settled_idx (status=? AND completed_at<?)",
-          ),
-        ),
-      );
+      const innerPrune = /WHERE effect_id IN \(\s*([\s\S]+?)\s*\)\s*RETURN/i.exec(pruneQuery)?.[1];
+      assert.isDefined(innerPrune);
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
+      assert.isDefined(hpqlDb?.explain);
+      const plan = hpqlDb!.explain!(innerPrune!, pruneParams as NodeHpqlClient.HpqlParams);
+      assert.include(plan, "orchestration_v2_effect_outbox_prune_settled_idx");
       const remaining = yield* sql<{ readonly effect_id: string }>`
-        SELECT effect_id FROM orchestration_v2_effect_outbox ORDER BY effect_id
+        GET orchestration_v2_effect_outbox SCAN ORDER BY effect_id SELECT effect_id
       `;
       assert.deepEqual(
         remaining.map((row) => row.effect_id),
@@ -499,13 +504,15 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
       ]);
       // Without this index every claim reads the whole backlog of a large deletion.
       const [claimQuery, claimParams] = statements[0]!;
-      const plan = yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${claimQuery}`,
-        claimParams,
-      );
-      assert.isTrue(
-        plan.some((row) => row.detail.includes("orchestration_v2_effect_outbox_claim_live_idx")),
-      );
+      const innerLiveClaim =
+        /WHERE effect_id = COALESCE\(\s*\(\s*([\s\S]+?SELECT candidate\.effect_id)\s*\)/i.exec(
+          claimQuery,
+        )?.[1];
+      assert.isDefined(innerLiveClaim);
+      const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
+      assert.isDefined(hpqlDb?.explain);
+      const plan = hpqlDb!.explain!(innerLiveClaim!, claimParams as NodeHpqlClient.HpqlParams);
+      assert.include(plan, "orchestration_v2_effect_outbox_claim_live_idx");
     }).pipe(Effect.provide(Layer.fresh(layerEffectOutbox))),
   );
 

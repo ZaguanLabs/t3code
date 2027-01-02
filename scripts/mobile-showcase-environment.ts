@@ -2,8 +2,14 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
+
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
+import type {
+  HpqlDatabase,
+  HpqlEmbeddedModule,
+  HpqlTransaction,
+} from "@t3tools/shared/nodeHpqlClient";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
@@ -327,7 +333,7 @@ async function seedCompanionWorkspace(input: {
 }
 
 function insertThread(
-  database: NodeSqlite.DatabaseSync,
+  tx: HpqlTransaction,
   now: number,
   input: {
     readonly id: string;
@@ -352,16 +358,31 @@ function insertThread(
     input.snoozeMinutes === undefined
       ? null
       : minutesBefore(now, Math.max(1, Math.floor(input.minutesAgo / 2)));
-  database
-    .prepare(
-      `INSERT INTO projection_threads (
-        thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
-        branch, worktree_path, latest_turn_id, latest_user_message_at, pending_approval_count,
-        pending_user_input_count, has_actionable_proposed_plan, created_at, updated_at,
-        archived_at, deleted_at, settled_override, settled_at, snoozed_until, snoozed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
-    )
-    .run(
+  tx.execute(
+    `PUT projection_threads {
+      thread_id: $1,
+      project_id: $2,
+      title: $3,
+      model_selection_json: $4,
+      runtime_mode: $5,
+      interaction_mode: $6,
+      branch: $7,
+      worktree_path: $8,
+      latest_turn_id: $9,
+      latest_user_message_at: $10,
+      pending_approval_count: $11,
+      pending_user_input_count: 0,
+      has_actionable_proposed_plan: $12,
+      created_at: $13,
+      updated_at: $14,
+      archived_at: NULL,
+      deleted_at: NULL,
+      settled_override: $15,
+      settled_at: $16,
+      snoozed_until: $17,
+      snoozed_at: $18
+    };`,
+    [
       input.id,
       input.projectId,
       input.title,
@@ -380,15 +401,23 @@ function insertThread(
       input.settled ? updatedAt : null,
       snoozedUntil,
       snoozedAt,
-    );
-  database
-    .prepare(
-      `INSERT INTO projection_thread_sessions (
-        thread_id, status, provider_name, provider_instance_id, provider_session_id,
-        provider_thread_id, runtime_mode, active_turn_id, last_error, updated_at
-      ) VALUES (?, ?, 'Codex', 'codex', NULL, NULL, 'full-access', ?, NULL, ?)`,
-    )
-    .run(input.id, isWorking ? "running" : "ready", isWorking ? turnId : null, updatedAt);
+    ],
+  );
+  tx.execute(
+    `PUT projection_thread_sessions {
+      thread_id: $1,
+      status: $2,
+      provider_name: 'Codex',
+      provider_instance_id: 'codex',
+      provider_session_id: NULL,
+      provider_thread_id: NULL,
+      runtime_mode: 'full-access',
+      active_turn_id: $3,
+      last_error: NULL,
+      updated_at: $4
+    };`,
+    [input.id, isWorking ? "running" : "ready", isWorking ? turnId : null, updatedAt],
+  );
 }
 
 // V2 still owns projection_projects; upsert project rows without deleting them with V1 thread data.
@@ -402,25 +431,28 @@ const SEEDED_PROJECTION_TABLES = [...SEEDED_V1_TABLES, "projection_projects"] as
 
 const SEEDED_THREAD_COLUMNS = ["snoozed_until", "snoozed_at"] as const;
 
-function hasSeedableSchema(dbPath: string): boolean {
-  let database: NodeSqlite.DatabaseSync;
+function hasSeedableSchema(hpql: HpqlEmbeddedModule, dbPath: string): boolean {
+  let database: HpqlDatabase;
   try {
-    database = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+    database = hpql.Database.open(dbPath, {
+      readOnly: true,
+      encryption: { mode: "none" },
+      strictIndexes: true,
+    });
   } catch {
     return false;
   }
   try {
-    const tableCount = database
-      .prepare(
-        `SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN (${SEEDED_PROJECTION_TABLES.map(() => "?").join(", ")})`,
-      )
-      .get(...SEEDED_PROJECTION_TABLES) as { count: number };
-    if (tableCount.count !== SEEDED_PROJECTION_TABLES.length) return false;
+    const tables = database.query<{ readonly table_name: string }>(
+      "GET _hpql_tables SCAN SELECT table_name;",
+    );
+    const tableSet = new Set(tables.map((row) => row.table_name));
+    if (!SEEDED_PROJECTION_TABLES.every((table) => tableSet.has(table))) return false;
 
-    const threadColumns = database.prepare("PRAGMA table_info(projection_threads)").all() as Array<{
-      name: string;
-    }>;
-    const threadColumnNames = new Set(threadColumns.map((column) => column.name));
+    const threadColumns = database.query<{ readonly column_name: string }>(
+      "GET _hpql_columns SCAN WHERE table_name = 'projection_threads' SELECT column_name;",
+    );
+    const threadColumnNames = new Set(threadColumns.map((column) => column.column_name));
     return SEEDED_THREAD_COLUMNS.every((column) => threadColumnNames.has(column));
   } catch {
     return false;
@@ -429,103 +461,157 @@ function hasSeedableSchema(dbPath: string): boolean {
   }
 }
 
-async function waitForSeedableSchema(dbPath: string, timeoutMs = 60_000): Promise<void> {
+async function waitForSeedableSchema(
+  hpql: HpqlEmbeddedModule,
+  dbPath: string,
+  timeoutMs = 60_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (hasSeedableSchema(dbPath)) return;
+    if (hasSeedableSchema(hpql, dbPath)) return;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(`The environment server did not migrate ${dbPath} within ${timeoutMs}ms.`);
 }
 
-function seedDatabase(
+async function openWritableHpqlWithRetry(
+  hpql: HpqlEmbeddedModule,
+  dbPath: string,
+  timeoutMs = 30_000,
+): Promise<HpqlDatabase> {
+  const resolvedPath = await NodeFSP.realpath(dbPath).catch(() => dbPath);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return hpql.Database.open(resolvedPath, {
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? error.code : "";
+      const message = error instanceof Error ? error.message : String(error);
+      if (code === "STORAGE" && /already open|lock|busy/i.test(message) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+async function seedDatabase(
+  hpql: HpqlEmbeddedModule,
   dbPath: string,
   workspaceRoots: ReadonlyMap<string, string>,
   projects: ReadonlyArray<(typeof SHOWCASE_PROJECTS)[number]>,
   threads: ReadonlyArray<(typeof SHOWCASE_THREADS)[number]>,
   now: number,
-): void {
-  // The running server writes migrations/projections concurrently; wait for its lock instead of failing SQLITE_BUSY.
-  const database = new NodeSqlite.DatabaseSync(dbPath, { timeout: 30_000 });
+): Promise<void> {
+  const database = await openWritableHpqlWithRetry(hpql, dbPath);
   try {
-    database.exec("BEGIN IMMEDIATE");
-    for (const table of SEEDED_V1_TABLES) {
-      database.exec(`DELETE FROM ${table}`);
-    }
-    const insertProject = database.prepare(
-      `INSERT OR REPLACE INTO projection_projects (
-          project_id, title, workspace_root, default_model_selection_json, scripts_json,
-          created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+    const upsertProject = database.prepare(
+      `PUT projection_projects {
+        project_id: $1,
+        title: $2,
+        workspace_root: $3,
+        default_model_selection_json: $4,
+        scripts_json: $5,
+        created_at: $6,
+        updated_at: $7,
+        deleted_at: NULL
+      }
+      ON CONFLICT (project_id) UPDATE {
+        title: VALUES(title),
+        workspace_root: VALUES(workspace_root),
+        default_model_selection_json: VALUES(default_model_selection_json),
+        scripts_json: VALUES(scripts_json),
+        created_at: VALUES(created_at),
+        updated_at: VALUES(updated_at),
+        deleted_at: NULL
+      };`,
     );
-    for (const [index, project] of projects.entries()) {
-      const workspaceRoot = workspaceRoots.get(project.id);
-      if (!workspaceRoot) throw new Error(`Missing workspace root for ${project.id}.`);
-      const latestThreadMinutes = Math.min(
-        ...threads
-          .filter((thread) => thread.projectId === project.id)
-          .map((thread) => thread.minutesAgo),
-      );
-      insertProject.run(
-        project.id,
-        project.title,
-        workspaceRoot,
-        MODEL_SELECTION,
-        PROJECT_SCRIPTS,
-        minutesBefore(now, 60 * 24 * (90 - index * 12)),
-        minutesBefore(now, latestThreadMinutes),
-      );
-    }
-
-    for (const thread of threads) {
-      const workspaceRoot = workspaceRoots.get(thread.projectId);
-      if (!workspaceRoot) throw new Error(`Missing workspace root for ${thread.projectId}.`);
-      insertThread(database, now, {
-        ...thread,
-        ...("state" in thread ? { state: thread.state } : {}),
-        workspaceRoot,
-      });
-    }
-
     const insertMessage = database.prepare(
-      `INSERT INTO projection_thread_messages (
-        message_id, thread_id, turn_id, role, text, is_streaming, attachments_json,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+      `PUT projection_thread_messages {
+        message_id: $1,
+        thread_id: $2,
+        turn_id: $3,
+        role: $4,
+        text: $5,
+        is_streaming: 0,
+        attachments_json: NULL,
+        created_at: $6,
+        updated_at: $7
+      };`,
     );
-    for (const thread of threads) {
-      const turnId = `${thread.id}-turn`;
-      const requestTime = minutesBefore(now, thread.minutesAgo + 5);
-      insertMessage.run(
-        `${thread.id}-request`,
-        thread.id,
-        turnId,
-        "user",
-        thread.request,
-        requestTime,
-        requestTime,
-      );
-      if (thread.response !== null) {
-        const responseTime = minutesBefore(now, thread.minutesAgo);
-        insertMessage.run(
-          `${thread.id}-answer`,
+
+    const tx = database.beginTransaction();
+    try {
+      for (const table of SEEDED_V1_TABLES) {
+        tx.execute(`DELETE \`${table}\` SCAN WHERE true;`);
+      }
+      for (const [index, project] of projects.entries()) {
+        const workspaceRoot = workspaceRoots.get(project.id);
+        if (!workspaceRoot) throw new Error(`Missing workspace root for ${project.id}.`);
+        const latestThreadMinutes = Math.min(
+          ...threads
+            .filter((thread) => thread.projectId === project.id)
+            .map((thread) => thread.minutesAgo),
+        );
+        tx.executePrepared(upsertProject, [
+          project.id,
+          project.title,
+          workspaceRoot,
+          MODEL_SELECTION,
+          PROJECT_SCRIPTS,
+          minutesBefore(now, 60 * 24 * (90 - index * 12)),
+          minutesBefore(now, latestThreadMinutes),
+        ]);
+      }
+
+      for (const thread of threads) {
+        const workspaceRoot = workspaceRoots.get(thread.projectId);
+        if (!workspaceRoot) throw new Error(`Missing workspace root for ${thread.projectId}.`);
+        insertThread(tx, now, {
+          ...thread,
+          ...("state" in thread ? { state: thread.state } : {}),
+          workspaceRoot,
+        });
+      }
+
+      for (const thread of threads) {
+        const turnId = `${thread.id}-turn`;
+        const requestTime = minutesBefore(now, thread.minutesAgo + 5);
+        tx.executePrepared(insertMessage, [
+          `${thread.id}-request`,
           thread.id,
           turnId,
-          "assistant",
-          thread.response,
-          responseTime,
-          responseTime,
-        );
+          "user",
+          thread.request,
+          requestTime,
+          requestTime,
+        ]);
+        if (thread.response !== null) {
+          const responseTime = minutesBefore(now, thread.minutesAgo);
+          tx.executePrepared(insertMessage, [
+            `${thread.id}-answer`,
+            thread.id,
+            turnId,
+            "assistant",
+            thread.response,
+            responseTime,
+            responseTime,
+          ]);
+        }
       }
-    }
 
-    database.exec("COMMIT");
-  } catch (error) {
-    // Failed BEGIN or automatic rollback leaves no transaction; preserve the original error if rollback fails.
-    try {
-      database.exec("ROLLBACK");
-    } catch {}
-    throw error;
+      tx.commit();
+    } catch (error) {
+      try {
+        tx.rollback();
+      } catch {}
+      throw error;
+    }
+    await database.checkpointAsync();
   } finally {
     database.close();
   }
@@ -554,7 +640,7 @@ export async function seedShowcaseEnvironment(input: {
   if (!primaryProject) throw new Error("The primary showcase workspace is not configured.");
   const workspaceRoot = workspaceRoots.get(primaryProject.id);
   if (!workspaceRoot) throw new Error("The primary showcase workspace is not configured.");
-  const dbPath = NodePath.join(input.baseDir, "userdata", "statev2.sqlite");
+  const dbPath = NodePath.join(input.baseDir, "userdata", "statev2.hpqldb");
   if (primaryProject.id === SHOWCASE_PROJECT_ID) {
     await seedT3CodeWorkspace(workspaceRoot);
   }
@@ -572,9 +658,10 @@ export async function seedShowcaseEnvironment(input: {
         });
       }),
   );
+  const hpql = await NodeHpqlClient.loadHpqlEmbeddedModule();
   // Listening precedes migration completion; wait for the schema before reseeding.
-  await waitForSeedableSchema(dbPath);
-  seedDatabase(dbPath, workspaceRoots, projects, threads, now);
+  await waitForSeedableSchema(hpql, dbPath);
+  await seedDatabase(hpql, dbPath, workspaceRoots, projects, threads, now);
 
   const terminalDirectory = NodePath.join(input.baseDir, "userdata", "logs", "terminals");
   if (selectedProjectIds.has(SHOWCASE_PROJECT_ID)) {

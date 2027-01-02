@@ -139,14 +139,16 @@ const make = Effect.gen(function* () {
   const overLimit = Effect.fn("FeedbackStore.overLimit")(function* (runId: RunId | null) {
     if (runId !== null) {
       const [row] = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count FROM agent_feedback
-        WHERE run_id = ${runId} AND user_requested = 0`;
+        GET agent_feedback
+        WHERE run_id = ${runId} AND user_requested = 0
+        SELECT COUNT(*) AS count`;
       return (row?.count ?? 0) >= MAX_REPORTS_PER_TURN ? ("turn" as const) : undefined;
     }
     const since = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { hours: 1 }));
     const [row] = yield* sql<{ readonly count: number }>`
-      SELECT COUNT(*) AS count FROM agent_feedback
-      WHERE run_id IS NULL AND created_at > ${since}`;
+      GET agent_feedback
+      WHERE run_id IS NULL AND created_at > ${since}
+      SELECT COUNT(*) AS count`;
     return (row?.count ?? 0) >= MAX_REPORTS_OUTSIDE_TURNS_PER_HOUR ? ("hour" as const) : undefined;
   });
 
@@ -159,10 +161,11 @@ const make = Effect.gen(function* () {
       DateTime.subtract(yield* DateTime.now, { hours: REPEAT_REPORT_WINDOW_HOURS }),
     );
     const [row] = yield* sql<{ readonly found: number }>`
-      SELECT 1 AS found FROM agent_feedback
+      GET agent_feedback
       WHERE subject = ${subject} AND error_code IS ${errorCode}
         AND user_requested = 0 AND sent = 1 AND created_at > ${since}
-      LIMIT 1`;
+      LIMIT 1
+      SELECT 1 AS found`;
     return row !== undefined;
   });
 
@@ -193,13 +196,14 @@ const make = Effect.gen(function* () {
           const send = report.userRequested || !(yield* alreadySent(report.subject, errorCode));
           // A card still waiting settles from its stored report; without it, Send delivers again.
           yield* sql`
-            DELETE FROM agent_feedback
+            DELETE agent_feedback
             WHERE created_at <= ${expired}
               AND NOT (user_requested = 1 AND EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_turn_items
+                GET orchestration_v2_projection_turn_items
                 WHERE turn_item_id = ${CARD_PREFIX} || agent_feedback.id AND status = 'waiting'
+                SELECT 1
               ))`;
-          yield* sql`INSERT INTO agent_feedback ${sql.insert({
+          yield* sql`PUT agent_feedback ${sql.insert({
             id: report.id,
             thread_id: report.threadId,
             run_id: runId,
@@ -256,7 +260,7 @@ const make = Effect.gen(function* () {
     });
     if (!sent) {
       // A failed clear leaves the report reading as sent, on purpose: uncertain reads as sent.
-      yield* sql`UPDATE agent_feedback SET sent = 0 WHERE id = ${report.id}`.pipe(
+      yield* sql`UPDATE agent_feedback WHERE id = ${report.id} SET sent = 0`.pipe(
         Effect.mapError(storageError),
       );
     }
@@ -288,9 +292,10 @@ const make = Effect.gen(function* () {
     yield* lock.withPermit(
       Effect.gen(function* () {
         const [shown] = yield* sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count FROM orchestration_v2_projection_turn_items
+          GET orchestration_v2_projection_turn_items
           WHERE thread_id = ${card.threadId} AND run_id = ${card.runId}
-            AND type = 'feedback_request'`.pipe(Effect.mapError(storageError));
+            AND type = 'feedback_request'
+          SELECT COUNT(*) AS count`.pipe(Effect.mapError(storageError));
         if ((shown?.count ?? 0) >= MAX_REPORTS_PER_TURN) {
           return yield* new FeedbackLimitError({ scope: "cards" });
         }
@@ -351,13 +356,14 @@ const make = Effect.gen(function* () {
       .withPermit(
         Effect.gen(function* () {
           const [waiting] = yield* sql<{ readonly waiting: number }>`
-            SELECT 1 AS waiting FROM orchestration_v2_projection_turn_items
-            WHERE turn_item_id = ${item.id} AND status = 'waiting'`;
+            GET orchestration_v2_projection_turn_items
+            WHERE turn_item_id = ${item.id} AND status = 'waiting'
+            SELECT 1 AS waiting`;
           if (waiting === undefined) return yield* fail("already_answered");
           // Stored before its card was settled, by a crash or a failed record: settle it now. A
           // report not known to be refused reads as sent.
           const [stored] = yield* sql<{ readonly sent: number; readonly trace: string | null }>`
-            SELECT sent, trace FROM agent_feedback WHERE id = ${card.reportId}`;
+            GET agent_feedback WHERE id = ${card.reportId} SELECT sent, trace`;
           if (stored !== undefined) {
             if (stored.sent !== 1) return yield* settle("cancelled");
             return yield* settle("sent", yield* decodeTrace(stored.trace));

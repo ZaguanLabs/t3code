@@ -494,7 +494,12 @@ export function SettingsRow({
         keys={settingKeys}
         field={settingField}
         // Actions save together with their shortcuts, on their own page.
-        canApplyToAll={writable && !settingKeys.includes("defaultProjectScripts")}
+        // Storage backend changes require explicit confirmation in the row itself.
+        canApplyToAll={
+          writable &&
+          !settingKeys.includes("defaultProjectScripts") &&
+          !settingKeys.includes("useHpqlStorage")
+        }
         overridingProjects={overridingProjects}
         {...(canWriteSettings
           ? {

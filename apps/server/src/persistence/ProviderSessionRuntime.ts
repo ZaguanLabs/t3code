@@ -1,5 +1,5 @@
 import * as Arr from "effect/Array";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -111,33 +111,22 @@ export const make = Effect.gen(function* () {
     Request: ProviderSessionRuntimeDbRowSchema,
     execute: (runtime) =>
       sql`
-        INSERT INTO provider_session_runtime (
-          thread_id,
-          provider_name,
-          provider_instance_id,
-          adapter_key,
-          runtime_mode,
-          status,
-          last_seen_at,
-          resume_cursor_json,
-          runtime_payload_json
-        )
-        VALUES (
-          ${runtime.threadId},
-          ${runtime.providerName},
-          ${runtime.providerInstanceId},
-          ${runtime.adapterKey},
-          ${runtime.runtimeMode},
-          ${runtime.status},
-          ${runtime.lastSeenAt},
-          ${runtime.resumeCursor},
-          CASE
+        PUT provider_session_runtime {
+          thread_id: ${runtime.threadId},
+          provider_name: ${runtime.providerName},
+          provider_instance_id: ${runtime.providerInstanceId},
+          adapter_key: ${runtime.adapterKey},
+          runtime_mode: ${runtime.runtimeMode},
+          status: ${runtime.status},
+          last_seen_at: ${runtime.lastSeenAt},
+          resume_cursor_json: ${runtime.resumeCursor},
+          runtime_payload_json: CASE
             WHEN json_type(${runtime.runtimePayload}) = 'object'
-            THEN json_remove(${runtime.runtimePayload}, '$.importedTranscripts')
+            THEN CAST(json_remove(${runtime.runtimePayload}, '$.importedTranscripts') AS TEXT)
             ELSE ${runtime.runtimePayload}
           END
-        )
-        ON CONFLICT (thread_id) DO NOTHING
+        }
+        ON CONFLICT (thread_id) NOTHING
       `,
   });
 
@@ -146,28 +135,28 @@ export const make = Effect.gen(function* () {
     execute: ({ threadId, source }) =>
       sql`
         WITH current_runtime AS (
+          GET provider_session_runtime
+          WHERE thread_id = ${threadId}
           SELECT CASE
-            WHEN json_valid(runtime_payload_json) THEN CASE
+            WHEN json_valid(runtime_payload_json) = 1 THEN CASE
               WHEN json_type(runtime_payload_json) = 'object' THEN runtime_payload_json
               ELSE '{}'
             END
             ELSE '{}'
           END AS payload
-          FROM provider_session_runtime
-          WHERE thread_id = ${threadId}
         )
         UPDATE provider_session_runtime
+        WHERE thread_id = ${threadId}
         SET runtime_payload_json = (
-          SELECT json_set(
+          GET current_runtime
+          SELECT CAST(json_set(
             payload,
             '$.importedTranscripts',
             json((
-              SELECT json_group_array(json(value))
-              FROM (
-                SELECT value
-                FROM json_each(CASE
+              GET (
+                GET json_each(CASE
                   WHEN json_type(payload, '$.importedTranscripts') = 'array'
-                  THEN json_extract(payload, '$.importedTranscripts')
+                  THEN CAST(json_extract(payload, '$.importedTranscripts') AS TEXT)
                   ELSE '[]'
                 END)
                 WHERE CASE
@@ -175,16 +164,16 @@ export const make = Effect.gen(function* () {
                     json_extract(value, '$.providerInstanceId')
                       IS NOT json_extract(${source}, '$.providerInstanceId')
                     OR json_extract(value, '$.filePath') IS NOT json_extract(${source}, '$.filePath')
-                  ELSE 0
+                  ELSE false
                 END
+                SELECT value
                 UNION ALL
-                SELECT ${source} AS value
-              )
+                GET json_each('[null]') SELECT ${source} AS value
+              ) AS merged
+              SELECT CAST(json_group_array(json(value)) AS TEXT)
             ))
-          )
-          FROM current_runtime
+          ) AS TEXT)
         )
-        WHERE thread_id = ${threadId}
       `,
   });
 
@@ -193,18 +182,18 @@ export const make = Effect.gen(function* () {
     Result: ProviderSessionRuntimeRawDbRowSchema,
     execute: () =>
       sql`
-        SELECT
-          thread_id AS "threadId",
-          provider_name AS "providerName",
-          provider_instance_id AS "providerInstanceId",
-          adapter_key AS "adapterKey",
-          runtime_mode AS "runtimeMode",
-          status,
-          last_seen_at AS "lastSeenAt",
-          resume_cursor_json AS "resumeCursor",
-          runtime_payload_json AS "runtimePayload"
-        FROM provider_session_runtime
+        GET provider_session_runtime SCAN
         ORDER BY last_seen_at ASC, thread_id ASC
+        SELECT
+          thread_id AS threadId,
+          provider_name AS providerName,
+          provider_instance_id AS providerInstanceId,
+          adapter_key AS adapterKey,
+          runtime_mode AS runtimeMode,
+          status,
+          last_seen_at AS lastSeenAt,
+          resume_cursor_json AS resumeCursor,
+          runtime_payload_json AS runtimePayload
       `,
   });
 
@@ -233,7 +222,7 @@ export const make = Effect.gen(function* () {
 
   const list: ProviderSessionRuntimeRepository["Service"]["list"] = () =>
     listRuntimeRows(undefined).pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "ProviderSessionRuntimeRepository.list:query",

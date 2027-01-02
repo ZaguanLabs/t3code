@@ -21,7 +21,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { historicalMessage, limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -276,7 +276,10 @@ const remainingEventIds = (threadId: ThreadId) =>
   Effect.flatMap(
     SqlClient.SqlClient,
     (sql) => sql<{ readonly event_id: string }>`
-      SELECT event_id FROM orchestration_events WHERE stream_id = ${threadId} ORDER BY sequence
+      GET orchestration_events
+      WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+      ORDER BY sequence
+      SELECT event_id
     `,
   ).pipe(Effect.map((rows) => rows.map((row) => row.event_id)));
 
@@ -358,17 +361,28 @@ it.effect.each([
       const threadId = ThreadId.make("thread:prune-head");
       // Half sort above the thread kind and half above this stream, so the walk crosses both.
       yield* sql`
-        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${otherStreams})
-        INSERT INTO orchestration_events (
+        WITH RECURSIVE n(i) AS (
+          GET json_each('[null]') SELECT 1
+          UNION ALL
+          GET n WHERE i < ${otherStreams} SELECT i + 1
+        )
+        PUT orchestration_events (
           event_id, aggregate_kind, stream_id, stream_version, event_type,
           occurred_at, actor_kind, payload_json, metadata_json, application_event_version
         )
-        SELECT
-          'event:other-stream:' || i, CASE WHEN i % 2 = 0 THEN 'zz-other' ELSE 'thread' END,
-          'thread:zz-other-' || i, 1, 'message.updated', ${DateTime.formatIso(now)}, 'server',
-          '{}', '{}', 2
-        FROM n
+        FROM GET n
         WHERE ${otherStreams} > 0
+        SELECT
+          'event:other-stream:' || i,
+          CASE WHEN i % 2 = 0 THEN 'zz-other' ELSE 'thread' END,
+          'thread:zz-other-' || i,
+          1,
+          'message.updated',
+          ${DateTime.formatIso(now)},
+          'server',
+          '{}',
+          '{}',
+          2
       `;
       (yield* EventStore.EventStoreV2).recent.head = otherStreams;
       yield* sink.write({ events: [threadCreated(makeThread(threadId, now), now)] });
@@ -450,19 +464,21 @@ const contentRowCount = (threadId: ThreadId) =>
   Effect.flatMap(SqlClient.SqlClient, (sql) =>
     Effect.forEach(ProjectionMaintenance.DELETED_THREAD_CONTENT_TABLES, (table) =>
       sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count FROM ${sql(table)} WHERE thread_id = ${threadId}
+          GET ${sql(table)} WHERE thread_id = ${threadId} SELECT COUNT(*) AS count
         `.pipe(Effect.map((rows) => rows[0]?.count ?? 0)),
     ),
   ).pipe(Effect.map((counts) => counts.reduce((sum, count) => sum + count, 0)));
 
 const searchMatches = (text: string) =>
-  Effect.flatMap(
-    SqlClient.SqlClient,
-    (sql) => sql<{ readonly count: number }>`
-      SELECT COUNT(*) AS count FROM orchestration_v2_message_search
-      WHERE orchestration_v2_message_search MATCH ${`"${text}"`}
-    `,
-  ).pipe(Effect.map((rows) => rows[0]?.count ?? 0));
+  Effect.flatMap(SqlClient.SqlClient, (sql) =>
+    Effect.sync(() => {
+      const db = NodeHpqlClient.getHpqlDatabase(sql);
+      if (db === undefined) return 0;
+      return db.ftsSearch("orchestration_v2_projection_messages", "ft_message_trigram", text, {
+        mode: "and",
+      }).length;
+    }),
+  );
 
 const ingest = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
   Effect.flatMap(EventSink.EventSinkV2, (sink) => sink.write({ events }));
@@ -799,8 +815,9 @@ it.effect("a deleted thread keeps only its tombstone", () =>
     const tombstone = yield* Effect.flatMap(
       SqlClient.SqlClient,
       (sql) => sql<{ readonly deleted_at: string | null; readonly title: string }>`
-        SELECT deleted_at, title FROM orchestration_v2_projection_threads
+        GET orchestration_v2_projection_threads
         WHERE thread_id = ${deleted.id}
+        SELECT deleted_at, title
       `,
     );
     assert.isNotNull(tombstone[0]?.deleted_at ?? null);
@@ -808,11 +825,14 @@ it.effect("a deleted thread keeps only its tombstone", () =>
     const leaked = yield* Effect.flatMap(
       SqlClient.SqlClient,
       (sql) => sql<{ readonly count: number }>`
+        GET json_each('[null]')
         SELECT
-          (SELECT COUNT(*) FROM orchestration_events
-            WHERE stream_id = ${deleted.id} AND payload_json LIKE ${`%${deleted.title}%`})
-          + (SELECT COUNT(*) FROM orchestration_v2_projection_threads
-            WHERE thread_id = ${deleted.id} AND payload_json LIKE ${`%${deleted.title}%`})
+          (GET orchestration_events
+            WHERE aggregate_kind = 'thread' AND stream_id = ${deleted.id} AND payload_json LIKE ${`%${deleted.title}%`}
+            SELECT COUNT(*))
+          + (GET orchestration_v2_projection_threads
+            WHERE thread_id = ${deleted.id} AND payload_json LIKE ${`%${deleted.title}%`}
+            SELECT COUNT(*))
           AS count
       `,
     );
@@ -866,19 +886,16 @@ it.effect("a purge finds pending merge-backs without scanning every context tran
 
     const [purgeable] = queries;
     assert.isDefined(purgeable);
-    const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${purgeable![0]}`,
-      purgeable![1],
-    )).map((row) => row.detail);
+    const mergeBackQuery =
+      /GET orchestration_v2_projection_context_transfers AS transfer[\s\S]+?SELECT transfer\.source_thread_id/.exec(
+        purgeable![0],
+      )?.[0];
+    assert.isDefined(mergeBackQuery);
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql);
+    assert.isDefined(hpqlDb?.explain);
+    const plan = hpqlDb!.explain!(mergeBackQuery!, []);
     // Walking a full index still visits every transfer ever made; only a partial index stays small.
-    for (const step of plan.filter((detail) => detail.startsWith("SCAN transfer"))) {
-      const index = /USING (?:COVERING )?INDEX (\S+)/.exec(step)?.[1];
-      const [info] = yield* sql<{ readonly partial: number }>`
-        SELECT partial FROM pragma_index_list('orchestration_v2_projection_context_transfers')
-        WHERE name = ${index ?? ""}
-      `;
-      assert.equal(info?.partial, 1, step);
-    }
+    assert.include(plan, "orchestration_v2_projection_context_transfers_pending_merge_back_idx");
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -907,24 +924,27 @@ it.effect.each([false, true])(
       });
       const sql = yield* SqlClient.SqlClient;
       yield* sql`
-        INSERT INTO orchestration_v2_effect_outbox (
-          effect_id, command_id, thread_id, effect_type, payload_json, status,
-          available_at, created_at, updated_at
-        ) VALUES (
-          'effect:purge-backfill', 'command:purge-backfill', ${deleted.id}, 'terminal.cleanup',
-          '{"type":"terminal.cleanup"}', 'pending', '2026-11-01T00:00:00.000Z',
-          '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z'
-        )
+        PUT orchestration_v2_effect_outbox {
+          effect_id: 'effect:purge-backfill',
+          command_id: 'command:purge-backfill',
+          thread_id: ${deleted.id},
+          effect_type: 'terminal.cleanup',
+          payload_json: '{"type":"terminal.cleanup"}',
+          status: 'pending',
+          available_at: '2026-11-01T00:00:00.000Z',
+          created_at: '2026-11-01T00:00:00.000Z',
+          updated_at: '2026-11-01T00:00:00.000Z'
+        }
       `;
 
       // An earlier effect still reads the thread, so the pass waits for it.
       yield* prune();
       assert.isAbove(yield* contentRowCount(deleted.id), 0);
-      yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'succeeded'`;
+      yield* sql`UPDATE orchestration_v2_effect_outbox SCAN WHERE true SET status = 'succeeded'`;
 
       assert.isAbove((yield* prune()).purgedRowCount, 0);
       assert.equal(yield* contentRowCount(deleted.id), 0);
-      assert.deepEqual(yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox`, []);
+      assert.deepEqual(yield* sql`GET orchestration_v2_effect_outbox SCAN SELECT effect_id`, []);
       const stream = yield* EventStore.EventStoreV2.pipe(
         Effect.flatMap((store) => store.read({ threadId: deleted.id }).pipe(Stream.runCollect)),
       );
@@ -933,14 +953,17 @@ it.effect.each([false, true])(
         ["thread.created", "thread.deleted", "thread.deleted"],
       );
       const leaked = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count FROM orchestration_events
-        WHERE stream_id = ${deleted.id}
+        GET orchestration_events
+        WHERE aggregate_kind = 'thread' AND stream_id = ${deleted.id}
           AND (payload_json LIKE '%reasoning:0%' OR payload_json LIKE ${`%${deleted.title}%`})
+        SELECT COUNT(*) AS count
       `;
       assert.equal(leaked[0]?.count, 0);
       const renamedLeaks = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count FROM orchestration_events
-        WHERE stream_id = ${renamed.id} AND payload_json LIKE ${`%${renamed.title}%`}
+        GET orchestration_events
+        WHERE aggregate_kind = 'thread' AND stream_id = ${renamed.id}
+          AND payload_json LIKE ${`%${renamed.title}%`}
+        SELECT COUNT(*) AS count
       `;
       assert.equal(renamedLeaks[0]?.count, 0);
       assert.equal((yield* prune()).purgedRowCount, 0);
@@ -961,7 +984,7 @@ it.effect("an interrupted purge leaves a stream that still decodes", () =>
     yield* sink.write({ events: subagentEvents(thread.id, now, 0, "borrower") });
 
     const failAfterEvents: Statement.Transformer = (statement) =>
-      statement.compile()[0].includes("DELETE FROM orchestration_v2_effect_outbox")
+      statement.compile()[0].includes("DELETE orchestration_v2_effect_outbox")
         ? Effect.die("interrupted")
         : Effect.succeed(statement);
     const exit = yield* maintenance
@@ -1059,36 +1082,63 @@ it.layer(compactionReplayLayer)("ProjectionMaintenanceV2 and ProjectionReplay", 
       const importedV1ThreadId = "thread:maintenance-compact-v1-imported";
       const pendingV1ThreadId = "thread:maintenance-compact-v1-pending";
       const insertV1Event = (streamId: string, version: number) => sql`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        )
-        VALUES (
-          ${`event:v1:${streamId}:${version}`}, 'thread', ${streamId}, ${version},
-          'thread.message-appended', ${nowIso}, 'user', '{}', '{}', 1
-        )
+        PUT orchestration_events {
+          event_id: ${`event:v1:${streamId}:${version}`},
+          aggregate_kind: 'thread',
+          stream_id: ${streamId},
+          stream_version: ${version},
+          event_type: 'thread.message-appended',
+          occurred_at: ${nowIso},
+          actor_kind: 'user',
+          payload_json: '{}',
+          metadata_json: '{}',
+          application_event_version: 1
+        }
       `;
       yield* insertV1Event(importedV1ThreadId, 1);
       yield* insertV1Event(importedV1ThreadId, 2);
       yield* insertV1Event(pendingV1ThreadId, 1);
       yield* sql`
-        INSERT INTO orchestration_v2_legacy_imports (
-          thread_id, source_updated_at, shell_imported_at, transcript_imported_at,
-          imported_message_count, last_error
-        )
-        VALUES
-          (${importedV1ThreadId}, ${nowIso}, ${nowIso}, ${nowIso}, 2, NULL),
-          (${pendingV1ThreadId}, ${nowIso}, ${nowIso}, NULL, 0, NULL)
-        ON CONFLICT(thread_id) DO NOTHING
+        PUT orchestration_v2_legacy_imports
+          {
+            thread_id: ${importedV1ThreadId},
+            source_updated_at: ${nowIso},
+            shell_imported_at: ${nowIso},
+            transcript_imported_at: ${nowIso},
+            imported_message_count: 2,
+            last_error: NULL
+          },
+          {
+            thread_id: ${pendingV1ThreadId},
+            source_updated_at: ${nowIso},
+            shell_imported_at: ${nowIso},
+            transcript_imported_at: NULL,
+            imported_message_count: 0,
+            last_error: NULL
+          }
+        ON CONFLICT (thread_id) NOTHING
       `;
       yield* sql`
-        INSERT INTO orchestration_command_receipts (
-          command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, command_type
-        )
-        VALUES
-          ('command:maintenance-compact:legacy', 'thread', ${importedV1ThreadId}, ${nowIso}, 1, 'accepted', 'legacy'),
-          ('command:maintenance-compact:pending', 'thread', ${pendingV1ThreadId}, ${nowIso}, 1, 'accepted', 'legacy')
-        ON CONFLICT(command_id) DO NOTHING
+        PUT orchestration_command_receipts
+          {
+            command_id: 'command:maintenance-compact:legacy',
+            aggregate_kind: 'thread',
+            aggregate_id: ${importedV1ThreadId},
+            accepted_at: ${nowIso},
+            result_sequence: 1,
+            status: 'accepted',
+            command_type: 'legacy'
+          },
+          {
+            command_id: 'command:maintenance-compact:pending',
+            aggregate_kind: 'thread',
+            aggregate_id: ${pendingV1ThreadId},
+            accepted_at: ${nowIso},
+            result_sequence: 1,
+            status: 'accepted',
+            command_type: 'legacy'
+          }
+        ON CONFLICT (command_id) NOTHING
       `;
 
       const marked = yield* maintenance.pruneEventStore();
@@ -1098,9 +1148,10 @@ it.layer(compactionReplayLayer)("ProjectionMaintenanceV2 and ProjectionReplay", 
       assert.equal(marked.deletedReceiptCount + summary.deletedReceiptCount, 1);
 
       const remaining = yield* sql<{ readonly event_id: string }>`
-        SELECT event_id FROM orchestration_events
+        GET orchestration_events
         WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
         ORDER BY sequence ASC
+        SELECT event_id
       `;
       assert.deepEqual(
         remaining.map((row) => row.event_id),
@@ -1108,9 +1159,10 @@ it.layer(compactionReplayLayer)("ProjectionMaintenanceV2 and ProjectionReplay", 
       );
 
       const remainingV1 = yield* sql<{ readonly stream_id: string }>`
-        SELECT stream_id FROM orchestration_events
+        GET orchestration_events
         WHERE application_event_version = 1
           AND stream_id IN (${importedV1ThreadId}, ${pendingV1ThreadId})
+        SELECT stream_id
       `;
       assert.deepEqual(
         remainingV1.map((row) => row.stream_id),
@@ -1118,8 +1170,9 @@ it.layer(compactionReplayLayer)("ProjectionMaintenanceV2 and ProjectionReplay", 
       );
 
       const remainingReceipts = yield* sql<{ readonly command_id: string }>`
-        SELECT command_id FROM orchestration_command_receipts
+        GET orchestration_command_receipts
         WHERE command_id IN ('command:maintenance-compact:legacy', 'command:maintenance-compact:pending')
+        SELECT command_id
       `;
       assert.deepEqual(
         remainingReceipts.map((row) => row.command_id),
@@ -1127,14 +1180,20 @@ it.layer(compactionReplayLayer)("ProjectionMaintenanceV2 and ProjectionReplay", 
       );
 
       yield* sql`
-        INSERT INTO orchestration_command_receipts (
-          command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, command_type
-        )
-        VALUES ('command:maintenance-compact:ordinary', 'thread', ${threadId}, ${nowIso}, 1, 'accepted', 'thread.turn.start')
+        PUT orchestration_command_receipts {
+          command_id: 'command:maintenance-compact:ordinary',
+          aggregate_kind: 'thread',
+          aggregate_id: ${threadId},
+          accepted_at: ${nowIso},
+          result_sequence: 1,
+          status: 'accepted',
+          command_type: 'thread.turn.start'
+        }
       `;
       yield* sql`
-        UPDATE orchestration_v2_legacy_imports SET transcript_imported_at = ${nowIso}
+        UPDATE orchestration_v2_legacy_imports
         WHERE thread_id = ${pendingV1ThreadId}
+        SET transcript_imported_at = ${nowIso}
       `;
       const afterImport = yield* maintenance.pruneEventStore();
       assert.equal(afterImport.deletedReceiptCount, 1);
@@ -1286,8 +1345,9 @@ it.layer(compactionReplayLayer)("ProjectionMaintenanceV2 and ProjectionReplay", 
       yield* assertCrossThreadProjection;
       assert.isTrue((yield* replay.verify).valid);
       yield* sql`
-        UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{}'
+        UPDATE orchestration_v2_projection_provider_threads
         WHERE provider_thread_id = ${childProviderThreadId}
+        SET payload_json = '{}'
       `;
       assert.deepEqual(
         new Set((yield* replay.verify).unreadableThreadIds),
@@ -1360,8 +1420,9 @@ it.layer(compactionReplayLayer)("ProjectionMaintenanceV2 and ProjectionReplay", 
         assert.isTrue((yield* replay.verify).valid);
 
         yield* sql`
-          UPDATE orchestration_v2_projection_turn_items SET payload_json = '{}'
+          UPDATE orchestration_v2_projection_turn_items
           WHERE turn_item_id = ${items[75]!.id}
+          SET payload_json = '{}'
         `;
         const broken = yield* replay.verify;
         assert.isFalse(broken.valid);
@@ -1390,32 +1451,46 @@ it.effect.each(["events", "receipts"] as const)(
         const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
         const now = DateTime.formatIso(yield* DateTime.now);
         yield* sql`
-          INSERT INTO orchestration_v2_legacy_imports (
-            thread_id, source_updated_at, shell_imported_at, transcript_imported_at,
-            imported_message_count, last_error
-          ) VALUES ('imported', ${now}, ${now}, ${now}, 1, NULL)
+          PUT orchestration_v2_legacy_imports {
+            thread_id: 'imported',
+            source_updated_at: ${now},
+            shell_imported_at: ${now},
+            transcript_imported_at: ${now},
+            imported_message_count: 1,
+            last_error: NULL
+          }
         `;
         for (const streamId of ["imported", "pending"]) {
           if (kind === "events") {
             yield* sql`
-              INSERT INTO orchestration_events (
-                event_id, aggregate_kind, stream_id, stream_version, event_type,
-                occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-              ) VALUES (
-                ${streamId}, 'thread', ${streamId}, 1, 'thread.message-appended',
-                ${now}, 'user', '{}', '{}', 1
-              )
+              PUT orchestration_events {
+                event_id: ${streamId},
+                aggregate_kind: 'thread',
+                stream_id: ${streamId},
+                stream_version: 1,
+                event_type: 'thread.message-appended',
+                occurred_at: ${now},
+                actor_kind: 'user',
+                payload_json: '{}',
+                metadata_json: '{}',
+                application_event_version: 1
+              }
             `;
           } else {
             yield* sql`
-              INSERT INTO orchestration_command_receipts (
-                command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence,
-                status, command_type
-              ) VALUES (${streamId}, 'thread', ${streamId}, ${now}, 1, 'accepted', 'legacy')
+              PUT orchestration_command_receipts {
+                command_id: ${streamId},
+                aggregate_kind: 'thread',
+                aggregate_id: ${streamId},
+                accepted_at: ${now},
+                result_sequence: 1,
+                status: 'accepted',
+                command_type: 'legacy'
+              }
             `;
           }
         }
-        yield* sql`CREATE TABLE concurrent_writes (value TEXT)`;
+        yield* sql`TABLE concurrent_writes { value str PRIMARY KEY }`;
 
         const readerHeld = yield* Deferred.make<void>();
         const releaseReader = yield* Deferred.make<void>();
@@ -1423,7 +1498,9 @@ it.effect.each(["events", "receipts"] as const)(
         const observeDiscovery: Statement.Transformer = (statement, _sql, _fiber, span) => {
           const [query] = statement.compile();
           const pageQuery =
-            kind === "events" ? /^\s*SELECT\s+event\.sequence/ : /^\s*SELECT\s+receipt\.rowid/;
+            kind === "events"
+              ? /^\s*GET\s+orchestration_events\s+AS\s+event\s+WHERE\s+event\.application_event_version\s*=\s*1/
+              : /^\s*GET\s+orchestration_command_receipts\s+AS\s+receipt/;
           return pageQuery.test(query)
             ? Deferred.succeed(discoveryStarted, span).pipe(
                 Effect.andThen(Deferred.await(readerHeld)),
@@ -1447,29 +1524,41 @@ it.effect.each(["events", "receipts"] as const)(
               Effect.andThen(Deferred.await(releaseReader)),
             ),
           )
-          .pipe(NodeSqliteClient.readOnly, Effect.forkChild);
+          .pipe(NodeHpqlClient.readOnly, Effect.forkChild);
         yield* Deferred.await(readerHeld);
 
-        yield* sql`INSERT INTO concurrent_writes VALUES ('committed')`;
+        yield* sql`PUT concurrent_writes { value: 'committed' }`;
         assert.isFalse(yield* Deferred.isDone(compacted));
-        assert.deepEqual(yield* sql`SELECT value FROM concurrent_writes`, [{ value: "committed" }]);
+        assert.deepEqual(yield* sql`GET concurrent_writes SCAN SELECT value`, [
+          { value: "committed" },
+        ]);
 
         if (kind === "events") {
           yield* sql`
-            INSERT INTO orchestration_events (
-              event_id, aggregate_kind, stream_id, stream_version, event_type,
-              occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-            ) VALUES (
-              'after-bound', 'thread', 'imported', 2, 'thread.message-appended',
-              ${now}, 'user', '{}', '{}', 1
-            )
+            PUT orchestration_events {
+              event_id: 'after-bound',
+              aggregate_kind: 'thread',
+              stream_id: 'imported',
+              stream_version: 2,
+              event_type: 'thread.message-appended',
+              occurred_at: ${now},
+              actor_kind: 'user',
+              payload_json: '{}',
+              metadata_json: '{}',
+              application_event_version: 1
+            }
           `;
         } else {
           yield* sql`
-            INSERT INTO orchestration_command_receipts (
-              command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence,
-              status, command_type
-            ) VALUES ('after-bound', 'thread', 'imported', ${now}, 1, 'accepted', 'legacy')
+            PUT orchestration_command_receipts {
+              command_id: 'zz-after-bound',
+              aggregate_kind: 'thread',
+              aggregate_id: 'imported',
+              accepted_at: ${now},
+              result_sequence: 1,
+              status: 'accepted',
+              command_type: 'legacy'
+            }
           `;
         }
 
@@ -1481,18 +1570,23 @@ it.effect.each(["events", "receipts"] as const)(
         assert.equal(result.deletedReceiptCount, kind === "receipts" ? 1 : 0);
         const retained =
           kind === "events"
-            ? yield* sql`SELECT event_id AS id FROM orchestration_events ORDER BY sequence`
-            : yield* sql`SELECT command_id AS id FROM orchestration_command_receipts ORDER BY rowid`;
-        assert.deepEqual(retained, [{ id: "pending" }, { id: "after-bound" }]);
+            ? yield* sql`GET orchestration_events SCAN ORDER BY sequence SELECT event_id AS id`
+            : yield* sql`GET orchestration_command_receipts SCAN ORDER BY command_id SELECT command_id AS id`;
+        assert.deepEqual(
+          retained,
+          kind === "events"
+            ? [{ id: "pending" }, { id: "after-bound" }]
+            : [{ id: "pending" }, { id: "zz-after-bound" }],
+        );
       }).pipe(Effect.provide(maintenanceLayer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 const blankPayload = {
-  "recent item event": `UPDATE orchestration_events SET payload_json = '' WHERE event_id = 'event:turn-item-compaction:command:2'`,
-  "old run event": `UPDATE orchestration_events SET payload_json = '' WHERE event_id = 'event:prune:run-running'`,
-  "event of a thread left to purge": `UPDATE orchestration_events SET payload_json = '' WHERE event_id = 'event:purge:thread:interrupted'`,
-  "purged deleted thread": `UPDATE orchestration_v2_projection_threads SET payload_json = '' WHERE thread_id = 'thread:purged'`,
+  "recent item event": `UPDATE orchestration_events WHERE event_id = 'event:turn-item-compaction:command:2' SET payload_json = ''`,
+  "old run event": `UPDATE orchestration_events WHERE event_id = 'event:prune:run-running' SET payload_json = ''`,
+  "event of a thread left to purge": `UPDATE orchestration_events WHERE event_id = 'event:purge:thread:interrupted' SET payload_json = ''`,
+  "purged deleted thread": `UPDATE orchestration_v2_projection_threads WHERE thread_id = 'thread:purged' SET payload_json = ''`,
 };
 
 it.effect.each(
@@ -1544,19 +1638,22 @@ it.effect("a live fork keeps its history when the deleted fork between them is d
     yield* writeThread(middle, now);
     yield* writeThread(forkOf("thread:leaf", middle.id), now);
     yield* sql`
-      INSERT INTO orchestration_v2_projection_context_transfers (
-        context_transfer_id, source_thread_id, target_thread_id, type, status, updated_at,
-        payload_json
-      ) VALUES (
-        'transfer:middle', ${source.id}, ${middle.id}, 'fork', 'consumed',
-        ${DateTime.formatIso(now)}, '{}'
-      )
+      PUT orchestration_v2_projection_context_transfers {
+        context_transfer_id: 'transfer:middle',
+        source_thread_id: ${source.id},
+        target_thread_id: ${middle.id},
+        type: 'fork',
+        status: 'consumed',
+        updated_at: ${DateTime.formatIso(now)},
+        payload_json: '{}'
+      }
     `;
     yield* deleteThread(source, now);
     yield* deleteThread(middle, now);
     yield* sql`
-      UPDATE orchestration_v2_projection_threads SET payload_json = ''
+      UPDATE orchestration_v2_projection_threads
       WHERE thread_id = ${middle.id}
+      SET payload_json = ''
     `;
 
     yield* maintenance.pruneEventStore();

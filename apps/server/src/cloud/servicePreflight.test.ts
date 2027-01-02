@@ -1,4 +1,4 @@
-import * as NodeSqlite from "node:sqlite";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -11,6 +11,7 @@ import * as Path from "effect/Path";
 import * as TestConsole from "effect/testing/TestConsole";
 import * as Command from "effect/cli/Command";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { hostShellWord } from "../cli/invocation.ts";
 import { servicePreflightCommand, trialUnderLauncher } from "../cli/servicePreflight.ts";
@@ -86,7 +87,7 @@ it.each([
   ["a rollback after prepared-timeout", "blocked", 4, { lastUpdate: timedOut }],
   [
     "a large database that does not fit in memory",
-    "blocked",
+    LATEST_DEADLINE_BREAKING_MIGRATION_ID > 0 ? "blocked" : "ready",
     4,
     { liveBytes: 40 * GiB, cacheBytes: 30 * GiB },
   ],
@@ -163,16 +164,34 @@ it.each([
   expect(result.reason.endsWith(moreInfo)).toBe(true);
 });
 
+const withHpqlDb = <A, E>(
+  databasePath: string,
+  fn: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>,
+) =>
+  SqlClient.SqlClient.pipe(
+    Effect.flatMap(fn),
+    Effect.provide(
+      NodeHpqlClient.layer({ filename: databasePath, dialect: "native", strictIndexes: true }),
+    ),
+  );
+
 const makeDatabase = Effect.fn("makeDatabase")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const databasePath = path.join(
     yield* fs.makeTempDirectoryScoped({ prefix: "t3-preflight-" }),
-    "statev2.sqlite",
+    "statev2.hpqldb",
   );
-  const db = new NodeSqlite.DatabaseSync(databasePath);
-  db.exec("CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)");
-  db.close();
+  yield* withHpqlDb(
+    databasePath,
+    (sql) => sql`
+      TABLE t3_schema_migrations {
+        migration_id i64 PRIMARY KEY,
+        created_at str DEFAULT CURRENT_TIMESTAMP,
+        name str
+      }
+    `,
+  );
   return databasePath;
 });
 
@@ -307,12 +326,22 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
       const path = yield* Path.Path;
       const databasePath = path.join(
         yield* fs.makeTempDirectoryScoped({ prefix: "t3-preflight-" }),
-        "state.sqlite",
+        "statev2.hpqldb",
       );
-      const db = new NodeSqlite.DatabaseSync(databasePath);
-      db.exec("CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)");
-      const insert = db.prepare("INSERT INTO effect_sql_migrations VALUES (?, ?)");
-      for (const [id, name] of migrationManifest) insert.run(id, name);
+      yield* withHpqlDb(databasePath, (sql) =>
+        Effect.gen(function* () {
+          yield* sql`
+            TABLE t3_schema_migrations {
+              migration_id i64 PRIMARY KEY,
+              created_at str DEFAULT CURRENT_TIMESTAMP,
+              name str
+            }
+          `;
+          for (const [id, name] of migrationManifest) {
+            yield* sql`PUT t3_schema_migrations { migration_id: ${id}, name: ${name} }`;
+          }
+        }),
+      );
       const preflight = (target = databasePath) =>
         runServicePreflight({ databasePath: target, launcherProtocol: SERVICE_LAUNCHER_PROTOCOL });
 
@@ -327,69 +356,69 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         }).status,
       ).toBe("ready");
 
-      // Only migration 139 is too slow on a large database; the ones after it fit the deadline.
-      const largeTrial = (latest: number) => {
-        db.prepare("DELETE FROM effect_sql_migrations WHERE migration_id > ?").run(latest);
-        return runServicePreflight({
+      const largeTrial = (latest: number) =>
+        withHpqlDb(
           databasePath,
-          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
-          trial: { ...noMemory, liveBytes: 64 * GiB },
-        }).status;
-      };
-      expect(largeTrial(LATEST_DEADLINE_BREAKING_MIGRATION_ID)).toBe("ready");
-      expect(largeTrial(LATEST_DEADLINE_BREAKING_MIGRATION_ID - 1)).toBe("blocked");
-      for (const [id, name] of migrationManifest.filter(
-        ([id]) => id >= LATEST_DEADLINE_BREAKING_MIGRATION_ID,
-      )) {
-        insert.run(id, name);
+          (sql) => sql`DELETE t3_schema_migrations WHERE migration_id > ${latest}`,
+        ).pipe(
+          Effect.map(
+            () =>
+              runServicePreflight({
+                databasePath,
+                launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+                trial: { ...noMemory, liveBytes: 64 * GiB },
+              }).status,
+          ),
+        );
+      expect(yield* largeTrial(LATEST_DEADLINE_BREAKING_MIGRATION_ID)).toBe("ready");
+      if (LATEST_DEADLINE_BREAKING_MIGRATION_ID > 0) {
+        expect(yield* largeTrial(LATEST_DEADLINE_BREAKING_MIGRATION_ID - 1)).toBe("blocked");
       }
+      yield* withHpqlDb(databasePath, (sql) =>
+        Effect.forEach(
+          migrationManifest.filter(([id]) => id >= LATEST_DEADLINE_BREAKING_MIGRATION_ID),
+          ([id, name]) =>
+            sql`PUT t3_schema_migrations { migration_id: ${id}, name: ${name} } ON CONFLICT (migration_id) NOTHING`,
+          { discard: true },
+        ),
+      );
 
-      db.prepare("UPDATE effect_sql_migrations SET name = ? WHERE migration_id = ?").run(
-        "ForkMigration",
-        BUILD_MIGRATION_HEAD,
+      yield* withHpqlDb(
+        databasePath,
+        (sql) =>
+          sql`UPDATE t3_schema_migrations WHERE migration_id = ${BUILD_MIGRATION_HEAD} SET name = 'ForkMigration'`,
       );
       const conflict = preflight();
       expect(conflict.status).toBe("blocked");
       expect(conflict.status === "blocked" ? conflict.reason : "").toContain("ForkMigration");
-      db.prepare("UPDATE effect_sql_migrations SET name = ? WHERE migration_id = ?").run(
-        migrationManifest.at(-1)![1],
-        BUILD_MIGRATION_HEAD,
+      yield* withHpqlDb(
+        databasePath,
+        (sql) =>
+          sql`
+          UPDATE t3_schema_migrations
+          WHERE migration_id = ${BUILD_MIGRATION_HEAD}
+          SET name = ${migrationManifest.at(-1)![1]}
+        `,
       );
-
-      // Startup reconciles this V2 preview history, so it must not block an update.
-      const preview = path.join(path.dirname(databasePath), "preview.sqlite");
-      const previewDb = new NodeSqlite.DatabaseSync(preview);
-      previewDb.exec(
-        "CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)",
-      );
-      const insertPreview = previewDb.prepare("INSERT INTO effect_sql_migrations VALUES (?, ?)");
-      for (const [id, name] of migrationManifest.filter(([id]) => id < 53)) {
-        insertPreview.run(id, name);
-      }
-      insertPreview.run(53, "PullRequestFilesViewed");
-      insertPreview.run(54, "OrchestrationV2");
-      insertPreview.run(55, "RemoveRedundantProjectionIndexes");
-      previewDb.close();
-      expect(preflight(preview).status).toBe("ready");
 
       const newerId = BUILD_MIGRATION_HEAD + 1;
-      insert.run(newerId, "FromNightly");
-      db.close();
+      yield* withHpqlDb(
+        databasePath,
+        (sql) => sql`PUT t3_schema_migrations { migration_id: ${newerId}, name: 'FromNightly' }`,
+      );
       const result = preflight();
       expect(result.status).toBe("blocked");
       expect(result.status === "blocked" ? result.reason : "").toContain(`${newerId}_FromNightly`);
-      // The first V2 start would import the incompatible state.sqlite above.
-      expect(preflight(path.join(path.dirname(databasePath), "statev2.sqlite"))).toEqual(result);
       // Servers report this head, so clients see a database a newer build migrated.
       expect(databaseMigrationHead(databasePath)).toBe(newerId);
 
       // A database that exists but cannot be read has an unknown history, so it blocks.
-      const unreadable = path.join(path.dirname(databasePath), "unreadable.sqlite");
+      const unreadable = path.join(path.dirname(databasePath), "unreadable.hpqldb");
       yield* fs.writeFileString(unreadable, "not a database");
       expect(databaseMigrationHead(unreadable)).toBeUndefined();
       expect(preflight(unreadable).status).toBe("blocked");
       // A missing database is a fresh install.
-      expect(databaseMigrationHead(path.join(path.dirname(databasePath), "missing.sqlite"))).toBe(
+      expect(databaseMigrationHead(path.join(path.dirname(databasePath), "missing.hpqldb"))).toBe(
         BUILD_MIGRATION_HEAD,
       );
     }),

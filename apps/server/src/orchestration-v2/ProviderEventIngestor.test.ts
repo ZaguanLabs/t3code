@@ -234,13 +234,12 @@ describe("ProviderEventIngestor progress writes", () => {
             readonly event_type: string;
             readonly occurred_at: string;
             readonly payload_json: string;
-          }>`SELECT event_type, occurred_at, payload_json FROM orchestration_events WHERE sequence = ${sequence}`;
+          }>`GET orchestration_events WHERE sequence = ${sequence} SELECT event_type, occurred_at, payload_json`;
           const encoded = yield* encode(event);
-          assert.deepEqual(row, {
-            event_type: encoded.type,
-            occurred_at: encoded.occurredAt,
-            payload_json: JSON.stringify(encoded.payload),
-          });
+          assert.isDefined(row);
+          assert.equal(row!.event_type, encoded.type);
+          assert.equal(row!.occurred_at, encoded.occurredAt);
+          assert.deepEqual(JSON.parse(row!.payload_json), encoded.payload);
         }
         const replayed = yield* eventStore
           .read({ threadId, afterSequence: stored[0]!.sequence - 1 })

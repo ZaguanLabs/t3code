@@ -4,9 +4,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeOS from "node:os";
-import * as NodeSqlite from "node:sqlite";
-import * as NodeURL from "node:url";
 import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
+import type { HpqlValue } from "@t3tools/shared/nodeHpqlClient";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,10 +20,13 @@ import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
-import { rebuildMessageSearch } from "../src/orchestration-v2/messageSearchIndex.ts";
+import {
+  HPQL_SCHEMA_BATCH,
+  PURE_HPQL_SCHEMA_NAME,
+  PURE_HPQL_SCHEMA_VERSION,
+} from "../src/persistence/HpqlSchema.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { migrateSqliteToHpql } from "../src/persistence/migrateSqliteToHpql.ts";
 
 export class MigrateDevDbNotInWorktreeError extends Schema.TaggedError<MigrateDevDbNotInWorktreeError>()(
   "MigrateDevDbNotInWorktreeError",
@@ -72,7 +76,7 @@ export class MigrateDevDbLegacySourceError extends Schema.TaggedError<MigrateDev
   },
 ) {
   override get message(): string {
-    return `Source database '${this.sourcePath}' holds ${this.legacyThreads} legacy threads the server has not imported into V2 yet, which this command cannot carry over. Start a server once on a T3 home holding a copy of it so it imports them, then pass the userdata/statev2.sqlite that server leaves behind as --source.`;
+    return `Source database '${this.sourcePath}' holds ${this.legacyThreads} legacy threads the server has not imported into V2 yet, which this command cannot carry over. Start a server once on a T3 home holding a copy of it so it imports them, then pass the userdata/statev2.hpqldb that server leaves behind as --source.`;
   }
 }
 
@@ -103,8 +107,8 @@ export class MigrateDevDbDestinationBusyError extends Schema.TaggedError<Migrate
     const detail =
       this.reason === "write-locked"
         ? "the database is write-locked"
-        : "another connection is holding its WAL";
-    return `Dev database at '${this.databasePath}' looks in use (${detail}). Stop the dev server first; if none is running, delete the -wal/-shm files next to it.`;
+        : "another connection is holding its storage handle";
+    return `Dev database at '${this.databasePath}' looks in use (${detail}). Stop the dev server first and retry.`;
   }
 }
 
@@ -138,6 +142,18 @@ interface KeptProject {
   readonly threads: number;
 }
 
+const HPQL_LOCK_CHUNK_BYTES = 64 * 1024 * 1024;
+const BULK_COPY_BATCH_ROWS = 8_192;
+const DELETE_IN_BATCH_SIZE = 500;
+const SQLITE_MAGIC = "SQLite format 3\0";
+
+const isHpqlAlreadyOpenError = (cause: unknown): boolean => {
+  if (typeof cause !== "object" || cause === null) return false;
+  const code = "code" in cause ? cause.code : undefined;
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return code === "STORAGE" && /already open|lock|busy/i.test(message);
+};
+
 const removeDatabaseFiles = Effect.fn("removeDatabaseFiles")(function* (databasePath: string) {
   const fs = yield* FileSystem.FileSystem;
   for (const suffix of ["", "-wal", "-shm"]) {
@@ -158,7 +174,14 @@ const isProcessAlive = (pid: number): boolean => {
   }
 };
 
-// The runtime PID catches idle servers; leftover -shm files can come from read-only connections.
+const isSqliteFile = Effect.fn("isSqliteFile")(function* (filePath: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const bytes = yield* fs.readFile(filePath).pipe(Effect.orElseSucceed(() => new Uint8Array(0)));
+  if (bytes.byteLength < SQLITE_MAGIC.length) return false;
+  return new TextDecoder().decode(bytes.subarray(0, SQLITE_MAGIC.length)) === SQLITE_MAGIC;
+});
+
+// The runtime PID catches idle servers; an exclusive HPQL open catches any remaining writer.
 const ensureNotInUse = Effect.fn("ensureDevDbNotInUse")(function* (databasePath: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -177,29 +200,30 @@ const ensureNotInUse = Effect.fn("ensureDevDbNotInUse")(function* (databasePath:
   if (!(yield* fs.exists(databasePath))) {
     return;
   }
-  const checkpoint = yield* Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    yield* sql.unsafe("PRAGMA busy_timeout = 0").unprepared;
-    yield* sql.unsafe("BEGIN IMMEDIATE").unprepared;
-    yield* sql.unsafe("ROLLBACK").unprepared;
-    return yield* sql.unsafe<{ busy: number }>("PRAGMA wal_checkpoint(TRUNCATE)").unprepared;
-  }).pipe(
-    Effect.provide(NodeSqliteClient.layer({ filename: databasePath })),
-    Effect.mapError(
-      (cause) =>
-        new MigrateDevDbDestinationBusyError({
-          databasePath,
-          reason: "write-locked",
-          cause,
-        }),
-    ),
-  );
-  if (checkpoint[0] !== undefined && Number(checkpoint[0].busy) !== 0) {
-    return yield* new MigrateDevDbDestinationBusyError({
-      databasePath,
-      reason: "wal-held",
-    });
-  }
+  const hpqlModule = yield* Effect.tryPromise({
+    try: () => NodeHpqlClient.loadHpqlEmbeddedModule(),
+    catch: (cause) =>
+      new MigrateDevDbDestinationBusyError({
+        databasePath,
+        reason: "write-locked",
+        cause,
+      }),
+  });
+  yield* Effect.try({
+    try: () => {
+      const db = hpqlModule.Database.open(databasePath, {
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
+      db.close();
+    },
+    catch: (cause) =>
+      new MigrateDevDbDestinationBusyError({
+        databasePath,
+        reason: "write-locked",
+        cause,
+      }),
+  });
 });
 
 // Every kind startup recovery resumes, so a copied family never starts work by itself. The record
@@ -217,6 +241,10 @@ const RECOVERY_KINDS = Object.keys(
 ) as ReadonlyArray<ProjectionStore.ProjectionRecoveryKind>;
 
 const CLEARED_TABLES: ReadonlyArray<string> = [
+  "scheduled_task_webhook_pending",
+  "scheduled_task_webhook_replay_keys",
+  "scheduled_task_webhook_deliveries",
+  "scheduled_task_webhook_relay_deliveries",
   "scheduled_tasks",
   "orchestration_v2_effect_outbox",
   "orchestration_v2_thread_launch_workflows",
@@ -228,120 +256,327 @@ const CLEARED_TABLES: ReadonlyArray<string> = [
 ];
 
 const PROVIDER_SESSIONS_TABLE = "orchestration_v2_projection_provider_sessions";
-const FTS5_SHADOW_SUFFIXES = ["_data", "_idx", "_content", "_docsize", "_config"];
+
+const parseJsonObject = (raw: string | null | undefined): Record<string, unknown> | undefined => {
+  if (typeof raw !== "string") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const rootThreadIdOf = (threadId: string, payload: Record<string, unknown> | undefined): string => {
+  const lineage = payload?.lineage;
+  if (typeof lineage === "object" && lineage !== null && !Array.isArray(lineage)) {
+    const rootThreadId = (lineage as Record<string, unknown>).rootThreadId;
+    if (typeof rootThreadId === "string" && rootThreadId.length > 0) return rootThreadId;
+  }
+  return threadId;
+};
 
 // Settled threads stay: they are most of real history, and the UI shows them. A fork stays listed
 // when its source is archived, so a family is visible while any listed member is (matching
 // isListedThreadLineage: subagents, side chats and workflow steps are never listed).
-const memberIsVisible = (sql: SqlClient.SqlClient) => sql`
-  member.deleted_at IS NULL
-  AND json_extract(member.payload_json, '$.deletedAt') IS NULL
-  AND json_extract(member.payload_json, '$.archivedAt') IS NULL
-  AND json_extract(member.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
-  AND json_extract(member.payload_json, '$.lineage.sideChat') IS NOT 1
-  AND json_extract(member.payload_json, '$.lineage.workflowStep') IS NOT 1`;
+const isVisibleThreadMember = (
+  deletedAt: string | null,
+  payload: Record<string, unknown> | undefined,
+): boolean => {
+  if (deletedAt !== null) return false;
+  if (payload === undefined) return true;
+  if (payload.deletedAt !== null && payload.deletedAt !== undefined) return false;
+  if (payload.archivedAt !== null && payload.archivedAt !== undefined) return false;
+  const lineage = payload.lineage;
+  if (typeof lineage === "object" && lineage !== null && !Array.isArray(lineage)) {
+    const rec = lineage as Record<string, unknown>;
+    if (rec.relationshipToParent === "subagent") return false;
+    if (rec.sideChat === true || rec.sideChat === 1) return false;
+    if (rec.workflowStep === true || rec.workflowStep === 1) return false;
+  }
+  return true;
+};
 
-// One read transaction keeps the copy, and its legacy-thread guard, consistent with concurrent
-// server writes. The server imports V1 threads at boot, and the copy keeps only threads with V2
-// rows, so unimported ones would vanish silently (see LegacyV1ThreadImporter.pendingThreadCount).
-const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (sourcePath: string) {
-  const sql = yield* SqlClient.SqlClient;
-  yield* sql`ATTACH DATABASE ${`${NodeURL.pathToFileURL(sourcePath).href}?mode=ro`} AS src`;
+const defaultValueForColType = (colType: string, nullable: boolean): HpqlValue => {
+  if (nullable) return null;
+  const lower = colType.toLowerCase();
+  if (lower.startsWith("bool")) return false;
+  if (lower.startsWith("i") || lower.startsWith("u")) return 0;
+  if (lower.startsWith("f")) return 0;
+  if (lower.startsWith("bytes") || lower.startsWith("blob") || lower.startsWith("varbinary")) {
+    return new Uint8Array(0);
+  }
+  return "";
+};
 
-  yield* sql.withTransaction(
-    Effect.gen(function* () {
-      const schema = yield* sql<{ type: string; name: string; sql: string }>`
-        SELECT type, name, sql FROM src.sqlite_master
-        WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'`;
-      const threadColumns = yield* sql<{ name: string; notnull: number }>`
-        SELECT m.name, c."notnull" FROM src.sqlite_master m, pragma_table_info(m.name, 'src') c
-        WHERE m.type = 'table' AND c.name = 'thread_id'`;
-      const threadIdNullable = new Map(threadColumns.map((row) => [row.name, row.notnull === 0]));
-      // FTS5 makes its own shadow tables and contentless rows cannot be copied:
-      // create the virtual table, skip its shadow tables and rows, and rebuild the
-      // index once the messages and triggers are in.
-      const virtualTables = schema
-        .filter((entry) => entry.type === "table" && /^CREATE VIRTUAL TABLE/i.test(entry.sql))
-        .map((entry) => entry.name);
-      const isShadowTable = (name: string) =>
-        virtualTables.some((virtual) =>
-          FTS5_SHADOW_SUFFIXES.some((suffix) => name === `${virtual}${suffix}`),
+const checkLegacyThreadGuard = (
+  db: NodeHpqlClient.HpqlDatabase,
+  sourcePath: string,
+  tableSet: ReadonlySet<string>,
+  filtered: boolean,
+): MigrateDevDbLegacySourceError | undefined => {
+  if (!tableSet.has("projection_threads")) return undefined;
+  const [pending] = filtered
+    ? db.query<{ readonly count: number | bigint }>(`
+        GET projection_threads AS thread SCAN
+        WHERE NOT EXISTS (
+          GET orchestration_events AS event
+          WHERE event.application_event_version = 2
+            AND event.aggregate_kind = 'thread'
+            AND event.stream_id = thread.thread_id
+            AND event.event_type = 'thread.created'
+          SELECT 1
+        )
+        SELECT COUNT(*) AS count;
+      `)
+    : db.query<{ readonly count: number | bigint }>(
+        "GET projection_threads SCAN SELECT COUNT(*) AS count;",
+      );
+  const legacyThreads = Number(pending?.count ?? 0);
+  return legacyThreads > 0
+    ? new MigrateDevDbLegacySourceError({ sourcePath, legacyThreads })
+    : undefined;
+};
+
+const copySourceSlice = Effect.fn("copyDevDbSourceSlice")(function* (
+  sourcePath: string,
+  snapshotPath: string,
+) {
+  if (yield* isSqliteFile(sourcePath)) {
+    yield* migrateSqliteToHpql(sourcePath, snapshotPath).pipe(
+      Effect.mapError(
+        (cause) =>
+          new MigrateDevDbPhaseError({ phase: "snapshot", databasePath: sourcePath, cause }),
+      ),
+    );
+    const hpqlModule = yield* Effect.tryPromise({
+      try: () => NodeHpqlClient.loadHpqlEmbeddedModule(),
+      catch: (cause) =>
+        new MigrateDevDbPhaseError({ phase: "snapshot", databasePath: snapshotPath, cause }),
+    });
+    const guardError = yield* Effect.try({
+      try: () => {
+        const db = hpqlModule.Database.open(snapshotPath, {
+          readOnly: true,
+          encryption: { mode: "none" },
+          strictIndexes: true,
+        });
+        try {
+          const tableSet = new Set(
+            db
+              .query<{ readonly table_name: string }>("GET _hpql_tables SCAN SELECT table_name;")
+              .map((row) => row.table_name),
+          );
+          return checkLegacyThreadGuard(
+            db,
+            sourcePath,
+            tableSet,
+            tableSet.has("orchestration_v2_projection_threads"),
+          );
+        } finally {
+          db.close();
+        }
+      },
+      catch: (cause) =>
+        new MigrateDevDbPhaseError({ phase: "snapshot", databasePath: snapshotPath, cause }),
+    });
+    if (guardError !== undefined) return yield* guardError;
+    return;
+  }
+
+  const hpqlModule = yield* Effect.tryPromise({
+    try: () => NodeHpqlClient.loadHpqlEmbeddedModule(),
+    catch: (cause) =>
+      new MigrateDevDbPhaseError({ phase: "snapshot", databasePath: sourcePath, cause }),
+  });
+
+  const legacyError = yield* Effect.tryPromise({
+    try: async (): Promise<MigrateDevDbLegacySourceError | undefined> => {
+      const sourceDb = hpqlModule.Database.open(sourcePath, {
+        readOnly: true,
+        encryption: { mode: "none" },
+        strictIndexes: true,
+      });
+      let snapshotDb: NodeHpqlClient.HpqlDatabase | undefined;
+      try {
+        const sourceTables = new Set(
+          sourceDb
+            .query<{ readonly table_name: string }>("GET _hpql_tables SCAN SELECT table_name;")
+            .map((row) => row.table_name),
         );
-      const tables = schema.filter((entry) => entry.type === "table" && !isShadowTable(entry.name));
-      const filtered = tables.some((table) => table.name === "orchestration_v2_projection_threads");
-      // A row that points into a cleared table cannot be copied, so whatever references one is
-      // cleared with it, however far down the chain a newer migration added it.
-      const references = yield* sql<{ name: string; parent: string }>`
-        SELECT m.name, f."table" AS parent FROM src.sqlite_master m, pragma_foreign_key_list(m.name, 'src') f
-        WHERE m.type = 'table'`;
-      const cleared = new Set(CLEARED_TABLES);
-      for (let grew = true; grew;) {
-        grew = false;
-        for (const { name, parent } of references) {
-          if (cleared.has(parent) && !cleared.has(name)) {
-            cleared.add(name);
-            grew = true;
+        const filtered = sourceTables.has("orchestration_v2_projection_threads");
+        const guardError = checkLegacyThreadGuard(sourceDb, sourcePath, sourceTables, filtered);
+        if (guardError !== undefined) return guardError;
+
+        const copiedThreads = new Set<string>();
+        if (filtered) {
+          const threadRows = sourceDb.query<{
+            readonly thread_id: string;
+            readonly deleted_at: string | null;
+            readonly payload_json: string;
+          }>(
+            "GET orchestration_v2_projection_threads SCAN SELECT thread_id, deleted_at, payload_json;",
+          );
+          const rootByThread = new Map<string, string>();
+          const visibleRoots = new Set<string>();
+          for (const row of threadRows) {
+            const payload = parseJsonObject(row.payload_json);
+            const rootId = rootThreadIdOf(row.thread_id, payload);
+            rootByThread.set(row.thread_id, rootId);
+            if (isVisibleThreadMember(row.deleted_at, payload)) {
+              visibleRoots.add(rootId);
+            }
+          }
+          for (const [threadId, rootId] of rootByThread) {
+            if (visibleRoots.has(rootId) && rootByThread.has(rootId)) {
+              copiedThreads.add(threadId);
+            }
           }
         }
-      }
 
-      if (tables.some((table) => table.name === "projection_threads")) {
-        // The V2 tables, application_event_version, and the partial index arrive in
-        // the same migration. Without the hint SQLite scans each thread's stream.
-        const [pending] = filtered
-          ? yield* sql<{ count: number }>`
-              SELECT COUNT(*) AS count FROM src.projection_threads AS thread
-              WHERE NOT EXISTS (
-                SELECT 1
-                FROM src.orchestration_events AS event INDEXED BY orchestration_events_v2_created_threads_idx
-                WHERE event.application_event_version = 2
-                  AND event.aggregate_kind = 'thread'
-                  AND event.stream_id = thread.thread_id
-                  AND event.event_type = 'thread.created'
-              )`
-          : yield* sql<{ count: number }>`SELECT COUNT(*) AS count FROM src.projection_threads`;
-        const legacyThreads = Number(pending?.count ?? 0);
-        if (legacyThreads > 0) {
-          return yield* new MigrateDevDbLegacySourceError({ sourcePath, legacyThreads });
+        snapshotDb = hpqlModule.Database.open(snapshotPath, {
+          encryption: { mode: "none" },
+          cacheBytes: 0,
+          searchCacheBytes: 0,
+          durability: "none",
+          strictIndexes: true,
+        });
+        snapshotDb.executeBatch(HPQL_SCHEMA_BATCH);
+        snapshotDb.execute(
+          "PUT t3_schema_migrations { migration_id: $1, name: $2 } ON CONFLICT (migration_id) NOTHING;",
+          [PURE_HPQL_SCHEMA_VERSION, PURE_HPQL_SCHEMA_NAME],
+        );
+
+        const cleared = new Set(CLEARED_TABLES);
+        const targetTables = snapshotDb
+          .query<{ readonly table_name: string }>("GET _hpql_tables SCAN SELECT table_name;")
+          .map((row) => row.table_name)
+          .filter((name) => name !== "t3_schema_migrations" && !cleared.has(name));
+
+        const loader = snapshotDb.bulkLoader();
+        for (const tableName of targetTables) {
+          if (!sourceTables.has(tableName)) continue;
+
+          const targetCols = snapshotDb.query<{
+            readonly column_name: string;
+            readonly col_type: string;
+            readonly nullable: boolean;
+          }>(
+            "GET _hpql_columns SCAN WHERE table_name = $1 ORDER BY ordinal SELECT column_name, col_type, nullable;",
+            [tableName],
+          );
+          const sourceCols = sourceDb.query<{
+            readonly column_name: string;
+          }>("GET _hpql_columns SCAN WHERE table_name = $1 ORDER BY ordinal SELECT column_name;", [
+            tableName,
+          ]);
+          const sourceColSet = new Set(sourceCols.map((c) => c.column_name));
+          const selectedSourceCols = targetCols
+            .filter((c) => sourceColSet.has(c.column_name))
+            .map((c) => c.column_name);
+          if (selectedSourceCols.length === 0) continue;
+
+          const sourceIdx = new Map<string, number>();
+          selectedSourceCols.forEach((col, i) => sourceIdx.set(col, i));
+          const threadCol = targetCols.find((c) => c.column_name === "thread_id");
+          const threadIdx = sourceIdx.get("thread_id");
+          const aggKindIdx = sourceIdx.get("aggregate_kind");
+          const streamIdIdx = sourceIdx.get("stream_id");
+
+          const selectSql = `GET \`${tableName}\` SCAN SELECT ${selectedSourceCols.map((c) => `\`${c}\``).join(", ")};`;
+          const rows =
+            sourceDb.queryValues !== undefined
+              ? sourceDb.queryValues(selectSql)
+              : sourceDb
+                  .query<Record<string, HpqlValue>>(selectSql)
+                  .map((r) => selectedSourceCols.map((c) => r[c] ?? null));
+
+          const batch: Array<Array<HpqlValue>> = [];
+          for (const raw of rows) {
+            if (filtered) {
+              if (
+                tableName === "orchestration_events" &&
+                aggKindIdx !== undefined &&
+                streamIdIdx !== undefined
+              ) {
+                const kind = raw[aggKindIdx];
+                const streamId = raw[streamIdIdx];
+                if (
+                  kind === "thread" &&
+                  (typeof streamId !== "string" || !copiedThreads.has(streamId))
+                ) {
+                  continue;
+                }
+              } else if (
+                threadCol !== undefined &&
+                threadIdx !== undefined &&
+                tableName !== PROVIDER_SESSIONS_TABLE
+              ) {
+                const tid = raw[threadIdx];
+                if (tid === null || tid === undefined) {
+                  if (!threadCol.nullable) continue;
+                } else if (typeof tid !== "string" || !copiedThreads.has(tid)) {
+                  continue;
+                }
+              }
+            }
+            const outRow = targetCols.map((col) => {
+              const idx = sourceIdx.get(col.column_name);
+              if (idx === undefined) return defaultValueForColType(col.col_type, col.nullable);
+              const val = raw[idx];
+              if (val === null || val === undefined) {
+                return defaultValueForColType(col.col_type, col.nullable);
+              }
+              return val;
+            });
+            batch.push(outRow);
+            if (batch.length >= BULK_COPY_BATCH_ROWS) {
+              if (loader.extendAsync !== undefined) {
+                await loader.extendAsync(tableName, batch);
+              } else {
+                loader.extend(tableName, batch);
+              }
+              batch.length = 0;
+              if (loader.bufferedBytes >= HPQL_LOCK_CHUNK_BYTES) {
+                await loader.flushChunkAsync();
+              }
+            }
+          }
+          if (batch.length > 0) {
+            if (loader.extendAsync !== undefined) {
+              await loader.extendAsync(tableName, batch);
+            } else {
+              loader.extend(tableName, batch);
+            }
+            batch.length = 0;
+          }
+          if (loader.bufferedBytes >= HPQL_LOCK_CHUNK_BYTES) {
+            await loader.flushChunkAsync();
+          }
+        }
+        await loader.finishAsync();
+        await snapshotDb.checkpointAsync();
+        return undefined;
+      } finally {
+        try {
+          if (snapshotDb !== undefined && !snapshotDb.isClosed) snapshotDb.close();
+        } catch {
+          // Ignore close error on cleanup path.
+        }
+        try {
+          if (!sourceDb.isClosed) sourceDb.close();
+        } catch {
+          // Ignore close error on cleanup path.
         }
       }
+    },
+    catch: (cause) =>
+      new MigrateDevDbPhaseError({ phase: "snapshot", databasePath: sourcePath, cause }),
+  });
 
-      for (const table of tables) yield* sql.unsafe(table.sql).unprepared;
-      if (filtered) {
-        yield* sql`CREATE TEMP TABLE copied_threads (thread_id TEXT PRIMARY KEY)`;
-        yield* sql`INSERT OR IGNORE INTO copied_threads
-          SELECT family.thread_id FROM src.orchestration_v2_projection_threads family
-          JOIN src.orchestration_v2_projection_threads root ON root.thread_id =
-            COALESCE(json_extract(family.payload_json, '$.lineage.rootThreadId'), family.thread_id)
-          WHERE root.thread_id IN (
-            SELECT COALESCE(json_extract(member.payload_json, '$.lineage.rootThreadId'), member.thread_id)
-            FROM src.orchestration_v2_projection_threads member
-            WHERE ${memberIsVisible(sql)})`;
-      }
-      for (const { name } of tables) {
-        if (cleared.has(name) || virtualTables.includes(name)) continue;
-        const nullable = threadIdNullable.get(name);
-        const filter = !filtered
-          ? ""
-          : name === "orchestration_events"
-            ? // Two ranges let SQLite seek the (aggregate_kind, stream_id) index instead of scanning.
-              `WHERE (aggregate_kind = 'thread' AND stream_id IN (SELECT thread_id FROM copied_threads))
-                OR aggregate_kind < 'thread' OR aggregate_kind > 'thread'`
-            : nullable === undefined || name === PROVIDER_SESSIONS_TABLE
-              ? ""
-              : `WHERE thread_id IN (SELECT thread_id FROM copied_threads)${nullable ? " OR thread_id IS NULL" : ""}`;
-        yield* sql.unsafe(`INSERT INTO main."${name}" SELECT * FROM src."${name}" ${filter}`)
-          .unprepared;
-      }
-      yield* sql`DELETE FROM main.sqlite_sequence`;
-      yield* sql`INSERT INTO main.sqlite_sequence SELECT name, seq FROM src.sqlite_sequence`;
-      for (const entry of schema) {
-        if (entry.type !== "table") yield* sql.unsafe(entry.sql).unprepared;
-      }
-      yield* rebuildMessageSearch(sql);
-    }),
-  );
-  yield* sql`DETACH DATABASE src`;
+  if (legacyError !== undefined) return yield* legacyError;
 });
 
 /**
@@ -354,14 +589,21 @@ export const resumableThreadIds = Effect.fn("resumableDevDbThreadIds")(function*
   const recovery = yield* Effect.forEach(RECOVERY_KINDS, (kind) =>
     projections.getRecoveryThreadIds(kind),
   );
-  const failedOrRecovering = yield* sql<{ thread_id: string }>`
-    SELECT r.thread_id FROM orchestration_v2_projection_runs r
-    WHERE r.status = 'failed' AND r.ordinal = (
-      SELECT MAX(latest.ordinal) FROM orchestration_v2_projection_runs latest
-      WHERE latest.thread_id = r.thread_id)
+  const failedOrRecovering = yield* sql<{ readonly thread_id: string }>`
+    GET orchestration_v2_projection_runs AS r SCAN
+    WHERE r.status = 'failed'
+      AND r.ordinal = (
+        GET orchestration_v2_projection_runs AS latest
+        WHERE latest.thread_id = r.thread_id
+        SELECT MAX(latest.ordinal)
+      )
+    SELECT r.thread_id
     UNION
-    SELECT thread_id FROM orchestration_v2_projection_threads
-    WHERE json_extract(payload_json, '$.limitRecovery') IS NOT NULL`;
+    GET orchestration_v2_projection_threads SCAN
+    WHERE json_valid(payload_json) = 1
+      AND json_extract(payload_json, '$.limitRecovery') IS NOT NULL
+    SELECT thread_id
+  `;
   return [
     ...new Set<string>([...recovery.flat(), ...failedOrRecovering.map((row) => row.thread_id)]),
   ];
@@ -375,6 +617,14 @@ export class MigrateDevDbResumableWorkError extends Schema.TaggedError<MigrateDe
     return `${this.databasePath} still holds ${this.threads} threads a server would resume.`;
   }
 }
+
+const chunkArray = <T>(items: ReadonlyArray<T>, size: number): Array<ReadonlyArray<T>> => {
+  const chunks: Array<ReadonlyArray<T>> = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+};
 
 /**
  * Drops, in place, every thread family a server started on `databasePath` would resume, and fails
@@ -406,15 +656,19 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
       Effect.orElseSucceed(() => Option.none<string>()),
     );
   const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".t3"));
-  const liveDatabase = path.join(sharedHome, "userdata", "statev2.sqlite");
-  const [target, live] = yield* Effect.all([resolve(databasePath), resolve(liveDatabase)]);
+  const liveCandidates = [
+    path.join(sharedHome, "userdata", "statev2.hpqldb"),
+    path.join(sharedHome, "userdata", "statev2.sqlite"),
+  ];
+  const target = yield* resolve(databasePath);
+  const livePaths = yield* Effect.forEach(liveCandidates, resolve);
   const targetIdentity = yield* identity(target);
   const liveIdentities = yield* Effect.forEach(
-    [liveDatabase, `${liveDatabase}-wal`, `${liveDatabase}-shm`],
+    [...liveCandidates, `${liveCandidates[1]}-wal`, `${liveCandidates[1]}-shm`],
     identity,
   );
   if (
-    comparable(target) === comparable(live) ||
+    livePaths.some((live) => comparable(target) === comparable(live)) ||
     (Option.isSome(targetIdentity) &&
       liveIdentities.some(
         (candidate) => Option.isSome(candidate) && candidate.value === targetIdentity.value,
@@ -428,33 +682,82 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
     const sql = yield* SqlClient.SqlClient;
     const resumable = yield* resumableThreadIds();
     if (resumable.length > 0) {
-      yield* sql`CREATE TEMP TABLE resumable_families (thread_id TEXT PRIMARY KEY)`;
-      yield* sql`INSERT OR IGNORE INTO resumable_families
-        SELECT family.thread_id FROM orchestration_v2_projection_threads family
-        WHERE COALESCE(json_extract(family.payload_json, '$.lineage.rootThreadId'), family.thread_id) IN (
-          SELECT COALESCE(json_extract(payload_json, '$.lineage.rootThreadId'), thread_id)
-          FROM orchestration_v2_projection_threads WHERE thread_id IN ${sql.in(resumable)})`;
+      const resumableSet = new Set(resumable);
+      const allThreads = yield* sql<{
+        readonly thread_id: string;
+        readonly payload_json: string;
+      }>`GET orchestration_v2_projection_threads SCAN SELECT thread_id, payload_json`;
+      const resumableRoots = new Set<string>();
+      const rootByThread = new Map<string, string>();
+      for (const row of allThreads) {
+        const rootId = rootThreadIdOf(row.thread_id, parseJsonObject(row.payload_json));
+        rootByThread.set(row.thread_id, rootId);
+        if (resumableSet.has(row.thread_id)) resumableRoots.add(rootId);
+      }
+      const familySet = new Set<string>(resumable);
+      for (const [threadId, rootId] of rootByThread) {
+        if (resumableRoots.has(rootId)) familySet.add(threadId);
+      }
+      const familyIds = [...familySet];
+
+      const threadTables = yield* sql<{ readonly table_name: string }>`
+        GET _hpql_columns SCAN
+        WHERE column_name = 'thread_id'
+          AND table_name <> ${PROVIDER_SESSIONS_TABLE}
+        SELECT table_name
+      `;
+      const bindings = yield* sql<{
+        readonly provider_session_id: string;
+        readonly thread_id: string;
+      }>`
+        GET orchestration_v2_projection_provider_session_bindings SCAN
+        SELECT provider_session_id, thread_id
+      `;
+      const keptBoundSessions = new Set<string>();
+      for (const row of bindings) {
+        if (!familySet.has(row.thread_id)) {
+          keptBoundSessions.add(row.provider_session_id);
+        }
+      }
+      const sessions = yield* sql<{
+        readonly provider_session_id: string;
+        readonly thread_id: string | null;
+      }>`
+        GET orchestration_v2_projection_provider_sessions SCAN
+        SELECT provider_session_id, thread_id
+      `;
+      const droppableSessionIds = sessions
+        .filter(
+          (row) =>
+            row.thread_id !== null &&
+            familySet.has(row.thread_id) &&
+            !keptBoundSessions.has(row.provider_session_id),
+        )
+        .map((row) => row.provider_session_id);
+
       yield* sql.withTransaction(
         Effect.gen(function* () {
-          for (const { name } of yield* sql<{ name: string }>`
-            SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
-            WHERE m.type = 'table' AND c.name = 'thread_id'
-              AND m.name <> ${PROVIDER_SESSIONS_TABLE}`) {
-            yield* sql`DELETE FROM ${sql(name)}
-              WHERE thread_id IN (SELECT thread_id FROM resumable_families)`;
+          for (const batch of chunkArray(familyIds, DELETE_IN_BATCH_SIZE)) {
+            for (const { table_name: name } of threadTables) {
+              yield* sql`DELETE ${sql(name)} SCAN WHERE thread_id IN ${sql.in(batch)}`;
+            }
+            yield* sql`
+              DELETE orchestration_v2_projection_context_transfers SCAN
+              WHERE source_thread_id IN ${sql.in(batch)}
+                 OR target_thread_id IN ${sql.in(batch)}
+            `;
+            yield* sql`
+              DELETE orchestration_events
+              WHERE aggregate_kind = 'thread'
+                AND stream_id IN ${sql.in(batch)}
+            `;
           }
-          // A session a kept thread still binds stays, as pruning keeps it.
-          yield* sql`DELETE FROM ${sql(PROVIDER_SESSIONS_TABLE)}
-            WHERE thread_id IN (SELECT thread_id FROM resumable_families)
-              AND provider_session_id NOT IN (
-                SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
-                WHERE thread_id NOT IN (SELECT thread_id FROM resumable_families)
-              )`;
-          yield* sql`DELETE FROM orchestration_v2_projection_context_transfers
-            WHERE source_thread_id IN (SELECT thread_id FROM resumable_families)
-               OR target_thread_id IN (SELECT thread_id FROM resumable_families)`;
-          yield* sql`DELETE FROM orchestration_events WHERE aggregate_kind = 'thread'
-            AND stream_id IN (SELECT thread_id FROM resumable_families)`;
+          for (const batch of chunkArray(droppableSessionIds, DELETE_IN_BATCH_SIZE)) {
+            yield* sql`
+              DELETE orchestration_v2_projection_provider_sessions
+              WHERE provider_session_id IN ${sql.in(batch)}
+            `;
+          }
         }),
       );
     }
@@ -465,167 +768,297 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
     return resumable.length;
   }).pipe(
     Effect.provide(
-      ProjectionStore.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: target }))),
+      ProjectionStore.layer.pipe(
+        Layer.provideMerge(
+          NodeHpqlClient.layer({ filename: target, dialect: "native", strictIndexes: true }),
+        ),
+      ),
     ),
   );
 });
 
+const stripPullRequestWatches = (payloadJson: string): string | undefined => {
+  const parsed = parseJsonObject(payloadJson);
+  if (parsed === undefined || !Array.isArray(parsed.pullRequests)) return undefined;
+  let changed = false;
+  const pullRequests = parsed.pullRequests.map((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+    if (!("watch" in entry)) return entry;
+    changed = true;
+    const { watch: _watch, ...rest } = entry as Record<string, unknown>;
+    return rest;
+  });
+  return changed ? JSON.stringify({ ...parsed, pullRequests }) : undefined;
+};
+
+const stripRunOnSettleScripts = (scriptsJson: string): string | undefined => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(scriptsJson);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  let changed = false;
+  const next = parsed.map((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+    if (!("runOnSettle" in entry)) return entry;
+    changed = true;
+    const { runOnSettle: _runOnSettle, ...rest } = entry as Record<string, unknown>;
+    return rest;
+  });
+  return changed ? JSON.stringify(next) : undefined;
+};
+
 const pruneSnapshot = Effect.fn("pruneDevDbSnapshot")(function* (input: RunMigrateDevDbInput) {
   const sql = yield* SqlClient.SqlClient;
 
-  yield* sql`CREATE TEMP TABLE live_threads (thread_id TEXT PRIMARY KEY)`;
-  for (const threadId of yield* resumableThreadIds()) {
-    yield* sql`INSERT INTO live_threads (thread_id) VALUES (${threadId})`;
+  const liveThreads = new Set(yield* resumableThreadIds());
+  const allThreads = yield* sql<{
+    readonly thread_id: string;
+    readonly project_id: string;
+    readonly updated_at: string;
+    readonly deleted_at: string | null;
+    readonly payload_json: string;
+  }>`
+    GET orchestration_v2_projection_threads SCAN
+    SELECT thread_id, project_id, updated_at, deleted_at, payload_json
+  `;
+  const allProjects = yield* sql<{
+    readonly project_id: string;
+    readonly title: string;
+    readonly updated_at: string;
+    readonly deleted_at: string | null;
+    readonly scripts_json: string;
+  }>`
+    GET projection_projects SCAN
+    SELECT project_id, title, updated_at, deleted_at, scripts_json
+  `;
+
+  // Group threads into whole families to preserve fork and subagent lineage reads.
+  const threadById = new Map(allThreads.map((row) => [row.thread_id, row]));
+  const familyMembers = new Map<string, Array<(typeof allThreads)[number]>>();
+  for (const row of allThreads) {
+    const rootId = rootThreadIdOf(row.thread_id, parseJsonObject(row.payload_json));
+    const list = familyMembers.get(rootId) ?? [];
+    list.push(row);
+    familyMembers.set(rootId, list);
   }
 
-  // Clone or drop whole thread families to preserve fork and subagent lineage reads.
-  yield* sql`CREATE TEMP TABLE thread_families AS
-    SELECT thread_id, updated_at,
-      COALESCE(json_extract(payload_json, '$.lineage.rootThreadId'), thread_id) AS root_id
-    FROM orchestration_v2_projection_threads`;
+  interface StoppedFamily {
+    readonly rootId: string;
+    readonly projectId: string;
+    readonly updatedAt: string;
+    readonly size: number;
+    readonly memberIds: ReadonlyArray<string>;
+  }
+  const stoppedFamilies: Array<StoppedFamily> = [];
+  for (const [rootId, members] of familyMembers) {
+    const root = threadById.get(rootId);
+    if (root === undefined) continue;
+    const hasVisibleMember = members.some((member) =>
+      isVisibleThreadMember(member.deleted_at, parseJsonObject(member.payload_json)),
+    );
+    if (!hasVisibleMember) continue;
+    if (members.some((member) => liveThreads.has(member.thread_id))) continue;
+    let maxUpdatedAt = members[0]!.updated_at;
+    for (const member of members) {
+      if (member.updated_at > maxUpdatedAt) maxUpdatedAt = member.updated_at;
+    }
+    stoppedFamilies.push({
+      rootId,
+      projectId: root.project_id,
+      updatedAt: maxUpdatedAt,
+      size: members.length,
+      memberIds: members.map((member) => member.thread_id),
+    });
+  }
 
-  yield* sql`CREATE TEMP TABLE stopped_families AS
-    SELECT f.root_id, root.project_id, MAX(f.updated_at) AS updated_at, COUNT(*) AS size
-    FROM thread_families f
-    JOIN orchestration_v2_projection_threads root ON root.thread_id = f.root_id
-    WHERE f.root_id IN (
-      SELECT visible.root_id FROM thread_families visible
-      JOIN orchestration_v2_projection_threads member ON member.thread_id = visible.thread_id
-      WHERE ${memberIsVisible(sql)})
-    GROUP BY f.root_id, root.project_id
-    HAVING SUM(f.thread_id IN (SELECT thread_id FROM live_threads)) = 0`;
+  const lastStoppedByProject = new Map<string, string>();
+  for (const family of stoppedFamilies) {
+    const prev = lastStoppedByProject.get(family.projectId);
+    if (prev === undefined || family.updatedAt > prev) {
+      lastStoppedByProject.set(family.projectId, family.updatedAt);
+    }
+  }
 
-  yield* sql`CREATE TEMP TABLE kept_projects AS
-    SELECT p.project_id
-    FROM projection_projects p
-    LEFT JOIN (
-      SELECT project_id, MAX(updated_at) AS last_stopped_at
-      FROM stopped_families
-      GROUP BY project_id
-    ) q ON q.project_id = p.project_id
-    WHERE p.deleted_at IS NULL
-    ORDER BY (q.last_stopped_at IS NULL) ASC,
-      COALESCE(q.last_stopped_at, p.updated_at) DESC
-    LIMIT ${input.projects}`;
+  const activeProjects = allProjects
+    .filter((project) => project.deleted_at === null)
+    .toSorted((a, b) => {
+      const aLast = lastStoppedByProject.get(a.project_id);
+      const bLast = lastStoppedByProject.get(b.project_id);
+      const aNull = aLast === undefined ? 1 : 0;
+      const bNull = bLast === undefined ? 1 : 0;
+      if (aNull !== bNull) return aNull - bNull;
+      const aKey = aLast ?? a.updated_at;
+      const bKey = bLast ?? b.updated_at;
+      return aKey < bKey ? 1 : aKey > bKey ? -1 : 0;
+    });
+  const keptProjectIds = new Set(
+    activeProjects.slice(0, input.projects).map((project) => project.project_id),
+  );
 
-  yield* sql`CREATE TEMP TABLE kept_threads AS
-    SELECT f.thread_id FROM thread_families f
-    WHERE f.root_id IN (
-      SELECT root_id FROM (
-        SELECT
-          sf.root_id,
-          ROW_NUMBER() OVER (
-            PARTITION BY sf.project_id
-            ORDER BY sf.updated_at DESC
-          ) AS recency_rank
-        FROM stopped_families sf
-        JOIN kept_projects kp ON kp.project_id = sf.project_id
-        -- One orchestrator family can hold hundreds of subagents and most of
-        -- the database, so a family larger than the limit is skipped.
-        WHERE sf.size <= ${input.threadsPerProject}
-      )
-      WHERE recency_rank <= ${input.threadsPerProject}
-    )`;
+  const keptThreadIds = new Set<string>();
+  const familiesByProject = new Map<string, Array<StoppedFamily>>();
+  for (const family of stoppedFamilies) {
+    if (!keptProjectIds.has(family.projectId)) continue;
+    // One orchestrator family can hold hundreds of subagents and most of the database,
+    // so a family larger than the limit is skipped.
+    if (family.size > input.threadsPerProject) continue;
+    const list = familiesByProject.get(family.projectId) ?? [];
+    list.push(family);
+    familiesByProject.set(family.projectId, list);
+  }
+  for (const families of familiesByProject.values()) {
+    families.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+    for (const family of families.slice(0, input.threadsPerProject)) {
+      for (const memberId of family.memberIds) {
+        keptThreadIds.add(memberId);
+      }
+    }
+  }
 
-  const threadTables = yield* sql<{ name: string }>`
-    SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
-    WHERE m.type = 'table' AND c.name = 'thread_id'
-      AND m.name <> ${PROVIDER_SESSIONS_TABLE}`;
+  const threadTables = yield* sql<{ readonly table_name: string }>`
+    GET _hpql_columns SCAN
+    WHERE column_name = 'thread_id'
+      AND table_name <> ${PROVIDER_SESSIONS_TABLE}
+    SELECT table_name
+  `;
+  const bindings = yield* sql<{
+    readonly provider_session_id: string;
+    readonly thread_id: string;
+  }>`
+    GET orchestration_v2_projection_provider_session_bindings SCAN
+    SELECT provider_session_id, thread_id
+  `;
+  const keptBoundSessions = new Set<string>();
+  for (const row of bindings) {
+    if (keptThreadIds.has(row.thread_id)) {
+      keptBoundSessions.add(row.provider_session_id);
+    }
+  }
+  const allSessions = yield* sql<{
+    readonly provider_session_id: string;
+    readonly thread_id: string | null;
+  }>`
+    GET orchestration_v2_projection_provider_sessions SCAN
+    SELECT provider_session_id, thread_id
+  `;
+  const dropSessionIds = allSessions
+    .filter(
+      (row) =>
+        (row.thread_id === null || !keptThreadIds.has(row.thread_id)) &&
+        !keptBoundSessions.has(row.provider_session_id),
+    )
+    .map((row) => row.provider_session_id);
+
+  const dropProjectIds = allProjects
+    .filter((project) => !keptProjectIds.has(project.project_id))
+    .map((project) => project.project_id);
+
+  const keptThreadList = [...keptThreadIds];
+  const keptProjectList = [...keptProjectIds];
 
   yield* sql.withTransaction(
     Effect.gen(function* () {
-      yield* sql`DELETE FROM projection_projects
-        WHERE project_id NOT IN (SELECT project_id FROM kept_projects)`;
-      yield* sql`DELETE FROM ${sql(PROVIDER_SESSIONS_TABLE)}
-        WHERE COALESCE(thread_id, '') NOT IN (SELECT thread_id FROM kept_threads)
-          AND provider_session_id NOT IN (
-            SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
-            WHERE thread_id IN (SELECT thread_id FROM kept_threads)
-          )`;
-      for (const { name } of threadTables) {
-        yield* sql.unsafe(
-          `DELETE FROM "${name}" WHERE thread_id NOT IN (SELECT thread_id FROM kept_threads)`,
-        ).unprepared;
+      for (const batch of chunkArray(dropProjectIds, DELETE_IN_BATCH_SIZE)) {
+        yield* sql`DELETE projection_projects WHERE project_id IN ${sql.in(batch)}`;
       }
-      yield* sql`DELETE FROM orchestration_v2_projection_context_transfers
-        WHERE source_thread_id NOT IN (SELECT thread_id FROM kept_threads)
-           OR target_thread_id NOT IN (SELECT thread_id FROM kept_threads)`;
-      yield* sql`DELETE FROM orchestration_events
-        WHERE (aggregate_kind = 'thread'
-            AND stream_id NOT IN (SELECT thread_id FROM kept_threads))
-           OR (aggregate_kind = 'project'
-            AND stream_id NOT IN (SELECT project_id FROM kept_projects))`;
-      yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.pullRequests', json((
-          SELECT json_group_array(json_remove(link.value, '$.watch') ORDER BY link.key)
-          FROM json_each(payload_json, '$.pullRequests') AS link)))
-        WHERE EXISTS (
-          SELECT 1 FROM json_each(payload_json, '$.pullRequests') AS link
-          WHERE json_extract(link.value, '$.watch') IS NOT NULL)`;
+      for (const batch of chunkArray(dropSessionIds, DELETE_IN_BATCH_SIZE)) {
+        yield* sql`
+          DELETE orchestration_v2_projection_provider_sessions
+          WHERE provider_session_id IN ${sql.in(batch)}
+        `;
+      }
+      for (const { table_name: name } of threadTables) {
+        if (keptThreadList.length === 0) {
+          yield* sql`DELETE ${sql(name)} SCAN WHERE true`;
+        } else {
+          yield* sql`DELETE ${sql(name)} SCAN WHERE thread_id NOT IN ${sql.in(keptThreadList)}`;
+        }
+      }
+      if (keptThreadList.length === 0) {
+        yield* sql`DELETE orchestration_v2_projection_context_transfers SCAN WHERE true`;
+        yield* sql`DELETE orchestration_events SCAN WHERE aggregate_kind = 'thread'`;
+      } else {
+        yield* sql`
+          DELETE orchestration_v2_projection_context_transfers SCAN
+          WHERE source_thread_id NOT IN ${sql.in(keptThreadList)}
+             OR target_thread_id NOT IN ${sql.in(keptThreadList)}
+        `;
+        yield* sql`
+          DELETE orchestration_events SCAN
+          WHERE aggregate_kind = 'thread'
+            AND stream_id NOT IN ${sql.in(keptThreadList)}
+        `;
+      }
+      if (keptProjectList.length === 0) {
+        yield* sql`DELETE orchestration_events SCAN WHERE aggregate_kind = 'project'`;
+      } else {
+        yield* sql`
+          DELETE orchestration_events SCAN
+          WHERE aggregate_kind = 'project'
+            AND stream_id NOT IN ${sql.in(keptProjectList)}
+        `;
+      }
+
+      for (const thread of allThreads) {
+        if (!keptThreadIds.has(thread.thread_id)) continue;
+        const stripped = stripPullRequestWatches(thread.payload_json);
+        if (stripped !== undefined) {
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            WHERE thread_id = ${thread.thread_id}
+            SET payload_json = ${stripped}
+          `;
+        }
+      }
       // Copied threads keep their real worktree paths, where a settle script would run.
-      yield* sql`UPDATE projection_projects
-        SET scripts_json = (
-          SELECT json_group_array(json_remove(script.value, '$.runOnSettle') ORDER BY script.key)
-          FROM json_each(scripts_json) AS script)
-        WHERE EXISTS (
-          SELECT 1 FROM json_each(scripts_json) AS script
-          WHERE json_extract(script.value, '$.runOnSettle') IS NOT NULL)`;
+      for (const project of allProjects) {
+        if (!keptProjectIds.has(project.project_id)) continue;
+        const stripped = stripRunOnSettleScripts(project.scripts_json);
+        if (stripped !== undefined) {
+          yield* sql`
+            UPDATE projection_projects
+            WHERE project_id = ${project.project_id}
+            SET scripts_json = ${stripped}
+          `;
+        }
+      }
       for (const table of CLEARED_TABLES) {
-        yield* sql`DELETE FROM ${sql(table)}`;
+        yield* sql`DELETE ${sql(table)} SCAN WHERE true`;
       }
     }),
   );
 
-  const keptProjects = yield* sql<{ title: string; threads: number }>`
+  const keptProjects = yield* sql<{ readonly title: string; readonly threads: number }>`
+    GET projection_projects AS p SCAN
+    ORDER BY p.updated_at DESC
     SELECT
       p.title,
-      (SELECT COUNT(*) FROM orchestration_v2_projection_threads t
-        WHERE t.project_id = p.project_id) AS threads
-    FROM projection_projects p
-    ORDER BY p.updated_at DESC`;
-  const [events] = yield* sql<{ count: number }>`
-    SELECT COUNT(*) AS count FROM orchestration_events`;
+      (
+        GET orchestration_v2_projection_threads AS t
+        WHERE t.project_id = p.project_id
+        SELECT COUNT(*)
+      ) AS threads
+  `;
+  const [events] = yield* sql<{ readonly count: number }>`
+    GET orchestration_events SCAN SELECT COUNT(*) AS count
+  `;
 
   return {
-    projects: keptProjects as ReadonlyArray<KeptProject>,
-    eventCount: events?.count ?? 0,
+    projects: keptProjects.map((row) => ({
+      title: row.title,
+      threads: Number(row.threads),
+    })) as ReadonlyArray<KeptProject>,
+    eventCount: Number(events?.count ?? 0),
   };
 });
-
-// Peer links preview builds recorded 68-70 before main took those slots for other migrations.
-// A snapshot with exactly that history drops the preview's schema so main's 68+ can run.
-const PEER_LINKS_PREVIEW_HISTORY = [
-  "68:PeerLinks",
-  "69:PeerLinkFence",
-  "70:WaitingLinkRequestIndex",
-];
-
-const forgetPeerLinksPreviewHistory = Effect.fn("forgetPeerLinksPreviewHistory")(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  const tables = yield* sql`
-    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'`;
-  if (tables.length === 0) return;
-  const tail = yield* sql<{ migration_id: number; name: string }>`
-    SELECT migration_id, name FROM effect_sql_migrations WHERE migration_id >= 68
-    ORDER BY migration_id`;
-  const history = tail.map((row) => `${row.migration_id}:${row.name}`);
-  if (history.join() !== PEER_LINKS_PREVIEW_HISTORY.join()) return;
-  yield* sql.withTransaction(
-    Effect.gen(function* () {
-      yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_turn_items_waiting_link_idx`;
-      yield* sql`DROP TABLE IF EXISTS peer_environment_links`;
-      yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= 68`;
-    }),
-  );
-});
-
-const SQLITE_BUSY = 5;
 
 export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   input: RunMigrateDevDbInput,
   options: RunMigrateDevDbOptions = {},
 ) {
-  // Negative SQLite LIMITs mean unlimited; validate direct callers as well as CLI flags.
   if (input.projects < 1 || input.threadsPerProject < 0) {
     return yield* Effect.die("projects must be >= 1 and threadsPerProject >= 0");
   }
@@ -633,9 +1066,16 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   const path = yield* Path.Path;
 
   const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".t3"));
-  const sourcePath = path.resolve(
-    input.source ?? path.join(sharedHome, "userdata", "statev2.sqlite"),
-  );
+  const defaultHpqlSource = path.join(sharedHome, "userdata", "statev2.hpqldb");
+  const defaultSqliteSource = path.join(sharedHome, "userdata", "statev2.sqlite");
+  const sourcePath =
+    input.source !== undefined
+      ? path.resolve(input.source)
+      : (yield* fs.exists(defaultHpqlSource))
+        ? defaultHpqlSource
+        : (yield* fs.exists(defaultSqliteSource))
+          ? defaultSqliteSource
+          : defaultHpqlSource;
 
   const baseDir =
     input.baseDir !== undefined
@@ -645,9 +1085,9 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
     return yield* new MigrateDevDbNotInWorktreeError();
   }
   const stateDir = path.join(baseDir, "userdata");
-  const databasePath = path.join(stateDir, "statev2.sqlite");
+  const databasePath = path.join(stateDir, "statev2.hpqldb");
   const snapshotPath = `${databasePath}.migrate-dev-db-tmp`;
-  const lockPath = path.join(stateDir, "migrate-dev-db-lock.sqlite");
+  const lockPath = path.join(stateDir, "migrate-dev-db-lock.hpqldb");
 
   if (!(yield* fs.exists(sourcePath))) {
     return yield* new MigrateDevDbSourceMissingError({ sourcePath });
@@ -673,21 +1113,26 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   }
 
   yield* fs.makeDirectory(stateDir, { recursive: true });
+  const hpqlModule = yield* Effect.tryPromise({
+    try: () => NodeHpqlClient.loadHpqlEmbeddedModule(),
+    catch: (cause) => new MigrateDevDbPhaseError({ phase: "lock", databasePath, cause }),
+  });
   // Held until the seed exits so a second seed cannot delete this one's snapshot or destination.
-  const seedLock = yield* Effect.acquireRelease(
+  yield* Effect.acquireRelease(
     Effect.try({
-      try: () => new NodeSqlite.DatabaseSync(lockPath, { timeout: 0 }),
-      catch: (cause) => new MigrateDevDbPhaseError({ phase: "lock", databasePath, cause }),
+      try: () =>
+        hpqlModule.Database.open(lockPath, {
+          encryption: { mode: "none" },
+          durability: "none",
+          strictIndexes: true,
+        }),
+      catch: (cause) =>
+        isHpqlAlreadyOpenError(cause)
+          ? new MigrateDevDbDestinationBusyError({ databasePath, reason: "seed-running", cause })
+          : new MigrateDevDbPhaseError({ phase: "lock", databasePath, cause }),
     }),
     (db) => Effect.sync(() => db.close()),
   );
-  yield* Effect.try({
-    try: () => seedLock.exec("BEGIN IMMEDIATE"),
-    catch: (cause) =>
-      cause instanceof Error && "errcode" in cause && cause.errcode === SQLITE_BUSY
-        ? new MigrateDevDbDestinationBusyError({ databasePath, reason: "seed-running", cause })
-        : new MigrateDevDbPhaseError({ phase: "lock", databasePath, cause }),
-  });
 
   const wrapPhase =
     (phase: MigrateDevDbPhaseError["phase"], phaseDatabasePath: string) =>
@@ -701,27 +1146,14 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   yield* removeDatabaseFiles(snapshotPath);
   const { executedMigrations, pruned } = yield* Effect.gen(function* () {
     yield* Console.log(`Copying visible threads from ${sourcePath} (read-only)...`);
-    yield* copySourceSlice(sourcePath).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: snapshotPath })),
-      Effect.catchTags({
-        SqlError: (cause) =>
-          Effect.fail(
-            new MigrateDevDbPhaseError({ phase: "snapshot", databasePath: sourcePath, cause }),
-          ),
-      }),
-    );
-    // Checkpoints the destination, so it runs after the copy's legacy guard.
+    yield* copySourceSlice(canonicalSourcePath, snapshotPath);
     yield* ensureNotInUse(databasePath);
 
-    // Migrate first so prune queries can use columns missing from older sources.
     yield* Console.log("Running migrations on the snapshot...");
-    const executed = yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql.unsafe("PRAGMA foreign_keys = ON").unprepared;
-      yield* forgetPeerLinksPreviewHistory();
-      return yield* runMigrations();
-    }).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: snapshotPath })),
+    const executed = yield* runMigrations().pipe(
+      Effect.provide(
+        NodeHpqlClient.layer({ filename: snapshotPath, dialect: "native", strictIndexes: true }),
+      ),
       wrapPhase("migrate", snapshotPath),
     );
 
@@ -731,35 +1163,41 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
     const result = yield* pruneSnapshot(input).pipe(
       Effect.provide(
         ProjectionStore.layer.pipe(
-          Layer.provideMerge(NodeSqliteClient.layer({ filename: snapshotPath })),
+          Layer.provideMerge(
+            NodeHpqlClient.layer({
+              filename: snapshotPath,
+              dialect: "native",
+              strictIndexes: true,
+            }),
+          ),
         ),
       ),
       wrapPhase("prune", snapshotPath),
     );
 
     yield* Console.log(`Compacting into ${databasePath}...`);
+    yield* Effect.tryPromise({
+      try: async () => {
+        const db = hpqlModule.Database.open(snapshotPath, {
+          encryption: { mode: "none" },
+          strictIndexes: true,
+        });
+        try {
+          await db.compactAsync();
+          await db.checkpointAsync();
+        } finally {
+          db.close();
+        }
+      },
+      catch: (cause) => new MigrateDevDbPhaseError({ phase: "compact", databasePath, cause }),
+    });
     // A server may have started during pruning; re-check before replacing its database.
     yield* ensureNotInUse(databasePath);
     yield* removeDatabaseFiles(databasePath);
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`VACUUM INTO ${databasePath}`;
-    }).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: snapshotPath })),
-      wrapPhase("compact", databasePath),
-    );
+    yield* fs.rename(snapshotPath, databasePath).pipe(wrapPhase("compact", databasePath));
     return { executedMigrations: executed, pruned: result };
   }).pipe(Effect.ensuring(removeDatabaseFiles(snapshotPath)));
   yield* fs.chmod(databasePath, 0o600);
-
-  yield* Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    // VACUUM INTO loses WAL mode; restore the server boot setting.
-    yield* sql.unsafe("PRAGMA journal_mode = WAL").unprepared;
-  }).pipe(
-    Effect.provide(NodeSqliteClient.layer({ filename: databasePath })),
-    wrapPhase("compact", databasePath),
-  );
 
   const size = (yield* fs.stat(databasePath)).size;
   return {
@@ -795,7 +1233,7 @@ export const migrateDevDbCommand = Command.make(
     ),
     source: Flag.String("source").pipe(
       Flag.optional,
-      Flag.withDescription("Source database. Defaults to ~/.t3/userdata/statev2.sqlite."),
+      Flag.withDescription("Source database. Defaults to ~/.t3/userdata/statev2.hpqldb."),
     ),
     dropResumable: Flag.String("drop-resumable").pipe(
       Flag.optional,

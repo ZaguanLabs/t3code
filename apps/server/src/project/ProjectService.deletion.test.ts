@@ -88,13 +88,16 @@ const decodeEffectRequest = Schema.decodeUnknownEffect(
 const seedProject = Effect.fn("ProjectDeletionTest.seedProject")(function* (projectId: ProjectId) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`
-    INSERT INTO projection_projects (
-      project_id, title, workspace_root, default_model_selection_json,
-      scripts_json, created_at, updated_at, deleted_at
-    ) VALUES (
-      ${projectId}, 'Deletion test', ${`/work/${projectId}`}, NULL,
-      '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', NULL
-    )
+    PUT projection_projects {
+      project_id: ${projectId},
+      title: 'Deletion test',
+      workspace_root: ${`/work/${projectId}`},
+      default_model_selection_json: NULL,
+      scripts_json: '[]',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      deleted_at: NULL
+    }
   `;
 });
 
@@ -163,11 +166,11 @@ it.effect("retries a partial project deletion without repeating child events or 
         readonly command_id: string;
         readonly event_type: string;
       }>`
-        SELECT sequence, stream_id, command_id, event_type
-        FROM orchestration_events
+        GET orchestration_events SCAN
         WHERE event_type IN ('thread.deleted', 'project.deleted')
           AND stream_id IN (${threadIds[0]}, ${threadIds[1]}, ${projectId})
         ORDER BY sequence ASC
+        SELECT sequence, stream_id, command_id, event_type
       `;
       const readCleanup = sql<{
         readonly effect_id: string;
@@ -175,10 +178,10 @@ it.effect("retries a partial project deletion without repeating child events or 
         readonly command_id: string;
         readonly effect_type: string;
       }>`
-        SELECT effect_id, thread_id, command_id, effect_type
-        FROM orchestration_v2_effect_outbox
+        GET orchestration_v2_effect_outbox
         WHERE thread_id IN (${threadIds[0]}, ${threadIds[1]})
         ORDER BY effect_id ASC
+        SELECT effect_id, thread_id, command_id, effect_type
       `;
       const partialEvents = yield* readDeletions;
       const partialCleanup = yield* readCleanup;
@@ -265,39 +268,69 @@ it.effect(
       const commandId = CommandId.make("command:legacy-project-delete");
       yield* seedProject(projectId);
       yield* sql`
-      INSERT INTO projection_threads (
-        thread_id, project_id, title, model_selection_json,
-        runtime_mode, interaction_mode, branch, worktree_path, latest_turn_id,
-        created_at, updated_at, archived_at, deleted_at
-      ) VALUES (
-        ${threadId}, ${projectId}, 'Legacy thread', '{"instanceId":"codex","model":"gpt-5.4"}',
-        'full-access', 'default', NULL, NULL, NULL,
-        '2026-01-01T00:00:00.000Z', '2026-01-04T00:00:00.000Z', NULL, NULL
-      )
-    `;
+        PUT projection_threads {
+          thread_id: ${threadId},
+          project_id: ${projectId},
+          title: 'Legacy thread',
+          model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+          runtime_mode: 'full-access',
+          interaction_mode: 'default',
+          branch: NULL,
+          worktree_path: NULL,
+          latest_turn_id: NULL,
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-04T00:00:00.000Z',
+          archived_at: NULL,
+          deleted_at: NULL
+        }
+      `;
       yield* sql`
-      INSERT INTO projection_thread_messages (
-        message_id, thread_id, turn_id, role, text, attachments_json,
-        is_streaming, created_at, updated_at
-      ) VALUES
-        (
-          'message:legacy-delete:1', ${threadId}, NULL, 'user', 'First question with screenshot',
-          '[{"type":"image","id":"legacy_screenshot","name":"screenshot.png","mimeType":"image/png","sizeBytes":128}]',
-          0, '2026-01-01T01:00:00.000Z', '2026-01-01T01:00:00.000Z'
-        ),
-        (
-          'message:legacy-delete:2', ${threadId}, NULL, 'assistant', 'First answer', '[]',
-          0, '2026-01-02T01:00:00.000Z', '2026-01-02T01:00:00.000Z'
-        ),
-        (
-          'message:legacy-delete:3', ${threadId}, NULL, 'user', 'Follow-up question', '[]',
-          0, '2026-01-03T01:00:00.000Z', '2026-01-03T01:00:00.000Z'
-        ),
-        (
-          'message:legacy-delete:4', ${threadId}, NULL, 'assistant', 'Follow-up answer', '[]',
-          0, '2026-01-04T01:00:00.000Z', '2026-01-04T01:00:00.000Z'
-        )
-    `;
+        PUT projection_thread_messages
+          {
+            message_id: 'message:legacy-delete:1',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'user',
+            text: 'First question with screenshot',
+            attachments_json: '[{"type":"image","id":"legacy_screenshot","name":"screenshot.png","mimeType":"image/png","sizeBytes":128}]',
+            is_streaming: 0,
+            created_at: '2026-01-01T01:00:00.000Z',
+            updated_at: '2026-01-01T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:legacy-delete:2',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'assistant',
+            text: 'First answer',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-02T01:00:00.000Z',
+            updated_at: '2026-01-02T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:legacy-delete:3',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'user',
+            text: 'Follow-up question',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-03T01:00:00.000Z',
+            updated_at: '2026-01-03T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:legacy-delete:4',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'assistant',
+            text: 'Follow-up answer',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-04T01:00:00.000Z',
+            updated_at: '2026-01-04T01:00:00.000Z'
+          }
+      `;
       yield* TestClock.setTime(Date.parse("2026-09-04T12:00:00.000Z"));
 
       yield* Effect.gen(function* () {
@@ -332,18 +365,18 @@ it.effect(
           readonly v2_deleted_at: string | null;
           readonly project_deleted_at: string | null;
         }>`
-        SELECT v2.deleted_at AS v2_deleted_at,
-          project.deleted_at AS project_deleted_at
-        FROM orchestration_v2_projection_threads AS v2
-        JOIN projection_projects AS project ON project.project_id = v2.project_id
-        WHERE v2.thread_id = ${threadId}
-      `;
+          GET orchestration_v2_projection_threads AS v2
+          JOIN projection_projects AS project ON project.project_id = v2.project_id
+          WHERE v2.thread_id = ${threadId}
+          SELECT v2.deleted_at AS v2_deleted_at, project.deleted_at AS project_deleted_at
+        `;
         assert.lengthOf(rows, 1);
         assert.isNotNull(rows[0]?.v2_deleted_at);
         assert.isNotNull(rows[0]?.project_deleted_at);
         const legacyEvents = yield* sql`
-          SELECT sequence FROM orchestration_events
+          GET orchestration_events
           WHERE application_event_version = 1 AND stream_id = ${threadId}
+          SELECT sequence
         `;
         assert.deepEqual(legacyEvents, []);
 
@@ -352,10 +385,10 @@ it.effect(
           readonly payload_json: string;
           readonly status: string;
         }>`
-        SELECT command_id, payload_json, status
-        FROM orchestration_v2_effect_outbox
-        WHERE thread_id = ${threadId} AND effect_type = 'attachment.cleanup'
-      `;
+          GET orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId} AND effect_type = 'attachment.cleanup'
+          SELECT command_id, payload_json, status
+        `;
         assert.lengthOf(cleanup, 1);
         assert.equal(cleanup[0]?.command_id, `${commandId}:delete-thread:${threadId}`);
         assert.equal(cleanup[0]?.status, "pending");
@@ -375,15 +408,21 @@ it.effect("deletes a project without force once its imported threads were delete
     const threadId = ThreadId.make("thread:imported-emptied");
     yield* seedProject(projectId);
     yield* sql`
-      INSERT INTO projection_threads (
-        thread_id, project_id, title, model_selection_json,
-        runtime_mode, interaction_mode, branch, worktree_path, latest_turn_id,
-        created_at, updated_at, archived_at, deleted_at
-      ) VALUES (
-        ${threadId}, ${projectId}, 'Imported thread', '{"instanceId":"codex","model":"gpt-5.4"}',
-        'full-access', 'default', NULL, NULL, NULL,
-        '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', NULL, NULL
-      )
+      PUT projection_threads {
+        thread_id: ${threadId},
+        project_id: ${projectId},
+        title: 'Imported thread',
+        model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+        runtime_mode: 'full-access',
+        interaction_mode: 'default',
+        branch: NULL,
+        worktree_path: NULL,
+        latest_turn_id: NULL,
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+        archived_at: NULL,
+        deleted_at: NULL
+      }
     `;
     yield* TestClock.setTime(Date.parse("2026-09-04T12:00:00.000Z"));
 
@@ -431,7 +470,7 @@ it.effect("deletes a project without force once its imported threads were delete
         effects: plan.effects,
       });
       const legacy = yield* sql<{ readonly deleted_at: string | null }>`
-        SELECT deleted_at FROM projection_threads WHERE thread_id = ${threadId}
+        GET projection_threads WHERE thread_id = ${threadId} SELECT deleted_at
       `;
       assert.deepEqual(legacy, [{ deleted_at: null }]);
 
@@ -544,20 +583,42 @@ it.effect("force-deletes a project without reading its threads' finished-run his
         ],
       });
       // Rows of a long-finished run and a resolved request; reading them fails, so a bounded delete never does.
-      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
-        (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
-          provider_thread_id, status, payload_json)
-        VALUES ('obsolete-attempt', ${threadId}, 'old-run', 1, 'old-node', 'codex',
-          'old-provider-thread', 'completed', '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_nodes
-        (node_id, thread_id, run_id, root_node_id, kind, status, payload_json)
-        VALUES ('obsolete-tool-call', ${threadId}, 'old-run', 'old-node', 'tool_call',
-          'completed', '{"obsolete":true}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
-        (runtime_request_id, thread_id, node_id, kind, status, created_at, resolved_at,
-          payload_json)
-        VALUES ('obsolete-resolved-request', ${threadId}, 'old-node', 'user_input', 'resolved',
-          '2026-01-01T00:01:00.000Z', '2026-01-01T00:02:00.000Z', '{"obsolete":true}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_run_attempts {
+          attempt_id: 'obsolete-attempt',
+          thread_id: ${threadId},
+          run_id: 'old-run',
+          attempt_ordinal: 1,
+          root_node_id: 'old-node',
+          provider: 'codex',
+          provider_thread_id: 'old-provider-thread',
+          status: 'completed',
+          payload_json: '{"obsolete":true}'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_nodes {
+          node_id: 'obsolete-tool-call',
+          thread_id: ${threadId},
+          run_id: 'old-run',
+          root_node_id: 'old-node',
+          kind: 'tool_call',
+          status: 'completed',
+          payload_json: '{"obsolete":true}'
+        }
+      `;
+      yield* sql`
+        PUT orchestration_v2_projection_runtime_requests {
+          runtime_request_id: 'obsolete-resolved-request',
+          thread_id: ${threadId},
+          node_id: 'old-node',
+          kind: 'user_input',
+          status: 'resolved',
+          created_at: '2026-01-01T00:01:00.000Z',
+          resolved_at: '2026-01-01T00:02:00.000Z',
+          payload_json: '{"obsolete":true}'
+        }
+      `;
 
       yield* service.delete({
         commandId: CommandId.make("command:bounded-force-delete"),

@@ -13342,5 +13342,17 @@
   "d5bca7e6f5971a0d": [["count", "plural", { "=1": "Movida,", "other": [["count"], " movidas,"] }]],
   "7c25781fb54f6d63": [["count", "plural", { "=1": "Removida,", "other": [["count"], " removidas,"] }]],
   "40bd74cc95beb06e": "Não foi possível remover a thread do capitão",
-  "5aabe752b834d77e": "Não foi possível mover a thread para o capitão"
+  "5aabe752b834d77e": "Não foi possível mover a thread para o capitão",
+  "bcff11c396b1fc61": "Banco de dados HPQL",
+  "5250bf7b21eec1c0": "Trocar para o banco de dados HPQL?",
+  "6c3e5484eba0c7af": "Trocar para HPQL",
+  "5f76edd8b3ece11c": "beta hpql sqlite banco de dados armazenamento embutido rust migração",
+  "33566e173fb07b6a": "Armazene conversas e histórico no HPQL em vez do SQLite. As alterações entram em vigor na próxima reinicialização do servidor. Seu banco SQLite migra para o HPQL, mas não há migração do HPQL para o SQLite se você voltar atrás.",
+  "747fc3e2b1736f98": "Ativado. Seu banco SQLite migrará para o HPQL na próxima reinicialização do servidor. Não há migração do HPQL para o SQLite se você voltar atrás.",
+  "314b203ddcc9fd36": "Desativado. Este servidor voltará para o SQLite na próxima reinicialização. Alterações feitas no HPQL não serão migradas de volta para o SQLite.",
+  "7613c423fdd5a71d": "Ativo neste servidor. Voltar para o SQLite não migra as alterações feitas no HPQL.",
+  "ecc9f2ae1ce90a62": "Seu banco SQLite migrará para o HPQL na próxima reinicialização do servidor. Não há migração do HPQL para o SQLite, portanto, se você voltar depois, as alterações feitas no HPQL não serão movidas de volta para o SQLite.",
+  "743265b5799331fb": "Voltar para o SQLite?",
+  "ea24fe29321dd77a": "Este servidor voltará para o SQLite na próxima reinicialização. Não há migração do HPQL para o SQLite, portanto as alterações feitas no HPQL não serão movidas de volta para o SQLite.",
+  "2598d05125c00f06": "Mudar para SQLite"
 }

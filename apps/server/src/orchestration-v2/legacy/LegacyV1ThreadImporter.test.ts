@@ -53,32 +53,48 @@ const seedLegacyThreads = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const threadIds = [ThreadId.make("thread:first"), ThreadId.make("thread:later")];
   yield* sql`
-    INSERT INTO projection_projects (
-      project_id, title, workspace_root, scripts_json, created_at, updated_at
-    ) VALUES (
-      'project:background', 'Legacy project', '/tmp/legacy-background', '[]',
-      '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
-    )
+    PUT projection_projects {
+      project_id: 'project:background',
+      title: 'Legacy project',
+      workspace_root: '/tmp/legacy-background',
+      scripts_json: '[]',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z'
+    }
   `;
   for (const threadId of threadIds) {
     yield* sql`
-      INSERT INTO projection_threads (
-        thread_id, project_id, title, model_selection_json, runtime_mode,
-        interaction_mode, created_at, updated_at
-      ) VALUES (
-        ${threadId}, 'project:background', 'Legacy thread',
-        '{"instanceId":"codex","model":"gpt-5.4"}', 'full-access', 'default',
-        '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
-      )
+      PUT projection_threads {
+        thread_id: ${threadId},
+        project_id: 'project:background',
+        title: 'Legacy thread',
+        model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+        runtime_mode: 'full-access',
+        interaction_mode: 'default',
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z'
+      }
     `;
     yield* sql`
-      INSERT INTO projection_thread_messages (
-        message_id, thread_id, role, text, is_streaming, created_at, updated_at
-      ) VALUES
-        (${`${threadId}:old`}, ${threadId}, 'user', 'Old question', 0,
-          '2026-01-01T01:00:00.000Z', '2026-01-01T01:00:00.000Z'),
-        (${`${threadId}:latest`}, ${threadId}, 'user', 'Latest question', 0,
-          '2026-01-02T01:00:00.000Z', '2026-01-02T01:00:00.000Z')
+      PUT projection_thread_messages
+        {
+          message_id: ${`${threadId}:old`},
+          thread_id: ${threadId},
+          role: 'user',
+          text: 'Old question',
+          is_streaming: 0,
+          created_at: '2026-01-01T01:00:00.000Z',
+          updated_at: '2026-01-01T01:00:00.000Z'
+        },
+        {
+          message_id: ${`${threadId}:latest`},
+          thread_id: ${threadId},
+          role: 'user',
+          text: 'Latest question',
+          is_streaming: 0,
+          created_at: '2026-01-02T01:00:00.000Z',
+          updated_at: '2026-01-02T01:00:00.000Z'
+        }
     `;
   }
 });
@@ -100,14 +116,14 @@ it.effect("resumes interrupted transcript batches after pruning removes their me
       created_at: "2026-01-01T12:00:00.000Z",
       updated_at: "2026-01-01T12:00:00.000Z",
     }));
-    yield* sql`INSERT INTO projection_thread_messages ${sql.insert(replies)}`;
+    yield* sql`PUT projection_thread_messages ${sql.insert(replies)}`;
     yield* importer.reconcileShells;
 
     yield* sql`
       CREATE TEMP TRIGGER interrupt_batch
       BEFORE INSERT ON orchestration_v2_projection_turn_items WHEN NEW.ordinal = 52
       BEGIN
-        SELECT RAISE(ABORT, 'interrupted during the second batch');
+        GET json_each('[null]') SELECT RAISE(ABORT, 'interrupted during the second batch');
       END
     `;
     yield* importer.ensureTranscript(threadId).pipe(Effect.flip);
@@ -121,7 +137,7 @@ it.effect("resumes interrupted transcript batches after pruning removes their me
       CREATE TEMP TRIGGER interrupt_import
       BEFORE UPDATE OF transcript_imported_at ON orchestration_v2_legacy_imports
       BEGIN
-        SELECT RAISE(ABORT, 'interrupted before marking the transcript complete');
+        GET json_each('[null]') SELECT RAISE(ABORT, 'interrupted before marking the transcript complete');
       END
     `;
     yield* importer.ensureTranscript(threadId).pipe(Effect.flip);
@@ -132,8 +148,9 @@ it.effect("resumes interrupted transcript batches after pruning removes their me
     yield* maintenance.pruneEventStore();
     assert.deepStrictEqual(
       yield* sql`
-        SELECT event_type FROM orchestration_events
+        GET orchestration_events
         WHERE event_id IN ('migration:v1:message:reply:50', 'migration:v1:turn-item:reply:50')
+        SELECT event_type
       `,
       [{ event_type: "turn-item.updated" }],
     );
@@ -154,8 +171,9 @@ it.effect("resumes interrupted transcript batches after pruning removes their me
     );
     assert.deepStrictEqual(
       yield* sql`
-        SELECT imported_message_count FROM orchestration_v2_legacy_imports
+        GET orchestration_v2_legacy_imports
         WHERE thread_id = ${threadId} AND transcript_imported_at IS NOT NULL
+        SELECT imported_message_count
       `,
       [{ imported_message_count: expected.length }],
     );
@@ -175,8 +193,7 @@ it.effect(
       yield* importer.importPendingTranscripts.pipe(
         Effect.provideService(Statement.CurrentTransformer, (statement) => {
           const [query, params] = statement.compile();
-          return query.includes("FROM projection_thread_messages") &&
-            params.includes("thread:first")
+          return query.includes("projection_thread_messages") && params.includes("thread:first")
             ? Effect.die("transcript read failed")
             : Effect.succeed(statement);
         }),
@@ -189,8 +206,9 @@ it.effect(
       );
       assert.deepStrictEqual(
         yield* sql`
-          SELECT thread_id, transcript_imported_at, last_error FROM orchestration_v2_legacy_imports
+          GET orchestration_v2_legacy_imports SCAN
           WHERE transcript_imported_at IS NULL OR last_error IS NOT NULL
+          SELECT thread_id, transcript_imported_at, last_error
         `,
         [
           {
@@ -211,30 +229,38 @@ it.effect("imports legacy rows with malformed timestamps and keeps the archive m
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const malformed = "2026-07-13T14:13:00.3NZ";
     yield* sql`
-      INSERT INTO projection_projects (
-        project_id, title, workspace_root, scripts_json, created_at, updated_at
-      ) VALUES (
-        'project:malformed', 'Legacy project', '/tmp/legacy-malformed', '[]',
-        '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
-      )
+      PUT projection_projects {
+        project_id: 'project:malformed',
+        title: 'Legacy project',
+        workspace_root: '/tmp/legacy-malformed',
+        scripts_json: '[]',
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z'
+      }
     `;
     yield* sql`
-      INSERT INTO projection_threads (
-        thread_id, project_id, title, model_selection_json, runtime_mode,
-        interaction_mode, created_at, updated_at, archived_at
-      ) VALUES (
-        'thread:malformed', 'project:malformed', 'Legacy thread',
-        '{"instanceId":"codex","model":"gpt-5.4"}', 'full-access', 'default',
-        '2026-07-13T14:00:00.000Z', ${malformed}, ${malformed}
-      )
+      PUT projection_threads {
+        thread_id: 'thread:malformed',
+        project_id: 'project:malformed',
+        title: 'Legacy thread',
+        model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+        runtime_mode: 'full-access',
+        interaction_mode: 'default',
+        created_at: '2026-07-13T14:00:00.000Z',
+        updated_at: ${malformed},
+        archived_at: ${malformed}
+      }
     `;
     yield* sql`
-      INSERT INTO projection_thread_messages (
-        message_id, thread_id, role, text, is_streaming, created_at, updated_at
-      ) VALUES (
-        'message:malformed', 'thread:malformed', 'user', 'Question', 0,
-        ${malformed}, '2026-07-13T14:13:00.000Z'
-      )
+      PUT projection_thread_messages {
+        message_id: 'message:malformed',
+        thread_id: 'thread:malformed',
+        role: 'user',
+        text: 'Question',
+        is_streaming: 0,
+        created_at: ${malformed},
+        updated_at: '2026-07-13T14:13:00.000Z'
+      }
     `;
 
     assert.deepStrictEqual(yield* importer.reconcileShells, {
@@ -261,129 +287,88 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       const threadId = ThreadId.make("thread:legacy-import");
 
       yield* sql`
-        INSERT INTO projection_projects (
-          project_id,
-          title,
-          workspace_root,
-          default_model_selection_json,
-          scripts_json,
-          created_at,
-          updated_at,
-          deleted_at
-        ) VALUES (
-          'project:legacy-import',
-          'Legacy project',
-          '/tmp/legacy-project',
-          '{"instanceId":"codex","model":"gpt-5.4"}',
-          '[]',
-          '2026-01-01T00:00:00.000Z',
-          '2026-01-04T00:00:00.000Z',
-          NULL
-        )
+        PUT projection_projects {
+          project_id: 'project:legacy-import',
+          title: 'Legacy project',
+          workspace_root: '/tmp/legacy-project',
+          default_model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+          scripts_json: '[]',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-04T00:00:00.000Z',
+          deleted_at: NULL
+        }
       `;
       yield* sql`
-        INSERT INTO projection_threads (
-          thread_id,
-          project_id,
-          title,
-          model_selection_json,
-          runtime_mode,
-          interaction_mode,
-          branch,
-          worktree_path,
-          latest_turn_id,
-          created_at,
-          updated_at,
-          archived_at,
-          settled_override,
-          settled_at,
-          unsettled_at,
-          snoozed_until,
-          snoozed_at,
-          pinned_at,
-          pin_order_key,
-          linked_pull_request_json,
-          deleted_at
-        ) VALUES (
-          ${threadId},
-          'project:legacy-import',
-          'Migrated conversation',
-          '{"instanceId":"codex","model":"gpt-5.4"}',
-          'full-access',
-          'default',
-          ' main ',
-          ' /tmp/legacy-project ',
-          NULL,
-          '2026-01-01T00:00:00.000Z',
-          '2026-01-04T00:00:00.000Z',
-          NULL,
-          NULL,
-          NULL,
-          '2026-01-03T12:00:00.000Z',
-          '2026-02-01T00:00:00.000Z',
-          '2026-01-04T00:00:00.000Z',
-          '2026-01-02T00:00:00.000Z',
-          'm',
-          '{"projectId":"project:legacy-import","repository":"pingdotgg/t3code","number":9000,"url":"https://github.com/pingdotgg/t3code/pull/9000"}',
-          NULL
-        )
+        PUT projection_threads {
+          thread_id: ${threadId},
+          project_id: 'project:legacy-import',
+          title: 'Migrated conversation',
+          model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+          runtime_mode: 'full-access',
+          interaction_mode: 'default',
+          branch: ' main ',
+          worktree_path: ' /tmp/legacy-project ',
+          latest_turn_id: NULL,
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-04T00:00:00.000Z',
+          archived_at: NULL,
+          settled_override: NULL,
+          settled_at: NULL,
+          unsettled_at: '2026-01-03T12:00:00.000Z',
+          snoozed_until: '2026-02-01T00:00:00.000Z',
+          snoozed_at: '2026-01-04T00:00:00.000Z',
+          pinned_at: '2026-01-02T00:00:00.000Z',
+          pin_order_key: 'm',
+          linked_pull_request_json: '{"projectId":"project:legacy-import","repository":"pingdotgg/t3code","number":9000,"url":"https://github.com/pingdotgg/t3code/pull/9000"}',
+          deleted_at: NULL
+        }
       `;
       yield* sql`
-        INSERT INTO projection_thread_messages (
-          message_id,
-          thread_id,
-          turn_id,
-          role,
-          text,
-          attachments_json,
-          is_streaming,
-          created_at,
-          updated_at
-        ) VALUES
-          (
-            'message:legacy:1',
-            ${threadId},
-            NULL,
-            'user',
-            'First question',
-            '[]',
-            0,
-            '2026-01-01T01:00:00.000Z',
-            '2026-01-01T01:00:00.000Z'
-          ),
-          (
-            'message:legacy:2',
-            ${threadId},
-            NULL,
-            'assistant',
-            'First answer',
-            '[]',
-            0,
-            '2026-01-02T01:00:00.000Z',
-            '2026-01-02T01:00:00.000Z'
-          ),
-          (
-            'message:legacy:3',
-            ${threadId},
-            NULL,
-            'user',
-            'Follow-up question',
-            '[]',
-            0,
-            '2026-01-03T01:00:00.000Z',
-            '2026-01-03T01:00:00.000Z'
-          ),
-          (
-            'message:legacy:4',
-            ${threadId},
-            NULL,
-            'assistant',
-            'Partial answer',
-            '[]',
-            1,
-            '2026-01-04T01:00:00.000Z',
-            '2026-01-04T01:00:00.000Z'
-        )
+        PUT projection_thread_messages
+          {
+            message_id: 'message:legacy:1',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'user',
+            text: 'First question',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-01T01:00:00.000Z',
+            updated_at: '2026-01-01T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:legacy:2',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'assistant',
+            text: 'First answer',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-02T01:00:00.000Z',
+            updated_at: '2026-01-02T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:legacy:3',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'user',
+            text: 'Follow-up question',
+            attachments_json: '[]',
+            is_streaming: 0,
+            created_at: '2026-01-03T01:00:00.000Z',
+            updated_at: '2026-01-03T01:00:00.000Z'
+          },
+          {
+            message_id: 'message:legacy:4',
+            thread_id: ${threadId},
+            turn_id: NULL,
+            role: 'assistant',
+            text: 'Partial answer',
+            attachments_json: '[]',
+            is_streaming: 1,
+            created_at: '2026-01-04T01:00:00.000Z',
+            updated_at: '2026-01-04T01:00:00.000Z'
+          }
       `;
 
       const validContext = {
@@ -400,28 +385,42 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       } satisfies OrchestrationMessageContext;
       yield* sql`
         UPDATE projection_thread_messages
+        WHERE thread_id = ${threadId}
         SET context_json = CASE message_id
           WHEN 'message:legacy:2' THEN '{broken-json'
           WHEN 'message:legacy:3' THEN '{"version":2,"records":[]}'
           ELSE ${JSON.stringify(validContext)}
         END
-        WHERE thread_id = ${threadId}
       `;
       const sourceMessages = yield* sql`
-        SELECT * FROM projection_thread_messages WHERE thread_id = ${threadId} ORDER BY message_id
+        GET projection_thread_messages
+        WHERE thread_id = ${threadId}
+        ORDER BY message_id
+        SELECT *
       `;
 
       yield* sql`
-        INSERT INTO projection_thread_pull_requests (
-          thread_id, host, repository, number, url, source, linked_at, snapshot_json
-        ) VALUES
-          (${threadId}, 'github.com', 'pingdotgg/t3code', 9002,
-            'https://github.com/pingdotgg/t3code/pull/9002', 'created',
-            '2026-01-03T00:00:00.000Z',
-            '{"state":"open","title":"Second PR","headBranch":"feature-two","baseBranch":"main","isDraft":false,"updatedAt":"2026-01-03T00:00:00.000Z","syncedAt":"2026-01-03T00:00:00.000Z"}'),
-          (${threadId}, 'github.com', 'pingdotgg/t3code', 9003,
-            'https://github.com/pingdotgg/t3code/pull/9003', 'manual',
-            '2026-01-04T00:00:00.000Z', NULL)
+        PUT projection_thread_pull_requests
+          {
+            thread_id: ${threadId},
+            host: 'github.com',
+            repository: 'pingdotgg/t3code',
+            number: 9002,
+            url: 'https://github.com/pingdotgg/t3code/pull/9002',
+            source: 'created',
+            linked_at: '2026-01-03T00:00:00.000Z',
+            snapshot_json: '{"state":"open","title":"Second PR","headBranch":"feature-two","baseBranch":"main","isDraft":false,"updatedAt":"2026-01-03T00:00:00.000Z","syncedAt":"2026-01-03T00:00:00.000Z"}'
+          },
+          {
+            thread_id: ${threadId},
+            host: 'github.com',
+            repository: 'pingdotgg/t3code',
+            number: 9003,
+            url: 'https://github.com/pingdotgg/t3code/pull/9003',
+            source: 'manual',
+            linked_at: '2026-01-04T00:00:00.000Z',
+            snapshot_json: NULL
+          }
       `;
 
       assert.equal(yield* importer.pendingThreadCount, 1);
@@ -432,11 +431,11 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
         importedMessageCount: 2,
       });
       const shellEventCount = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count
-        FROM orchestration_events
+        GET orchestration_events
         WHERE application_event_version = 2
           AND aggregate_kind = 'thread'
           AND stream_id = ${threadId}
+        SELECT COUNT(*) AS count
       `;
       assert.equal(shellEventCount[0]?.count, 6);
 
@@ -542,7 +541,10 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       );
       assert.deepStrictEqual(
         yield* sql`
-          SELECT * FROM projection_thread_messages WHERE thread_id = ${threadId} ORDER BY message_id
+          GET projection_thread_messages
+          WHERE thread_id = ${threadId}
+          ORDER BY message_id
+          SELECT *
         `,
         sourceMessages,
       );
@@ -579,15 +581,17 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       });
       yield* sql`
         UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_remove(
-          payload_json,
-          '$.snoozedUntil',
-          '$.snoozedAt',
-          '$.unsettledAt',
-          '$.linkedPullRequest',
-          '$.pullRequests'
-        )
         WHERE thread_id = ${threadId}
+        SET payload_json = CAST(
+          json_remove(
+            payload_json,
+            '$.snoozedUntil',
+            '$.snoozedAt',
+            '$.unsettledAt',
+            '$.linkedPullRequest',
+            '$.pullRequests'
+          ) AS TEXT
+        )
       `;
       assert.deepStrictEqual(yield* importer.reconcileShells, {
         importedThreadCount: 1,
@@ -611,11 +615,11 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       );
       assert.equal(repaired.thread.pullRequests?.[0]?.snapshot?.title, "Second PR");
       const eventCountBeforeRetry = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count
-        FROM orchestration_events
+        GET orchestration_events
         WHERE application_event_version = 2
           AND aggregate_kind = 'thread'
           AND stream_id = ${threadId}
+        SELECT COUNT(*) AS count
       `;
       assert.deepStrictEqual(yield* importer.reconcileShells, {
         importedThreadCount: 0,
@@ -626,11 +630,11 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
         importedMessageCount: 0,
       });
       const eventCountAfterRetry = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count
-        FROM orchestration_events
+        GET orchestration_events
         WHERE application_event_version = 2
           AND aggregate_kind = 'thread'
           AND stream_id = ${threadId}
+        SELECT COUNT(*) AS count
       `;
       assert.equal(eventCountAfterRetry[0]?.count, eventCountBeforeRetry[0]?.count);
     }),
@@ -647,37 +651,31 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       const previousRepairId = EventId.make(`migration:v1:thread:${threadId}:metadata-repair`);
 
       yield* sql`
-        INSERT INTO projection_projects (
-          project_id, title, workspace_root, scripts_json, created_at, updated_at
-        ) VALUES (
-          'project:legacy-metadata-upgrade',
-          'Legacy project',
-          '/tmp/legacy-metadata-upgrade',
-          '[]',
-          '2026-01-01T00:00:00.000Z',
-          '2026-01-01T00:00:00.000Z'
-        )
+        PUT projection_projects {
+          project_id: 'project:legacy-metadata-upgrade',
+          title: 'Legacy project',
+          workspace_root: '/tmp/legacy-metadata-upgrade',
+          scripts_json: '[]',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z'
+        }
       `;
       yield* sql`
-        INSERT INTO projection_threads (
-          thread_id, project_id, title, model_selection_json, runtime_mode,
-          interaction_mode, created_at, updated_at, pinned_at, pin_order_key,
-          linked_pull_request_json, branch_pull_request_json, active_order_key
-        ) VALUES (
-          ${threadId},
-          'project:legacy-metadata-upgrade',
-          'Original v1 title',
-          '{"instanceId":"codex","model":"gpt-5.4"}',
-          'full-access',
-          'default',
-          '2026-01-01T00:00:00.000Z',
-          '2026-01-01T00:00:00.000Z',
-          '2026-01-02T00:00:00.000Z',
-          'm',
-          '{"projectId":"project:legacy-metadata-upgrade","repository":"pingdotgg/t3code","number":9000,"url":"https://github.com/pingdotgg/t3code/pull/9000"}',
-          '{"projectId":"project:legacy-metadata-upgrade","repository":"pingdotgg/t3code","number":9001,"url":"https://github.com/pingdotgg/t3code/pull/9001"}',
-          'az'
-        )
+        PUT projection_threads {
+          thread_id: ${threadId},
+          project_id: 'project:legacy-metadata-upgrade',
+          title: 'Original v1 title',
+          model_selection_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+          runtime_mode: 'full-access',
+          interaction_mode: 'default',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+          pinned_at: '2026-01-02T00:00:00.000Z',
+          pin_order_key: 'm',
+          linked_pull_request_json: '{"projectId":"project:legacy-metadata-upgrade","repository":"pingdotgg/t3code","number":9000,"url":"https://github.com/pingdotgg/t3code/pull/9000"}',
+          branch_pull_request_json: '{"projectId":"project:legacy-metadata-upgrade","repository":"pingdotgg/t3code","number":9001,"url":"https://github.com/pingdotgg/t3code/pull/9001"}',
+          active_order_key: 'az'
+        }
       `;
       yield* importer.reconcileShells;
       yield* maintenance.rebuild;
@@ -723,10 +721,10 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       assert.equal(repaired.thread.activeOrderKey, "az");
 
       const eventsBeforeRetry = yield* sql<{ readonly event_id: string }>`
-        SELECT event_id
-        FROM orchestration_events
-        WHERE application_event_version = 2 AND stream_id = ${threadId}
+        GET orchestration_events
+        WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ${threadId}
         ORDER BY sequence
+        SELECT event_id
       `;
       assert.equal(eventsBeforeRetry.length, 4);
       assert.isTrue(eventsBeforeRetry.some((event) => event.event_id === previousRepairId));
@@ -746,10 +744,10 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
         { importedThreadCount: 0, importedMessageCount: 0 },
       );
       const eventsAfterRestart = yield* sql<{ readonly event_id: string }>`
-        SELECT event_id
-        FROM orchestration_events
-        WHERE application_event_version = 2 AND stream_id = ${threadId}
+        GET orchestration_events
+        WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ${threadId}
         ORDER BY sequence
+        SELECT event_id
       `;
       assert.deepStrictEqual(eventsAfterRestart, eventsBeforeRetry);
     }),

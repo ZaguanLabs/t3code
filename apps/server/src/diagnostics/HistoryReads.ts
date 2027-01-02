@@ -4,7 +4,7 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -166,6 +166,8 @@ const make = Effect.gen(function* () {
       source: "subagent" | "fork" | "root" | "unknown";
       updated_at: string;
     }>`
+      GET json_each(${yield* encode([...ids])}) AS wanted
+      INNER JOIN orchestration_v2_projection_threads AS t ON t.thread_id = wanted.value
       SELECT t.thread_id, t.updated_at,
         CASE
           WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
@@ -174,10 +176,8 @@ const make = Effect.gen(function* () {
           WHEN json_type(t.payload_json, '$.lineage.relationshipToParent') = 'null' THEN 'root'
           ELSE 'unknown'
         END AS source
-      FROM json_each(${yield* encode([...ids])}) AS wanted
-      CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = wanted.value
     `.pipe(
-      NodeSqliteClient.readOnly,
+      NodeHpqlClient.readOnly,
       Effect.orElseSucceed(() => []),
     );
   });

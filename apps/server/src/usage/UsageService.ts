@@ -23,7 +23,7 @@ import {
   UsageSummary,
   UsageReadError,
 } from "@t3tools/contracts/usage";
-import { readOnly } from "@t3tools/shared/nodeSqliteClient";
+import { readOnly } from "@t3tools/shared/nodeHpqlClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -401,24 +401,24 @@ export const make = Effect.gen(function* () {
   // Without them usage still adds up, only not how much of it T3 Code ran. An imported session ran
   // elsewhere until T3 Code resumes it, and then a run attempt names it.
   const readT3Sessions = sql<{ readonly sessionId: string; readonly driver: string | null }>`
-    SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') AS "sessionId", driver
-    FROM orchestration_v2_projection_provider_threads
+    GET orchestration_v2_projection_provider_threads SCAN
     WHERE json_extract(payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL
       AND COALESCE(thread_id, '') NOT LIKE 'import:%'
       AND COALESCE(thread_id, '') NOT LIKE 'thread:import:%'
+    SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') AS sessionId, driver
     UNION
-    SELECT json_extract(payload_json, '$.nativeConversationHeadRef.nativeId'), driver
-    FROM orchestration_v2_projection_provider_threads
+    GET orchestration_v2_projection_provider_threads SCAN
     WHERE json_extract(payload_json, '$.nativeConversationHeadRef.nativeId') IS NOT NULL
       AND COALESCE(thread_id, '') NOT LIKE 'import:%'
       AND COALESCE(thread_id, '') NOT LIKE 'thread:import:%'
+    SELECT json_extract(payload_json, '$.nativeConversationHeadRef.nativeId'), driver
     UNION
     -- A thread that moved on to a new session only names the last one. Its attempts keep the rest.
-    SELECT json_extract(attempt.payload_json, '$.nativeThreadId'), provider_thread.driver
-    FROM orchestration_v2_projection_run_attempts AS attempt
+    GET orchestration_v2_projection_run_attempts AS attempt SCAN
     LEFT JOIN orchestration_v2_projection_provider_threads AS provider_thread
       ON provider_thread.provider_thread_id = attempt.provider_thread_id
     WHERE json_extract(attempt.payload_json, '$.nativeThreadId') IS NOT NULL
+    SELECT json_extract(attempt.payload_json, '$.nativeThreadId'), provider_thread.driver
   `.pipe(
     readOnly,
     Effect.map((rows) => {

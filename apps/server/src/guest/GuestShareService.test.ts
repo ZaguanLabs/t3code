@@ -1133,8 +1133,8 @@ it.effect("serves the shared thread's files to its guest, never another thread's
     const sql = yield* SqlClient.SqlClient;
     yield* sql`
       UPDATE orchestration_v2_projection_messages
-      SET payload_json = json_remove(payload_json, '$.role')
       WHERE message_id = 'message:owner-unrelated'
+      SET payload_json = CAST(json_remove(payload_json, '$.role') AS TEXT)
     `;
 
     // The guest sees the thread as the owner does, files included.

@@ -1253,10 +1253,17 @@ it.effect("otherWorkingThreads reads only the unfinished runs of threads sharing
         ],
       });
       // Reading this finished run fails, and an unreadable thread counts as working.
-      yield* sql`INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-        VALUES ('obsolete-run', ${finished}, 1, 'codex', 'completed',
-          '2026-01-01T00:00:00.000Z', '{"obsolete":true}')`;
+      yield* sql`
+        PUT orchestration_v2_projection_runs {
+          run_id: 'obsolete-run',
+          thread_id: ${finished},
+          ordinal: 1,
+          provider: 'codex',
+          status: 'completed',
+          requested_at: '2026-01-01T00:00:00.000Z',
+          payload_json: '{"obsolete":true}'
+        }
+      `;
       assert.deepEqual(
         yield* manager.otherWorkingThreads({ providerSessionId, threadId: stopped }),
         [working],
@@ -3299,10 +3306,17 @@ it.effect.each([
         }
 
         // Undecodable, so a detach that reads finished turns fails to interrupt the running one.
-        yield* sql`INSERT INTO orchestration_v2_projection_provider_turns
-          (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
-          VALUES ('finished-turn', ${firstThreadId}, ${firstProviderThread.id}, 'finished-node', 0,
-            'completed', '{}')`;
+        yield* sql`
+          PUT orchestration_v2_projection_provider_turns {
+            provider_turn_id: 'finished-turn',
+            thread_id: ${firstThreadId},
+            provider_thread_id: ${firstProviderThread.id},
+            node_id: 'finished-node',
+            ordinal: 0,
+            status: 'completed',
+            payload_json: '{}'
+          }
+        `;
         yield* manager.detach({ providerSessionId, threadId: firstThreadId });
         assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
         assert.equal((yield* Ref.get(state)).closeCount, 0);
@@ -4642,8 +4656,11 @@ it.effect.each(["release", "idle unload", "detach"] as const)(
             .pipe(Effect.map((records) => records.providerThreads.map(({ id }) => id).toSorted()));
         assert.lengthOf(yield* read(), 4);
         // Reading this finished subagent's provider thread fails.
-        yield* sql`UPDATE orchestration_v2_projection_provider_threads
-          SET payload_json = '{"pendingBackgroundTasks":[{}]}' WHERE provider_thread_id = ${finished.id}`;
+        yield* sql`
+          UPDATE orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = ${finished.id}
+          SET payload_json = '{"pendingBackgroundTasks":[{}]}'
+        `;
         const ofSession = { providerThreadSessionId: providerSessionId };
         assert.deepEqual(yield* read(ofSession), [native.id, parent.id]);
         assert.deepEqual(
@@ -4811,9 +4828,11 @@ it.effect(
           ],
         });
         // Reading either of these provider threads fails.
-        yield* sql`UPDATE orchestration_v2_projection_provider_threads
-        SET payload_json = '{"obsolete":true}'
-        WHERE provider_thread_id IN (${childObsolete.id}, ${unlinkedObsolete.id})`;
+        yield* sql`
+          UPDATE orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id IN (${childObsolete.id}, ${unlinkedObsolete.id})
+          SET payload_json = '{"obsolete":true}'
+        `;
 
         const runtime = yield* manager.open({
           threadId,

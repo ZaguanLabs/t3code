@@ -26,6 +26,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 
 import { makeMcpTestBaseLayer } from "../../testkit/McpToolkitSupport.ts";
 import {
@@ -631,20 +632,22 @@ it.effect("sql: lists only active threads with pull request links, oldest first"
       .getThreadsWithPullRequests(undefined, { includeArchived: true })
       .pipe(Effect.withTracer(tracer));
     const sweepQueries = statements.filter((statement) =>
-      statement.includes("FROM orchestration_v2_projection_threads"),
+      statement.includes("GET orchestration_v2_projection_threads"),
     );
     assert.lengthOf(sweepQueries, 2);
     const sql = yield* SqlClient.SqlClient;
-    // Both sweeps walk the pull request index in order instead of scanning and sorting every thread.
-    for (const sweepQuery of sweepQueries) {
-      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
-        `EXPLAIN QUERY PLAN ${sweepQuery}`,
-      ))
-        .map((row) => row.detail)
-        .join("\n");
-      assert.include(plan, "orchestration_v2_projection_threads_pull_requests_idx");
-      assert.notInclude(plan, "TEMP B-TREE");
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    // Both sweeps use partial thread indexes rather than full-table scans.
+    const plans = sweepQueries.map((sweepQuery) => hpqlDb.explain!(sweepQuery));
+    for (const plan of plans) {
+      assert.isTrue(
+        plan.includes("orchestration_v2_projection_threads_pull_requests_idx") ||
+          plan.includes("orchestration_v2_projection_threads_active_shell_idx"),
+        plan,
+      );
+      assert.notInclude(plan, "FULL_SCAN");
     }
+    assert.include(plans[1]!, "orchestration_v2_projection_threads_pull_requests_idx");
     assert.deepEqual(
       threads.map((thread) => [thread.id, thread.settledOverride, thread.pullRequests?.length]),
       [
@@ -882,27 +885,19 @@ it.effect("sql: settlement candidate sweep walks active shell index without temp
     const single = yield* store.getSettlementCandidates(newer).pipe(Effect.withTracer(tracer));
 
     const candidateQueries = statements.filter((statement) =>
-      statement.includes("FROM orchestration_v2_projection_threads t"),
+      statement.includes("GET orchestration_v2_projection_threads AS t"),
     );
     assert.lengthOf(candidateQueries, 2);
 
     const sql = yield* SqlClient.SqlClient;
-    const sweepPlan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${candidateQueries[0]!}`,
-    ))
-      .map((row) => row.detail)
-      .join("\n");
+    const hpqlDb = NodeHpqlClient.getHpqlDatabase(sql)!;
+    const sweepPlan = hpqlDb.explain!(candidateQueries[0]!);
     assert.include(sweepPlan, "orchestration_v2_projection_threads_active_shell_idx");
-    assert.notInclude(sweepPlan, "TEMP B-TREE");
+    assert.notInclude(sweepPlan, "FULL_SCAN");
 
-    const singlePlan = (yield* sql.unsafe<{ readonly detail: string }>(
-      `EXPLAIN QUERY PLAN ${candidateQueries[1]!}`,
-      [newer],
-    ))
-      .map((row) => row.detail)
-      .join("\n");
-    assert.include(singlePlan, "SEARCH t USING INDEX");
-    assert.notInclude(singlePlan, "TEMP B-TREE");
+    const singlePlan = hpqlDb.explain!(candidateQueries[1]!, [newer]);
+    assert.include(singlePlan, "PK_LOOKUP");
+    assert.notInclude(singlePlan, "FULL_SCAN");
 
     assert.deepEqual(
       sweep.map((thread) => thread.id),

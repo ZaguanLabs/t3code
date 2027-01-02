@@ -2,7 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeHpqlClient from "@t3tools/shared/nodeHpqlClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,7 +19,7 @@ import * as HistoryReads from "./HistoryReads.ts";
 const decode = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 const dependencies = Layer.mergeAll(
   ServerConfig.layerTest(process.cwd(), { prefix: "history-reads-" }),
-  NodeSqliteClient.layer({ filename: ":memory:" }),
+  NodeHpqlClient.layer({ filename: ":memory:" }),
 ).pipe(Layer.provideMerge(NodeServices.layer));
 
 afterEach(() => {
@@ -52,11 +52,11 @@ it.effect("only persists aggregate counts, including inherited and selected hist
     const owner = ThreadId.make("private-child");
     const remote = ThreadId.make("linked-task");
     const root = ThreadId.make("local-root");
-    yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, updated_at TEXT, payload_json TEXT)`;
-    yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES
-      (${owner}, '1970-01-17T00:00:00Z', '{"lineage":{"relationshipToParent":"subagent"}}'),
-      (${remote}, '1970-01-17T00:00:00Z', '{"lineage":{"relationshipToParent":null},"delegatedFrom":{"environmentId":"peer","threadId":"parent","title":"task"}}'),
-      (${root}, 'invalid', '{"lineage":{"relationshipToParent":null},"delegatedFrom":null}')`;
+    yield* sql`TABLE orchestration_v2_projection_threads { thread_id str PRIMARY KEY, updated_at str, payload_json str }`;
+    yield* sql`PUT orchestration_v2_projection_threads
+      { thread_id: ${owner}, updated_at: '1970-01-17T00:00:00Z', payload_json: '{"lineage":{"relationshipToParent":"subagent"}}' },
+      { thread_id: ${remote}, updated_at: '1970-01-17T00:00:00Z', payload_json: '{"lineage":{"relationshipToParent":null},"delegatedFrom":{"environmentId":"peer","threadId":"parent","title":"task"}}' },
+      { thread_id: ${root}, updated_at: 'invalid', payload_json: '{"lineage":{"relationshipToParent":null},"delegatedFrom":null}' }`;
     const old = DateTime.makeUnsafe(0);
     const item: OrchestrationV2TurnItem = {
       type: "command_execution",
